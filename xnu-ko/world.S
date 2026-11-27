@@ -7,10 +7,11 @@
  * EL0 entry/exit and persisting it in thread->machine.linux64_user_tpidr), so a fault taken in XNU code reaches Linux
  * with a sane per-cpu base and becomes a normal oops. Each CPU has its own save area. */
 /*
- * This CPU's save area: xnu_worlds[slot], slot = affinity 0 and 1 of MPIDR_EL1, four bits each (LINUX64_CPU_SLOT).
+ * This CPU's save area: xnu_worlds[slot], slot = Aff0[3:0] | (Aff1[3:0] << 4) | (Aff2[3:0] << 8) (LINUX64_CPU_SLOT).
  * Clobbers x10.
  */
-#define W(reg) mrs reg, mpidr_el1; and x10, reg, #0xf; ubfx reg, reg, #8, #4; orr reg, x10, reg, lsl #4; \
+#define W(reg) mrs x10, mpidr_el1; and reg, x10, #0xf; lsr x10, x10, #8; bfi reg, x10, #4, #4; \
+	lsr x10, x10, #8; bfi reg, x10, #8, #4; \
 	adrp x10, xnu_worlds; add x10, x10, :lo12:xnu_worlds; ldr reg, [x10, reg, lsl #3]
 
 /*
@@ -241,7 +242,7 @@ xnu_fault_tramp:
  * Always restore Linux's TPIDR_EL0 before calling into FKI or xnu_hook, and switch PAC keys while Linux's
  * TPIDR_EL0 is live.
  */
-#define W_EL0(reg) mrs reg, tpidrro_el0; and reg, reg, #0xff; \
+#define W_EL0(reg) mrs reg, tpidrro_el0; and reg, reg, #0xfff; \
 	adrp x10, xnu_worlds; add x10, x10, :lo12:xnu_worlds; ldr reg, [x10, reg, lsl #3]
 
 	.globl	xnu_world_call_el0
