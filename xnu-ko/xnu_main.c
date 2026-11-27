@@ -124,7 +124,7 @@ static struct fki_region l2page;
 static unsigned long long *window_slot, *window_l1;
 static unsigned char window_owned[512];
 static u64_t diag_va[6];
-#define XNU_L1_FIRST 384	/* VM_MIN_KERNEL_ADDRESS 0xffffffe000000000 */
+#define XNU_L1_FIRST 0		/* TTBR1 L0[511] L1[0..383] (physmap 0xffffff8000000000..) .. L1[384..495] (kernel) */
 #define XNU_L1_LAST 495	/* VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff */
 static void *blob;
 /* A root RAM disk (firmware blob): placed in XNU's DRAM after the ADT, /chosen/memory-map RAMDisk, boot-arg rd=md0. */
@@ -313,7 +313,7 @@ static unsigned long (*xnu_kfault_recover)(unsigned long pc, unsigned long far, 
 static unsigned long kfaults;
 static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on another CPU (the monitor's moved=) */
 
-#define XNU_VA_LO 0xffffffe000000000ULL
+#define XNU_VA_LO 0xffffff8000000000ULL
 #define XNU_VA_HI 0xfffffffc00000000ULL
 /*
  * A kernel fault XNU's vm_fault should resolve is not resolved here, inside Linux's exception handler (a kprobe: no
@@ -2232,7 +2232,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		xnu_kfault_recover = (void *)a_kfr;
 	}
 	if (!el0_mode && xnu_kfault) {
-		if (fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault) == 0) {
+		if (fki_fault_register(XNU_VA_LO, XNU_VA_HI, xnu_fault) == 0) {
 			logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
 		} else {
 			xnu_vbar_mode = 1;
@@ -2371,7 +2371,7 @@ static int run_m2b_el0(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
 	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
-	if (ram_mb <= 0 || ram_mb > 65536) { logs("xnu: invalid ram_mb"); return -22; }
+	if (ram_mb <= 0 || ram_mb > 131072) { logs("xnu: invalid ram_mb"); return -22; }
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t ram_bytes = (u64_t)ram_mb << 20;
 	u64_t overhead = image_off + image_size + 0x60000 + BOOT_EXTRA;
@@ -2464,7 +2464,7 @@ static int __init xnu_init(void)
 
 	if (fki_version() != FKI_VERSION)
 		return -22;
-	if (ram_mb <= 0 || ram_mb > 65536)
+	if (ram_mb <= 0 || ram_mb > 131072)
 		return -22;
 	el0_mode = !!(fki_caps() & FKI_CAP_EL0);
 	logkv("xnu: FKI caps", fki_caps());

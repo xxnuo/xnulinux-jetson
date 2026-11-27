@@ -1,0 +1,76 @@
+From: xnulinux
+Subject: [PATCH] linux64: place physical aperture in TTBR1 L0[511] below VM_MIN_KERNEL_ADDRESS for >55 GiB UMA
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 7272d06..808a969 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1927,7 +1927,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		max_mem_actual = mem_actual;
+ 	}
+ #if !defined(ARM_LARGE_MEMORY)
+-	if (mem_size >= ((VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS) / 2)) {
++	if (!linux64_hook && mem_size >= ((VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS) / 2)) {
+ 		panic("Unsupported memory configuration %lx", mem_size);
+ 	}
+ #endif
+@@ -1938,16 +1938,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+ 	/*
+-	 * LINUX64 (xnulinux): the physical aperture goes below the kernel, as on a large-memory system: into the part of
+-	 * the window nothing else uses, VM_MIN_KERNEL_ADDRESS up to LOW_GLOBAL_BASE_ADDRESS (64 GiB, which
+-	 * pmap_virtual_region already keeps out of the heap). After the kernel it took as much of the 48 GiB between the
+-	 * kernel's link address and VM_MAX_KERNEL_ADDRESS as there is DRAM, and the rest had to hold the zone map's 24 GiB
+-	 * and the compressor's range: with more than about 8 GiB of DRAM the boot ended in kmem_range_init
+-	 * ("vm_map_store_lookup_hole() failing for claim ..."). On a pure EL0 host too: there the aperture is the
+-	 * host's own linear mapping of DRAM, which xnu.ko puts at the same address (below).
++	 * LINUX64 (xnulinux): TTBR1 uses T1SZ_BOOT=25 (512 GiB starting at 0xffffff8000000000).
++	 * L1[0..383] ([0xffffff8000000000 .. VM_MIN_KERNEL_ADDRESS), 384 GiB) is unused by both
++	 * XNU and Linux, so placing the physical aperture below VM_MIN_KERNEL_ADDRESS accommodates
++	 * >55 GiB UMA configurations (e.g. 80-96 GiB Jetson Thor, up to 128+ GiB) while keeping
++	 * all 112 GiB of [VM_MIN_KERNEL_ADDRESS .. VM_MAX_KERNEL_ADDRESS] free for the kernel.
+ 	 */
+ 	if (linux64_hook) {
+-		physmap_base = VM_MIN_KERNEL_ADDRESS;
++		physmap_base = UINT64_MAX - (1ULL << (64 - T1SZ_BOOT)) + 1;
+ 	}
+ #endif
+ 
+@@ -1963,7 +1961,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		 * Pure EL0 host: the physmap is the host's permanent linear mapping of DRAM (2 MiB frames), which
+ 		 * xnu.ko puts at LINUX64_EL0_APERTURE_VA: no slide, the host chose the address.
+ 		 */
+-		_Static_assert(LINUX64_EL0_APERTURE_VA == VM_MIN_KERNEL_ADDRESS, "the EL0 host's aperture starts the kernel's window");
++		_Static_assert(LINUX64_EL0_APERTURE_VA == (UINT64_MAX - (1ULL << (64 - T1SZ_BOOT)) + 1),
++		    "the EL0 host's aperture starts TTBR1 L0[511]");
++		_Static_assert(LINUX64_EL0_APERTURE_END == VM_MIN_KERNEL_ADDRESS,
++		    "the EL0 host's aperture ends at VM_MIN_KERNEL_ADDRESS");
+ 		physmap_base = LINUX64_EL0_APERTURE_VA;
+ 	}
+ 
+@@ -1996,8 +1997,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		 */
+ 		physmap_end = physmap_base + real_phys_size;
+ 		static_memory_end = ROUND_TWIG(gVirtBase + (args->topOfKernelData - gPhysBase));
+-		if (physmap_end > LOW_GLOBAL_BASE_ADDRESS) {
+-			panic("LINUX64: no room below the kernel for a physical aperture of %llu MiB",
++		if (physmap_end > LINUX64_EL0_APERTURE_END) {
++			panic("LINUX64: no room below VM_MIN_KERNEL_ADDRESS for a physical aperture of %llu MiB",
+ 			    (unsigned long long)(real_phys_size >> 20));
+ 		}
+ 		ptov_table[0].pa = args->topOfKernelData;
+@@ -2007,10 +2008,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+ 		physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+ 		if (linux64_hook) {
+-			/* LINUX64: the kernel's static range ends with its own data again; the aperture is elsewhere (above) */
++			/* LINUX64: the kernel's static range ends with its own data again; the aperture is below VM_MIN_KERNEL_ADDRESS */
+ 			static_memory_end = phystokv(args->topOfKernelData);
+-			if (physmap_end > LOW_GLOBAL_BASE_ADDRESS) {
+-				panic("LINUX64: no room below the kernel for a physical aperture of %llu MiB",
++			if (physmap_end > VM_MIN_KERNEL_ADDRESS) {
++				panic("LINUX64: no room below VM_MIN_KERNEL_ADDRESS for a physical aperture of %llu MiB",
+ 				    (unsigned long long)(real_phys_size >> 20));
+ 			}
+ 		}
