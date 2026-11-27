@@ -1,0 +1,314 @@
+From: xnulinux
+Subject: [PATCH] linux64: map 4 KiB DRM ranges directly into 4 KiB L3 PTEs under vm16k=1
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 381d56e..2fb18d3 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -16424,3 +16424,146 @@ native_pmap_user_mappings(ppnum_t ppnum, void **first_pmap, uint64_t *first_va,
+ 	pvh_unlock(pai);
+ 	return count;
+ }
++
++/*
++ * LINUX64 (xnulinux): map scattered 4 KiB external physical ranges (Linux GPU DMA-BUF / shm)
++ * directly into 4 KiB hardware L3 PTEs inside a VM_PAGE_SIZE-aligned user virtual region.
++ * Under vm16k=1 (PAGE_RATIO == 4), each 16 KiB software slot holds up to 4 independent 4 KiB PTEs
++ * with one ptd_info refcnt/wiredcnt and wired_mem ledger credit so pmap_remove() tears it down
++ * identically to a normal unmanaged wired mapping.
++ */
++kern_return_t
++pmap_enter_4k_range(
++	pmap_t                          pmap,
++	vm_map_address_t                va,
++	const struct linux64_drm_range  *ranges,
++	uint32_t                        nranges,
++	vm_prot_t                       prot)
++{
++	if (!pmap || pmap == kernel_pmap || pmap->type != PMAP_TYPE_USER || linux64_el0) {
++		return KERN_NOT_SUPPORTED;
++	}
++	if (!ranges || nranges == 0 || (va & PAGE_MASK) != 0) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	uint64_t total_bytes = 0;
++	for (uint32_t i = 0; i < nranges; i++) {
++		uint64_t rpa = ranges[i].pa;
++		uint64_t rlen = ranges[i].len;
++		uint64_t rend;
++		if (rlen == 0 || ((rpa | rlen) & ARM_PGMASK) != 0) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		if (os_add_overflow(rpa, rlen, &rend) || os_add_overflow(total_bytes, rlen, &total_bytes)) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		for (uint64_t off = 0; off < rlen; off += ARM_PGBYTES) {
++			if (pa_valid((pmap_paddr_t)(rpa + off))) {
++				return KERN_INVALID_ARGUMENT;
++			}
++		}
++	}
++
++	vm_map_address_t va_end;
++	if (total_bytes == 0 || os_add_overflow(va, round_page_64(total_bytes), &va_end) ||
++	    va < pmap->min || va_end > pmap->max) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
++	const vm_map_size_t hw_page_size = pt_attr_page_size(pt_attr);
++	const vm_map_size_t slot_size = hw_page_size * PAGE_RATIO;
++	const pt_entry_t base_bits = ARM_PTE_TYPE_VALID | ARM_PTE_WIRED | ARM_PTE_AF | ARM_PTE_NG |
++	    pt_attr_leaf_xn(pt_attr) |
++	    ((prot & VM_PROT_WRITE) ? pt_attr_leaf_rw(pt_attr) : pt_attr_leaf_ro(pt_attr));
++
++	uint32_t ri = 0;
++	uint64_t roff = 0;
++	uint64_t remaining = total_bytes;
++	vm_map_address_t slot_va = va;
++	vm_map_address_t mapped_end = va;
++	kern_return_t kr = KERN_SUCCESS;
++	bool locked = false;
++	uint32_t batch = 0;
++
++	while (remaining > 0) {
++		if (!locked) {
++			pmap_lock(pmap, PMAP_LOCK_EXCLUSIVE);
++			locked = true;
++			batch = 0;
++		}
++
++		pt_entry_t *pte_p = pmap_pte(pmap, slot_va);
++		while (pte_p == PT_ENTRY_NULL) {
++			pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++			locked = false;
++			kr = pmap_expand(pmap, slot_va, 0, pt_attr_leaf_level(pt_attr));
++			if (kr != KERN_SUCCESS) {
++				goto fail;
++			}
++			pmap_lock(pmap, PMAP_LOCK_EXCLUSIVE);
++			locked = true;
++			batch = 0;
++			pte_p = pmap_pte(pmap, slot_va);
++		}
++
++		if (__improbable(ptep_get_pmap(pte_p) != pmap)) {
++			panic("%s: pte %p owned by pmap %p instead of %p", __func__, pte_p, ptep_get_pmap(pte_p), pmap);
++		}
++
++		for (unsigned int k = 0; k < PAGE_RATIO; k++) {
++			if (pte_p[k] != ARM_PTE_EMPTY) {
++				kr = KERN_FAILURE;
++				goto fail;
++			}
++		}
++
++		uint64_t rem_pages = remaining >> ARM_PGSHIFT;
++		unsigned int n_sub = (rem_pages >= PAGE_RATIO) ? (unsigned int)PAGE_RATIO : (unsigned int)rem_pages;
++
++		for (unsigned int k = 0; k < n_sub; k++) {
++			while (roff >= ranges[ri].len) {
++				ri++;
++				roff = 0;
++			}
++			pmap_paddr_t cur_pa = (pmap_paddr_t)(ranges[ri].pa + roff);
++			roff += hw_page_size;
++			remaining -= hw_page_size;
++			pte_p[k] = pa_to_pte(cur_pa) | base_bits | wimg_to_pte(VM_WIMG_COPYBACK, cur_pa);
++		}
++
++		ptd_info_t *ptd_info = ptep_get_info(pte_p);
++		OSAddAtomic16(1, (SInt16 *)&ptd_info->refcnt);
++		OSAddAtomic16(1, (SInt16 *)&ptd_info->wiredcnt);
++		pmap_ledger_credit(pmap, task_ledgers.wired_mem, slot_size);
++
++		slot_va += slot_size;
++		mapped_end = slot_va;
++
++		if (++batch >= 256 && remaining > 0) {
++			FLUSH_PTE_STRONG();
++			__builtin_arm_isb(ISB_SY);
++			pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++			locked = false;
++		}
++	}
++
++	if (locked) {
++		FLUSH_PTE_STRONG();
++		__builtin_arm_isb(ISB_SY);
++		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++	}
++	return KERN_SUCCESS;
++
++fail:
++	if (locked) {
++		FLUSH_PTE_STRONG();
++		__builtin_arm_isb(ISB_SY);
++		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++	}
++	if (mapped_end > va) {
++		pmap_remove(pmap, va, mapped_end);
++	}
++	return kr;
++}
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+index 2671903..7a75e12 100644
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -1150,6 +1150,17 @@ pmap_txm_allocate_page(void);
+ 
+ #endif /* CONFIG_SPTM */
+ 
++struct linux64_drm_range {
++	uint64_t pa;
++	uint64_t len;
++};
++
++extern kern_return_t pmap_enter_4k_range(
++	pmap_t                          pmap,
++	vm_map_address_t                va,
++	const struct linux64_drm_range  *ranges,
++	uint32_t                        nranges,
++	vm_prot_t                       prot);
+ 
+ #endif  /* KERNEL_PRIVATE */
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 8edd104..d27b35a 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -25880,3 +25880,133 @@ vm_map_maybe_serial_id(vm_map_t maybe_vm_map)
+ {
+ 	return maybe_vm_map != NULL ? maybe_vm_map->serial_id : VM_MAP_SERIAL_NONE;
+ }
++
++struct linux64_drm_4k_mapping {
++	vm_map_t        map;
++	vm_map_offset_t va;
++	vm_map_size_t   size;
++	vm_object_t     object;
++};
++
++/*
++ * Reserve a VM_PAGE_SIZE-aligned hole in task->map backed by an unpageable VM_PROT_NONE object
++ * (so vm_fault / vm_protect cannot overwrite subpage PTEs, while vm_map_remove and task_terminate
++ * still invoke pmap_remove) and populate its 4 KiB hardware PTEs with Linux physical ranges.
++ */
++kern_return_t linux64_drm_map_4k(
++	task_t                          task,
++	const struct linux64_drm_range  *ranges,
++	uint32_t                        nranges,
++	uint64_t                        *va_out,
++	void                            **handle_out);
++kern_return_t
++linux64_drm_map_4k(
++	task_t                          task,
++	const struct linux64_drm_range  *ranges,
++	uint32_t                        nranges,
++	uint64_t                        *va_out,
++	void                            **handle_out)
++{
++	if (!task || !ranges || nranges == 0 || !va_out || !handle_out) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	*va_out = 0;
++	*handle_out = NULL;
++
++	uint64_t total_bytes = 0;
++	for (uint32_t i = 0; i < nranges; i++) {
++		if (ranges[i].len == 0 || ((ranges[i].pa | ranges[i].len) & ARM_PGMASK) != 0) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		if (os_add_overflow(total_bytes, ranges[i].len, &total_bytes)) {
++			return KERN_INVALID_ARGUMENT;
++		}
++	}
++	if (total_bytes == 0) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	vm_map_size_t vm_size = round_page_64(total_bytes);
++	if (vm_size < total_bytes) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	vm_map_t map = get_task_map_reference(task);
++	if (map == VM_MAP_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	struct linux64_drm_4k_mapping *h = kalloc_type(struct linux64_drm_4k_mapping, Z_WAITOK | Z_ZERO);
++	if (!h) {
++		vm_map_deallocate(map);
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	vm_object_t obj = vm_object_allocate(vm_size, map->serial_id);
++	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
++	vm_object_reference(obj);
++
++	vm_map_offset_t va = 0;
++	kern_return_t kr = vm_map_enter(map, &va, vm_size, 0,
++	    VM_MAP_KERNEL_FLAGS_ANYWHERE(.vm_tag = VM_KERN_MEMORY_IOKIT),
++	    obj, 0, FALSE, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE);
++	if (kr != KERN_SUCCESS) {
++		vm_object_deallocate(obj);
++		vm_object_deallocate(obj);
++		kfree_type(struct linux64_drm_4k_mapping, h);
++		vm_map_deallocate(map);
++		return kr;
++	}
++
++	kr = pmap_enter_4k_range(map->pmap, va, ranges, nranges, VM_PROT_READ | VM_PROT_WRITE);
++	if (kr != KERN_SUCCESS) {
++		vm_map_remove(map, va, va + vm_size);
++		vm_object_deallocate(obj);
++		kfree_type(struct linux64_drm_4k_mapping, h);
++		vm_map_deallocate(map);
++		return kr;
++	}
++
++	h->map = map;
++	h->va = va;
++	h->size = vm_size;
++	h->object = obj;
++	*va_out = (uint64_t)va;
++	*handle_out = h;
++	return KERN_SUCCESS;
++}
++
++void linux64_drm_unmap_4k(void *handle);
++void
++linux64_drm_unmap_4k(void *handle)
++{
++	struct linux64_drm_4k_mapping *h = (struct linux64_drm_4k_mapping *)handle;
++	if (!h) {
++		return;
++	}
++
++	vm_map_offset_t cur = h->va;
++	vm_map_offset_t end = h->va + h->size;
++
++	vm_map_ilk_lock(h->map);
++	while (cur < end) {
++		vm_map_entry_t entry = VM_MAP_ENTRY_NULL;
++		if (!vm_map_lookup_or_next(h->map, cur, &entry) &&
++		    (entry == vm_map_to_entry(h->map) || entry->vme_start >= end)) {
++			break;
++		}
++		vm_map_offset_t sub_start = MAX(cur, entry->vme_start);
++		vm_map_offset_t sub_end = MIN(end, entry->vme_end);
++		if (!entry->is_sub_map && !VME_IS_SENTINEL(entry) && VME_OBJECT(entry) == h->object) {
++			vm_map_ilk_unlock(h->map);
++			vm_map_remove(h->map, sub_start, sub_end);
++			vm_map_ilk_lock(h->map);
++		}
++		cur = sub_end;
++	}
++	vm_map_ilk_unlock(h->map);
++
++	vm_object_deallocate(h->object);
++	vm_map_deallocate(h->map);
++	kfree_type(struct linux64_drm_4k_mapping, h);
++}

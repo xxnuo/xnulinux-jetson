@@ -192,11 +192,7 @@ elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   done
   if [ "$DRM_READY" = 1 ]; then
     echo "gpu: xnudrmd ready on /dev/dri/renderD128 (journalctl -u xnudrmd)"
-    # The virglrenderer backend's shared memory is Linux's 4 KB pages, wherever they are: XnuDrm cannot map them into a
-    # task whose VM pages are 16 KB (xnu.ko's default), so the hosted system gets 4 KB VM pages (override: XNU_ARGS)
-    if sudo journalctl _SYSTEMD_INVOCATION_ID="$DRM_INV" -q --no-pager 2>/dev/null | grep "serving virglrenderer" >/dev/null; then
-      VM16K=vm16k=0
-    fi
+    # XnuDrm maps virglrenderer's 4 KB Linux pages directly into 4 KB L3 PTEs even under vm16k=1 (override: XNU_ARGS=vm16k=0)
     # GPU name for System Information (override: GPU_MODEL=)
     GPU_MODEL=${GPU_MODEL:-$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)}
   else
