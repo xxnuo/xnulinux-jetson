@@ -14,7 +14,7 @@
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
-#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
+#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port|unix:/path: gpu/xnu-m2v-remote)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
 #   CARVE_BASE  CARVE_MB  CPU_LIST  INSMOD_LOG (/var/tmp/xnu-insmod.log)  LOG_DIR (/var/log/xnulinux)  XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -149,7 +149,35 @@ done
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
 sudo systemctl stop xnudrmd 2>/dev/null || true
 sudo systemctl reset-failed xnudrmd 2>/dev/null || true
-if [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
+if [ "$GPU" = remote ]; then
+  # The renderer is xm2v-server (another machine or same-host loopback/unix socket; gpu/xnu-m2v-remote).
+  # xm2v-relay takes xnudrmd's place on /dev/xnu-hostcall and keeps VM16K at its default (vm16k=1).
+  : "${GPU_REMOTE:?GPU=remote needs GPU_REMOTE=host:port or unix:/path (the machine that runs xm2v-server)}"
+  bash gpu/xnu-m2v-remote/build.sh relay
+  if [[ "$GPU_REMOTE" == unix:* ]]; then
+    RELAY_ARGS=("$GPU_REMOTE")
+  else
+    RELAY_ARGS=("${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}")
+  fi
+  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-m2v-remote/xm2v-relay" "${RELAY_ARGS[@]}"
+  DRM_READY=0
+  DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
+  for _ in $(seq 1 50); do
+    if [ -n "$DRM_INV" ] && sudo journalctl _SYSTEMD_INVOCATION_ID="$DRM_INV" -q --no-pager 2>/dev/null | grep "xm2v-relay: serving" >/dev/null; then
+      DRM_READY=1; break
+    fi
+    DRM_STATE=$(systemctl show -p ActiveState --value xnudrmd 2>/dev/null || true)
+    [ "$DRM_STATE" = active ] || [ "$DRM_STATE" = activating ] || break
+    sleep 0.1
+  done
+  [ "$DRM_READY" = 1 ] || { echo "gpu: xm2v-relay did not start (journalctl -u xnudrmd)" >&2; sudo systemctl stop xnudrmd 2>/dev/null || true; exit 1; }
+  echo "gpu: the renderer is $GPU_REMOTE (xm2v-relay: journalctl -u xnudrmd)"
+  BOOTARGS="$BOOTARGS xm2v-remote=1"
+  case "$GPU_REMOTE" in
+    unix:*|127.0.0.1:*|localhost:*|\[::1\]:*)
+      GPU_MODEL=${GPU_MODEL:-$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)} ;;
+  esac
+elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   make -s -C gpu/xnu-drm >/dev/null
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
   sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
