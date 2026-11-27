@@ -1,0 +1,100 @@
+From: xnulinux
+Subject: [PATCH] linux64: emulate ARMv8.2-SHA3 SIMD instructions for EL0
+
+Hosted CPUs without FEAT_SHA3 (such as Cortex-A78AE on Jetson Orin) trap EL0
+ARMv8.2-SHA3 Advanced SIMD instructions (EOR3, BCAX, RAX1, XAR) as
+ESR_EC_UNCATEGORIZED. Emulate them in handle_uncategorized() when linux64_hook
+is set: flush live UTCB host FPU state into thread->machine.uNeon->ns_64,
+compute V[Rd], invalidate cached host FPU state, and advance pc by 4.
+---
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index bbc634a..5148659 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1393,6 +1393,75 @@ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ 	return false;
+ }
+ 
++/*
++ * LINUX64 (xnulinux): emulate ARMv8.2-SHA3 Advanced SIMD instructions (EOR3, BCAX, RAX1, XAR) for EL0 on hosted
++ * CPUs lacking FEAT_SHA3 (e.g. Cortex-A78AE).
++ */
++static bool
++linux64_emulate_sha3(arm_saved_state_t *state)
++{
++	if (!linux64_hook || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		return false;
++	}
++
++	uint32_t insn = 0;
++	if (copyin(get_saved_state_pc(state), &insn, sizeof(insn)) != 0) {
++		return false;
++	}
++
++	bool is_eor3 = (insn & 0xffe08000u) == 0xce000000u;
++	bool is_bcax = (insn & 0xffe08000u) == 0xce200000u;
++	bool is_rax1 = (insn & 0xffe0fc00u) == 0xce608c00u;
++	bool is_xar  = (insn & 0xffe00000u) == 0xce800000u;
++	if (!is_eor3 && !is_bcax && !is_rax1 && !is_xar) {
++		return false;
++	}
++
++	thread_t thread = current_thread();
++	if (thread == THREAD_NULL || thread->machine.uNeon == NULL || !is_neon_saved_state64(thread->machine.uNeon)) {
++		return false;
++	}
++
++	/* In UTCB EL0 mode the live vector registers stay on the host until flushed. */
++	linux64_el0_fpu_flush(thread);
++
++	arm_neon_saved_state64_t *ns64 = neon_state64(thread->machine.uNeon);
++	unsigned rd = insn & 0x1fu;
++	unsigned rn = (insn >> 5) & 0x1fu;
++	unsigned rm = (insn >> 16) & 0x1fu;
++
++	uint64_t vn[2], vm[2], res[2];
++	memcpy(vn, &ns64->v.q[rn], sizeof(vn));
++	memcpy(vm, &ns64->v.q[rm], sizeof(vm));
++
++	if (is_eor3 || is_bcax) {
++		unsigned ra = (insn >> 10) & 0x1fu;
++		uint64_t va[2];
++		memcpy(va, &ns64->v.q[ra], sizeof(va));
++		if (is_eor3) {
++			res[0] = vn[0] ^ vm[0] ^ va[0];
++			res[1] = vn[1] ^ vm[1] ^ va[1];
++		} else {
++			res[0] = vn[0] ^ (vm[0] & ~va[0]);
++			res[1] = vn[1] ^ (vm[1] & ~va[1]);
++		}
++	} else if (is_rax1) {
++		res[0] = vn[0] ^ ((vm[0] << 1) | (vm[0] >> 63));
++		res[1] = vn[1] ^ ((vm[1] << 1) | (vm[1] >> 63));
++	} else {
++		unsigned imm6 = (insn >> 10) & 0x3fu;
++		uint64_t x0 = vn[0] ^ vm[0];
++		uint64_t x1 = vn[1] ^ vm[1];
++		res[0] = (imm6 == 0) ? x0 : ((x0 >> imm6) | (x0 << (64 - imm6)));
++		res[1] = (imm6 == 0) ? x1 : ((x1 >> imm6) | (x1 << (64 - imm6)));
++	}
++
++	memcpy(&ns64->v.q[rd], res, sizeof(res));
++	linux64_el0_fpu_invalidate(thread);
++	add_saved_state_pc(state, 4);
++	return true;
++}
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+@@ -1470,6 +1539,10 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		}
+ 	}
+ 
++	if ((instr & 0xfe000000u) == 0xce000000u && linux64_emulate_sha3(state)) {
++		return;
++	}
++
+ 	if (virt_arm64e_compat_handle(state, instr)) {
+ 		return;
+ 	}
