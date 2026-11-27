@@ -9,6 +9,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MESA=26.3.1
 ARCHS=${ARCHS:-arm64 arm64e}
+VENUS_MARCH=${VENUS_MARCH:-armv8.2-a+aes+sha2+pauth}
 W=${W:-$HOME/w/venus-darwin}; OUT=${OUT:-$W/out}; mkdir -p "$W"; cd "$W"
 export PATH=$W/venv/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # Mesa wants Python >= 3.10 (macOS ships 3.9): uv's own when there is uv, else Homebrew's
@@ -25,9 +26,9 @@ cp "$HERE"/../xnu-drm/darwin/* "$HERE"/../xnu-drm/xnudrm_proto.h mesa/src/virtio
 for ARCH in $ARCHS; do
   cat > cross-$ARCH.txt <<X
 [binaries]
-c = ['/usr/bin/clang', '-arch', '$ARCH']
-cpp = ['/usr/bin/clang++', '-arch', '$ARCH']
-objc = ['/usr/bin/clang', '-arch', '$ARCH']
+c = ['/usr/bin/clang', '-arch', '$ARCH', '-march=$VENUS_MARCH']
+cpp = ['/usr/bin/clang++', '-arch', '$ARCH', '-march=$VENUS_MARCH']
+objc = ['/usr/bin/clang', '-arch', '$ARCH', '-march=$VENUS_MARCH']
 ar = '/usr/bin/ar'
 strip = '/usr/bin/strip'
 [host_machine]
@@ -47,4 +48,4 @@ lipo -create $(for a in $ARCHS; do echo "$W/out-$a/lib/libvulkan_virtio.dylib"; 
 lipo -info "$OUT"/lib/libvulkan_virtio.dylib
 mkdir -p "$OUT"/bin
 # the test talks to the driver directly (no loader in the hosted system): vk_icdGetInstanceProcAddr
-/usr/bin/clang -arch arm64 -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
+/usr/bin/clang -arch arm64 -march="$VENUS_MARCH" -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
