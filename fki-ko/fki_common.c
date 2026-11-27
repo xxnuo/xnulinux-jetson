@@ -312,9 +312,15 @@ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 	skb_queue_tail(&fki_net_rxq, skb);
-	t = READ_ONCE(fki_idle_task[0]);
-	if (t)
-		wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
+	{
+		int c0 = fki_cpu_map(0);
+
+		if (c0 >= 0 && c0 < nr_cpu_ids) {
+			t = READ_ONCE(fki_idle_task[c0]);
+			if (t)
+				wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
+		}
+	}
 	return NETDEV_TX_OK;
 }
 

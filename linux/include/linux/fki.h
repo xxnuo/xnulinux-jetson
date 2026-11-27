@@ -89,16 +89,18 @@ void fki_random(void *buf, unsigned long len);
 int fki_random_wait(void);
 /*
  * Physically contiguous memory with real physical addresses (for a foreign kernel whose own page tables
- * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
+ * the hardware walks). va is a kernel linear-map address (RW, not executable). Sizes above PAGE_SIZE round up to 2 MiB.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. If that L0 entry is empty,
+ * fki_window_l1() allocates and installs an L1 table page for it (which fki_window_release() tears down). A foreign
+ * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
+void fki_window_release(unsigned long va);
 /*
  * Host-managed foreign kernel memory and high-window mappings (FKI_CAP_HIGH_WINDOW):
  * fki_kmem_alloc allocates backing memory (no multi-GB physical contiguity required), maps it at high_va
