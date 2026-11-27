@@ -244,7 +244,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 static inline void cpu_relax(void)
 {
 #if defined(__aarch64__)
-	__builtin_arm_yield();
+	__asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__)
 	__builtin_ia32_pause();
 #else
