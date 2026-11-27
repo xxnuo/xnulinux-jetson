@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>XnuAudio</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.xnulinux.audio.XnuAudio</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>XnuAudio</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>7A3C1E10-9F4B-4D2A-B8E1-584E55415544</key>
+		<string>XnuAudioPlugInCreate</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>7A3C1E10-9F4B-4D2A-B8E1-584E55415544</string>
+		</array>
+	</dict>
+	<key>AudioServerPlugIn_Network</key>
+	<true/>
+	<key>XnuAudioHost</key>
+	<string>192.168.77.1</string>
+	<key>XnuAudioPort</key>
+	<integer>47130</integer>
+</dict>
+</plist>

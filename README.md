@@ -120,6 +120,10 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    running.
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
+7. Local display/input and audio (optional): `make -C tools/hosted` builds `xnu-sdl-viewer` (60 Hz SDL2 `fb_dump`
+   viewer + HID forwarder; `tools/hosted/xnu-evdev-forward.py` forwards physical `/dev/input/event*` devices). For audio,
+   `tools/hosted/xnu-audio/build-darwin.sh` (on the Mac) builds `XnuAudio.driver`, `enable-audio.sh` installs it in the
+   guest, and `tools/hosted/xnu-audio/xnu-audio-recv.py` plays the UDP PCM stream via `pw-play`/`aplay`.
 
 ## Repository layout and licenses
 
