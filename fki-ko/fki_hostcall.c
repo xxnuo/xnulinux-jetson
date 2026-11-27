@@ -19,8 +19,11 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/processor.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
@@ -57,6 +60,8 @@ static int hc_open;			/* the service's opens of /dev/xnu-hostcall (0: no service
 
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
 static DEFINE_MUTEX(hc_mutex);		/* one call at a time through the single slot (several CPUs may call) */
+static int hc_poll_us = 200;
+module_param(hc_poll_us, int, 0644);
 
 static void hc_call_body(void *p)
 {
@@ -87,8 +92,22 @@ static void hc_call_body(void *p)
 	hc_state = 1;
 	spin_unlock(&hc_lock);
 	wake_up_interruptible(&hc_req_wait);
+	{
+		int poll_us = READ_ONCE(hc_poll_us);
+
+		if (poll_us > 0 && !(READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open))) {
+			u64 deadline = ktime_get_ns() + (u64)poll_us * 1000ULL;
+
+			while (!(READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open))) {
+				if (need_resched() || ktime_get_ns() >= deadline)
+					break;
+				cpu_relax();
+			}
+		}
+	}
 	/* until the reply, or the service closing its device with the call unanswered */
-	wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	if (READ_ONCE(hc_state) != 3 && READ_ONCE(hc_open))
+		wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
 	spin_lock(&hc_lock);
 	if (hc_state != 3) {
 		r = hc_open ? -ETIMEDOUT : -ENODEV;
@@ -134,6 +153,19 @@ static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
 	u64 seq;
 	int err;
 
+	{
+		int poll_us = READ_ONCE(hc_poll_us);
+
+		if (poll_us > 0 && READ_ONCE(hc_state) != 1) {
+			u64 deadline = ktime_get_ns() + (u64)poll_us * 1000ULL;
+
+			while (READ_ONCE(hc_state) != 1) {
+				if (signal_pending(current) || need_resched() || ktime_get_ns() >= deadline)
+					break;
+				cpu_relax();
+			}
+		}
+	}
 	err = wait_event_interruptible(hc_req_wait, READ_ONCE(hc_state) == 1);
 	if (err)
 		return err;
