@@ -28,6 +28,15 @@
 	msr	tcr_el1, x10
 	ldr	x10, [x9, #432]
 	msr	ttbr0_el1, x10
+	adrp	x10, xnu_vbar_mode
+	ldr	w10, [x10, :lo12:xnu_vbar_mode]
+	cbz	w10, .Lto_xnu_vbar_done_\@
+	mrs	x10, vbar_el1
+	str	x10, [x9, #472]
+	adrp	x10, xnu_el1_vectors
+	add	x10, x10, :lo12:xnu_el1_vectors
+	msr	vbar_el1, x10
+.Lto_xnu_vbar_done_\@:
 	isb
 	tlbi	vmalle1
 	dsb	nsh
@@ -42,6 +51,12 @@
 	msr	tcr_el1, x10
 	ldr	x10, [x9, #416]
 	msr	ttbr0_el1, x10
+	adrp	x10, xnu_vbar_mode
+	ldr	w10, [x10, :lo12:xnu_vbar_mode]
+	cbz	w10, .Lto_linux_vbar_done_\@
+	ldr	x10, [x9, #472]
+	msr	vbar_el1, x10
+.Lto_linux_vbar_done_\@:
 	isb
 	tlbi	vmalle1
 	dsb	nsh
@@ -52,6 +67,7 @@
 	.globl	xnu_world_call
 	.type	xnu_world_call, %function
 xnu_world_call:
+	hint	#34			/* bti c */
 	W(x9)
 	str	x18, [x9, #464]
 	stp	x19, x20, [x9, #0]
@@ -119,6 +135,7 @@ xnu_world_abort_mm:			/* from a fault in XNU: XNU's user half is live */
 	.globl	xnu_world_fault_abort
 	.type	xnu_world_fault_abort, %function
 xnu_world_fault_abort:			/* exception return here: XNU keys live, XNU stack */
+	hint	#38			/* bti jc */
 	W(x9)
 	add	x0, x9, #240		/* load Linux keys */
 	add	x1, x9, #328		/* save XNU keys */
@@ -188,6 +205,7 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	.globl	xnu_fault_tramp
 	.type	xnu_fault_tramp, %function
 xnu_fault_tramp:
+	hint	#38			/* bti jc */
 	sub	sp, sp, #256
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
@@ -248,6 +266,7 @@ xnu_fault_tramp:
 	.globl	xnu_world_call_el0
 	.type	xnu_world_call_el0, %function
 xnu_world_call_el0:
+	hint	#34			/* bti c */
 	W_EL0(x9)
 	str	x18, [x9, #464]
 	stp	x19, x20, [x9, #0]
@@ -347,3 +366,96 @@ xnu_world_upcall_el0:
 .Lpac_fail_el0:
 	bl	xnu_world_pac_abort_el0
 	.size	xnu_world_upcall_el0, . - xnu_world_upcall_el0
+
+/*
+ * EL1 fault vector table for XNU when Linux lacks CONFIG_KPROBES: swapped into VBAR_EL1 across TO_XNU_MM/TO_LINUX_MM.
+ * IRQs, FIQs, SError and Debug remain masked while in XNU; only EL1h synchronous exceptions are expected.
+ */
+	.align	11
+	.globl	xnu_el1_vectors
+xnu_el1_vectors:
+	.rept	4			/* Current EL with SP0: switch to SP_EL1 before saving frame */
+	msr	spsel, #1
+	b	xnu_el1_unexpected
+	.align	7
+	.endr
+	b	xnu_el1_sync		/* Current EL with SPx: synchronous */
+	.align	7
+	.rept	11			/* Current EL SPx irq/fiq/serror, Lower EL AArch64/AArch32 */
+	b	xnu_el1_unexpected
+	.align	7
+	.endr
+
+.macro SAVE_VBAR_FRAME
+	sub	sp, sp, #272
+	stp	x0, x1, [sp, #0]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x17, [sp, #128]
+	stp	x18, x19, [sp, #144]
+	stp	x20, x21, [sp, #160]
+	stp	x22, x23, [sp, #176]
+	stp	x24, x25, [sp, #192]
+	stp	x26, x27, [sp, #208]
+	stp	x28, x29, [sp, #224]
+	str	x30, [sp, #240]
+	mrs	x0, spsr_el1
+	str	x0, [sp, #248]
+	mrs	x0, elr_el1
+	str	x0, [sp, #256]
+.endm
+
+.macro RESTORE_VBAR_FRAME
+	ldr	x0, [sp, #248]
+	msr	spsr_el1, x0
+	ldp	x0, x1, [sp, #0]
+	ldp	x2, x3, [sp, #16]
+	ldp	x4, x5, [sp, #32]
+	ldp	x6, x7, [sp, #48]
+	ldp	x8, x9, [sp, #64]
+	ldp	x10, x11, [sp, #80]
+	ldp	x12, x13, [sp, #96]
+	ldp	x14, x15, [sp, #112]
+	ldp	x16, x17, [sp, #128]
+	ldp	x18, x19, [sp, #144]
+	ldp	x20, x21, [sp, #160]
+	ldp	x22, x23, [sp, #176]
+	ldp	x24, x25, [sp, #192]
+	ldp	x26, x27, [sp, #208]
+	ldp	x28, x29, [sp, #224]
+	ldr	x30, [sp, #240]
+	add	sp, sp, #272
+	eret
+.endm
+
+	.type	xnu_el1_sync, %function
+xnu_el1_sync:
+	SAVE_VBAR_FRAME
+	mov	x0, sp
+	bl	xnu_vbar_sync_handler
+	cbz	x0, .Lxnu_vbar_forward
+.Lxnu_vbar_ret:
+	msr	elr_el1, x0
+	RESTORE_VBAR_FRAME
+.Lxnu_vbar_forward:
+	W(x9)
+	ldr	x10, [x9, #472]
+	msr	vbar_el1, x10
+	isb
+	ldr	x0, [sp, #256]
+	msr	elr_el1, x0
+	RESTORE_VBAR_FRAME
+	.size	xnu_el1_sync, . - xnu_el1_sync
+
+	.type	xnu_el1_unexpected, %function
+xnu_el1_unexpected:
+	SAVE_VBAR_FRAME
+	mov	x0, sp
+	bl	xnu_vbar_unexpected_handler
+	b	.Lxnu_vbar_ret
+	.size	xnu_el1_unexpected, . - xnu_el1_unexpected

@@ -66,6 +66,9 @@ static pgd_t *p_swapper_pg_dir;
 static set_swapper_pgd_fn p_set_swapper_pgd;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
+static unsigned long kallsyms_addr;
+module_param(kallsyms_addr, ulong, 0444);
+
 static int fki_resolve(void)
 {
 	static unsigned long (*lookup)(const char *);
@@ -74,10 +77,14 @@ static int fki_resolve(void)
 	if (p_set_memory_x)
 		return 0;
 	if (!lookup) {
-		if (register_kprobe(&kp))
+		if (register_kprobe(&kp) == 0) {
+			lookup = (void *)kp.addr;
+			unregister_kprobe(&kp);
+		} else if (kallsyms_addr) {
+			lookup = (void *)kallsyms_addr;
+		} else {
 			return -ENOENT;
-		lookup = (void *)kp.addr;
-		unregister_kprobe(&kp);
+		}
 	}
 	p_set_memory_x = (set_memory_fn)lookup("set_memory_x");
 	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
@@ -166,7 +173,7 @@ void fki_fpsimd_forget(void)
 #endif
 }
 
-__attribute__((target("branch-protection=none"))) unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved)
+__attribute__((target("branch-protection=bti"))) unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved)
 {
 	unsigned long flags;
 
@@ -179,7 +186,7 @@ __attribute__((target("branch-protection=none"))) unsigned long fki_enter(const 
 }
 EXPORT_SYMBOL(fki_enter);
 
-__attribute__((target("branch-protection=none"))) void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved)
+__attribute__((target("branch-protection=bti"))) void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved)
 {
 	keys_write(saved);
 	local_irq_restore(cookie);
@@ -187,7 +194,7 @@ __attribute__((target("branch-protection=none"))) void fki_leave(unsigned long c
 }
 EXPORT_SYMBOL(fki_leave);
 
-__attribute__((target("branch-protection=none"))) int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save)
+__attribute__((target("branch-protection=bti"))) int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save)
 {
 	keys_read(save);
 	keys_write(load);

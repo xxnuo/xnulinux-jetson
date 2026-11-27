@@ -46,7 +46,12 @@ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 
-K=/lib/modules/$(uname -r)/build
+K=${KDIR:-/lib/modules/$(uname -r)/build}
+if [ ! -f "$K/Makefile" ]; then
+  K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$(uname -r)*/Makefile" -print -quit 2>/dev/null || true)
+  [ -n "$K_CAND" ] && K=$(dirname "$K_CAND")
+fi
+[ -f "$K/Makefile" ] || { echo "missing kernel build tree ($K)" >&2; exit 1; }
 build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
   local log ko; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
@@ -81,10 +86,26 @@ if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)"
    [ "$((CUR_BASE))" != "$((WANT_BASE))" ] || [ "$((CUR_MB))" != "$((WANT_MB))" ] || [ "$CUR_CPULIST" != "$WANT_CPULIST" ]; then
   FKI_RELOAD=1
 fi
+KALLSYMS_ARG=
+if [[ " ${FKI_ARGS:-} " != *" kallsyms_addr="* ]]; then
+  KPROBES_ON=1
+  if [ -r /proc/config.gz ]; then
+    zgrep -qx 'CONFIG_KPROBES=y' /proc/config.gz 2>/dev/null || KPROBES_ON=0
+  elif [ -r "/boot/config-$(uname -r)" ]; then
+    grep -qx 'CONFIG_KPROBES=y' "/boot/config-$(uname -r)" 2>/dev/null || KPROBES_ON=0
+  fi
+  if [ "$KPROBES_ON" = 0 ]; then
+    KA=$(sudo awk '$3 == "kallsyms_lookup_name" { print "0x"$1; exit }' /proc/kallsyms 2>/dev/null || true)
+    if [ -n "$KA" ]; then
+      KALLSYMS_ARG="kallsyms_addr=$KA"
+      [ "$(cat /sys/module/fki/parameters/kallsyms_addr 2>/dev/null || echo 0)" = 0 ] && FKI_RELOAD=1
+    fi
+  fi
+fi
 if [ "$FKI_RELOAD" = 1 ]; then
   sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
   sudo rmmod fki 2>/dev/null || true
-  sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+  sudo insmod fki-ko/fki.ko $CARVE $KALLSYMS_ARG ${FKI_ARGS:-}
 fi
 if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
   echo "fki: dynamic alloc_contig/CMA mode (carve_mb=0)"
