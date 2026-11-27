@@ -13,7 +13,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index 805c3b4..a1b2c3d 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1468,7 +1468,12 @@ int
+@@ -1469,6 +1469,11 @@ int
  ml_get_cpu_number(uint32_t phys_id)
  {
 -	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
