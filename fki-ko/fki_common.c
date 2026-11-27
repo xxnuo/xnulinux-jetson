@@ -21,6 +21,7 @@
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -29,6 +30,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/timekeeping.h>
 
 int fki_version(void)
@@ -420,6 +422,86 @@ EXPORT_SYMBOL(fki_file_open);
 
 #define FKI_FILE_CHUNK (1024UL << 10)
 #define FKI_FILE_KMALLOC_MAX (64UL << 10)
+#define FKI_BOUNCE_POOL_SLOTS 16
+
+static DEFINE_MUTEX(fki_bounce_init_lock);
+static DEFINE_SPINLOCK(fki_bounce_lock);
+static void *fki_bounce_pool[FKI_BOUNCE_POOL_SLOTS];
+static u16 fki_bounce_busy;
+static bool fki_bounce_ready;
+
+static void fki_bounce_ensure_init(void)
+{
+	int i;
+
+	if (likely(smp_load_acquire(&fki_bounce_ready)))
+		return;
+	mutex_lock(&fki_bounce_init_lock);
+	if (!fki_bounce_ready) {
+		for (i = 0; i < FKI_BOUNCE_POOL_SLOTS; i++) {
+			if (!fki_bounce_pool[i])
+				fki_bounce_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
+		}
+		smp_store_release(&fki_bounce_ready, true);
+	}
+	mutex_unlock(&fki_bounce_init_lock);
+}
+
+static void *fki_bounce_get(unsigned long alloc_len, int *slot_out)
+{
+	unsigned long flags;
+	int slot = -1, i;
+
+	fki_bounce_ensure_init();
+	spin_lock_irqsave(&fki_bounce_lock, flags);
+	for (i = 0; i < FKI_BOUNCE_POOL_SLOTS; i++) {
+		if (!(fki_bounce_busy & (1U << i)) && fki_bounce_pool[i]) {
+			fki_bounce_busy |= (1U << i);
+			slot = i;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&fki_bounce_lock, flags);
+	if (slot >= 0) {
+		*slot_out = slot;
+		return fki_bounce_pool[slot];
+	}
+	*slot_out = -1;
+	return alloc_len <= FKI_FILE_KMALLOC_MAX ? kmalloc(alloc_len, GFP_KERNEL)
+						 : kvmalloc(alloc_len, GFP_KERNEL);
+}
+
+static void fki_bounce_put(void *bounce, int slot, unsigned long alloc_len)
+{
+	if (!bounce)
+		return;
+	if (slot >= 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&fki_bounce_lock, flags);
+		fki_bounce_busy &= ~(1U << slot);
+		spin_unlock_irqrestore(&fki_bounce_lock, flags);
+		return;
+	}
+	if (alloc_len <= FKI_FILE_KMALLOC_MAX)
+		kfree(bounce);
+	else
+		kvfree(bounce);
+}
+
+static void fki_bounce_free_all(void)
+{
+	int i;
+
+	mutex_lock(&fki_bounce_init_lock);
+	for (i = 0; i < FKI_BOUNCE_POOL_SLOTS; i++) {
+		kvfree(fki_bounce_pool[i]);
+		fki_bounce_pool[i] = NULL;
+	}
+	fki_bounce_busy = 0;
+	smp_store_release(&fki_bounce_ready, false);
+	mutex_unlock(&fki_bounce_init_lock);
+}
 
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 struct fki_file_args { void *file; int write; void *buf; unsigned long len; fki_u64 off; long ret; };
@@ -444,14 +526,16 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 {
 	struct file *f = file;
 	unsigned long alloc_len = min(len, FKI_FILE_CHUNK);
-	bool use_kmalloc = alloc_len <= FKI_FILE_KMALLOC_MAX;
 	unsigned long done = 0;
 	long ret = 0;
+	int slot = -1;
 	void *bounce;
 
+	if (!len)
+		return 0;
 	local_irq_enable();
 	preempt_enable();
-	bounce = use_kmalloc ? kmalloc(alloc_len, GFP_KERNEL) : kvmalloc(alloc_len, GFP_KERNEL);
+	bounce = fki_bounce_get(alloc_len, &slot);
 	if (!bounce)
 		ret = -ENOMEM;
 	while (bounce && done < len) {
@@ -480,10 +564,7 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 		if ((unsigned long)r < n)
 			break;
 	}
-	if (use_kmalloc)
-		kfree(bounce);
-	else
-		kvfree(bounce);
+	fki_bounce_put(bounce, slot, alloc_len);
 	preempt_disable();
 	local_irq_disable();
 	return ret < 0 && !done ? ret : (long)done;
@@ -549,6 +630,7 @@ static void __exit fki_exit(void)
 		fki_netdev = NULL;
 	}
 	skb_queue_purge(&fki_net_rxq);
+	fki_bounce_free_all();
 	fki_arch_exit();
 }
 module_init(fki_init);
