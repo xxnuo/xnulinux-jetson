@@ -138,11 +138,10 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   for f in /proc/irq/*/smp_affinity; do echo "$MASK" | sudo tee "$f" >/dev/null 2>&1 || true; done
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
 fi
-# XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
-# one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
-XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
-for c in $XLIST; do
-  for f in /sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true; done
+# XNU and host-service CPUs stay out of Linux's deep idle states: deep c7 wakeup on HOSTCPUS adds 3.5x GPU fence latency
+# (1.18 -> 0.33 ms on Orin), while stop/collect() re-enables state[1-9]* across all CPUs on exit.
+for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
+  [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true
 done
 # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
 # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
