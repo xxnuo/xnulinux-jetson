@@ -150,7 +150,7 @@ module_param(fb_height, int, 0444);
 static char *fb_dump;
 module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
-module_param(fb_dump_ms, int, 0444);
+module_param(fb_dump_ms, int, 0644);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
@@ -955,7 +955,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = call == LINUX64_CALL_NET_SEND ? fki_net_send(q->buf, (unsigned long)q->len) : fki_net_recv(q->buf, (unsigned long)q->len);
+		if (call == LINUX64_CALL_NET_SEND)
+			q->result = fki_net_send(q->buf, (unsigned long)q->len);
+		else
+			q->result = fki_net_pending() > 0 ? fki_net_recv(q->buf, (unsigned long)q->len) : 0;
 		return 0;
 	}
 	if (call == LINUX64_CALL_WALLCLOCK) {		/* the host's wall clock for XNU's calendar: a1 -> u64[2] {seconds, nanoseconds} UTC */
@@ -1639,8 +1642,10 @@ static int fb_fn(void *arg)
 	(void)arg;
 	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
-		fki_msleep(fb_dump_ms);
-		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+		int ms = READ_ONCE(fb_dump_ms);
+		fki_msleep(ms > 0 ? ms : 200);
+		if (READ_ONCE(fb_dump_ms) > 0 && !fki_thread_should_stop())
+			fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
 	}
 	fki_file_close(f);
 	return 0;
@@ -2208,7 +2213,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
+		if (fb_off && fb_dump && fb_dump[0] && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
 	}
 	{

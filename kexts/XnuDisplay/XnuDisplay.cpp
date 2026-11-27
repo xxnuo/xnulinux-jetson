@@ -1224,16 +1224,18 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
         return;
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
-    for (uint64_t y = 0; y < copyHeight; y++) {
+    if (format == kFormatBGRA) {
+        if (rowBytes == copyWidth * 4 && fVideo.v_rowBytes == copyWidth * 4) {
+            memcpy(fScanout, bytes + base, copyWidth * 4 * copyHeight);
+        } else {
+            for (uint64_t y = 0; y < copyHeight; y++) {
+                memcpy(fScanout + y * fVideo.v_rowBytes, bytes + base + y * rowBytes, copyWidth * 4);
+            }
+        }
+        lap(fWriteNs);
+    } else for (uint64_t y = 0; y < copyHeight; y++) {
         uint8_t *line = fScanout + y * fVideo.v_rowBytes;
         const uint8_t *source = bytes + base + y * rowBytes;
-        if (format == kFormatBGRA) {
-            memcpy(fLine, source, copyWidth * 4);
-            lap(fReadNs);
-            memcpy(line, fLine, copyWidth * 4);
-            lap(fWriteNs);
-            continue;
-        }
         if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
             memcpy(fLine, source, copyWidth * 4);
             lap(fReadNs);
