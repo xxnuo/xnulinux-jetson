@@ -13,10 +13,15 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pageblock-flags.h>
+#include <linux/pfn.h>
 #include <linux/pgtable.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -51,9 +56,11 @@ EXPORT_SYMBOL(fki_cpu_id);
  */
 typedef int (*set_memory_fn)(unsigned long addr, int numpages);
 typedef struct page *(*alloc_contig_fn)(unsigned long nr_pages, gfp_t gfp, int nid, nodemask_t *nodemask);
+typedef int (*alloc_contig_range_fn)(unsigned long start, unsigned long end, unsigned migratetype, gfp_t gfp_mask);
 typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
 typedef void (*set_swapper_pgd_fn)(pgd_t *pgdp, pgd_t pgd);
 static alloc_contig_fn p_alloc_contig;
+static alloc_contig_range_fn p_alloc_contig_range;
 static free_contig_fn p_free_contig;
 struct cma;
 static struct cma **p_cma_area;	/* the default CMA area (cma= on the command line), if any */
@@ -90,6 +97,7 @@ static int fki_resolve(void)
 	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
 	if (!p_alloc_contig)
 		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
+	p_alloc_contig_range = (alloc_contig_range_fn)lookup("alloc_contig_range");
 	p_free_contig = (free_contig_fn)lookup("free_contig_range");
 	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
 	p_cma_alloc = (void *)lookup("cma_alloc");
@@ -391,6 +399,186 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 	return 0;
 }
 
+#define FKI_MAX_RAM_RANGES 64
+
+struct fki_ram_range {
+	unsigned long start_pfn;
+	unsigned long end_pfn;
+};
+
+struct fki_ram_vec {
+	struct fki_ram_range r[FKI_MAX_RAM_RANGES];
+	int nr;
+};
+
+static int fki_collect_ram_range(struct resource *res, void *arg)
+{
+	struct fki_ram_vec *v = arg;
+	unsigned long start_pfn, end_pfn;
+
+	if (res->end < res->start)
+		return 0;
+	start_pfn = PFN_UP(res->start);
+	end_pfn = (res->end >> PAGE_SHIFT) +
+		  ((res->end & (PAGE_SIZE - 1)) == PAGE_SIZE - 1 ? 1UL : 0UL);
+	if (end_pfn <= start_pfn)
+		return 0;
+	if (v->nr > 0) {
+		struct fki_ram_range *prev = &v->r[v->nr - 1];
+
+		if (start_pfn >= prev->start_pfn && end_pfn <= prev->end_pfn)
+			return 0;
+		if (start_pfn <= prev->end_pfn && end_pfn > prev->end_pfn) {
+			prev->end_pfn = end_pfn;
+			return 0;
+		}
+	}
+	if (v->nr >= FKI_MAX_RAM_RANGES)
+		return 0;
+	v->r[v->nr].start_pfn = start_pfn;
+	v->r[v->nr].end_pfn = end_pfn;
+	v->nr++;
+	return 0;
+}
+
+static bool fki_block_movable_candidate(unsigned long blk, unsigned long end_pfn)
+{
+	unsigned long pfn;
+
+	for (pfn = blk; pfn < end_pfn; pfn++) {
+		struct page *pg;
+
+		if (!pfn_valid(pfn))
+			return false;
+		pg = pfn_to_page(pfn);
+		if (PageReserved(pg) || PageSlab(compound_head(pg)) || PageTable(pg))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Fallback for large contiguous allocations when alloc_contig_pages() steps over
+ * free high-memory runs by +nr_pages (e.g. above a KASLR kernel image). Collect
+ * System RAM ranges first so no resource lock is held across alloc_contig_range().
+ */
+static struct page *fki_contig_alloc_scan(unsigned long n)
+{
+	const unsigned long align = max_t(unsigned long, pageblock_nr_pages, SZ_2M >> PAGE_SHIFT);
+	bool has_kimage = p_stext && p_end && p_kimage_voffset && p_end > p_stext;
+	unsigned long k_start_pfn = 0, k_end_pfn = 0;
+	struct fki_ram_vec *v;
+	int i;
+
+	if (!n)
+		return NULL;
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return NULL;
+	if (has_kimage) {
+		k_start_pfn = PHYS_PFN(p_stext - *p_kimage_voffset);
+		k_end_pfn = PFN_UP(p_end - *p_kimage_voffset);
+	}
+	walk_iomem_res_desc(IORES_DESC_NONE, IORESOURCE_SYSTEM_RAM | IORESOURCE_BUSY,
+			    0, ~0ULL, v, fki_collect_ram_range);
+
+	for (i = 0; i < v->nr; i++) {
+		unsigned long r_start = v->r[i].start_pfn;
+		unsigned long r_end = v->r[i].end_pfn;
+		unsigned long start = ALIGN(r_start, align);
+		unsigned long clean_end = start;
+
+		if (start < r_start || r_end <= start || r_end - start < n)
+			continue;
+
+		while (start <= r_end - n) {
+			unsigned long end = start + n;
+			unsigned long blk, checked = 0;
+			struct zone *z;
+			bool bad = false;
+
+			cond_resched();
+			if (fatal_signal_pending(current)) {
+				kfree(v);
+				return NULL;
+			}
+			if (has_kimage && start < k_end_pfn && k_start_pfn < end) {
+				unsigned long next = ALIGN(k_end_pfn, align);
+
+				if (next <= start)
+					break;
+				start = next;
+				clean_end = start;
+				continue;
+			}
+			if (!pfn_valid(start)) {
+				if (start > ULONG_MAX - align)
+					break;
+				start += align;
+				clean_end = start;
+				continue;
+			}
+			if (!pfn_valid(end - 1)) {
+				unsigned long next = ALIGN(end, align);
+
+				if (next <= start)
+					break;
+				start = next;
+				clean_end = start;
+				continue;
+			}
+			z = page_zone(pfn_to_page(start));
+			if (z != page_zone(pfn_to_page(end - 1))) {
+				unsigned long z_end = ALIGN(zone_end_pfn(z), align);
+
+				if (z_end > start) {
+					start = z_end;
+				} else {
+					if (start > ULONG_MAX - align)
+						break;
+					start += align;
+				}
+				clean_end = start;
+				continue;
+			}
+
+			blk = max(start, clean_end);
+			for (; blk < end; blk += align) {
+				unsigned long blk_end = min(blk + align, end);
+
+				if (!fki_block_movable_candidate(blk, blk_end)) {
+					unsigned long next = blk + align;
+
+					if (next <= start) {
+						kfree(v);
+						return NULL;
+					}
+					start = next;
+					clean_end = start;
+					bad = true;
+					break;
+				}
+				if ((++checked & 63) == 0)
+					cond_resched();
+			}
+			if (bad)
+				continue;
+
+			clean_end = ALIGN_DOWN(end, align);
+			if (p_alloc_contig_range(start, end, MIGRATE_MOVABLE,
+						 GFP_KERNEL | __GFP_NOWARN) == 0) {
+				kfree(v);
+				return pfn_to_page(start);
+			}
+			if (start > ULONG_MAX - align)
+				break;
+			start += align;
+		}
+	}
+	kfree(v);
+	return NULL;
+}
+
 int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
 	unsigned long n = 1;
@@ -439,11 +627,13 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			return 0;
 		}
 	}
-	if (!p_alloc_contig)
+	if (!p_alloc_contig && !(p_alloc_contig_range && p_free_contig && size > PAGE_SIZE))
 		return -ENOENT;
 	/* Align multi-page regions to 2 MiB instead of rounding up to a power of two (saves GiBs on 64G hosts). */
 	n = (size > PAGE_SIZE ? ALIGN(size, SZ_2M) : PAGE_ALIGN(size)) >> PAGE_SHIFT;
-	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
+	pg = p_alloc_contig ? p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL) : NULL;
+	if (!pg && p_alloc_contig_range && p_free_contig && size > PAGE_SIZE)
+		pg = fki_contig_alloc_scan(n);
 	if (!pg)
 		return -ENOMEM;
 	if (size > PAGE_SIZE && (page_to_phys(pg) & (SZ_2M - 1))) {
