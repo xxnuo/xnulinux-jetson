@@ -1,0 +1,69 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+# 上游 PR 准备记录（`AFK-surf/xnulinux`）
+
+本记录用于整理 Jetson AGX Orin 与 Jetson AGX Thor 适配过程中产生的可反哺上游改动。当前所有改动位于本地 `orin` 分支（基于 `upstream/main`），待后续完整 macOS 验证与代码打磨完成后按主题拆分为独立 PR 提交。
+
+## 1. 背景与拆分策略
+
+上游近期 PR 均聚焦单一问题（如 `k27`、CPU Metal、krun agent 等）。建议将 `orin` 分支上的改动按职责拆分为 5 个独立 PR，分别从最新 `upstream/main` 拉分支整理提交，避免将本地工作日志（`docs/jetson-orin-64g-xnulinux-worklog.md`、本文件、`.gitignore`）带入 PR。
+
+## 2. 待提交 PR 清单
+
+### PR 1：Linux 6.8 API 与 TTBR1 `L0[511]` 空窗口页表适配、`alloc_contig_pages` 2 MiB 对齐
+
+- **目标问题**：
+  1. Linux 6.8 下 `alloc_contig_pages` / `kernel_neon_begin` API 兼容，以及 `alloc_contig_pages` 兜底路径按 2 的幂次向上取整导致在 64G/128G 宿主上多浪费数 GB 连续内存的问题。
+  2. Linux 6.8（48 位 VA、4 级页表）将 fixmap/vmemmap/PCI I/O 放在 `0xffffff8000000000` 下方，`TTBR1 L0[511]` 默认为空，导致 `fki_window_l1()` 返回 `-ENOENT`。
+  3. `fki_net_xmit()` 唤醒 `fki_idle_task[fki_cpu_map(0)]` 而非硬编码 CPU 0。
+- **涉及提交**：`94b7649`、`0d8f6d8`
+- **涉及文件**：`fki-ko/fki_arm64.c`、`fki-ko/fki.h`、`fki-ko/fki_common.c`、`fki-ko/fki_l4h.c`、`linux/include/linux/fki.h`、`xnu-ko/xnu_main.c`
+- **已验证**：Jetson AGX Orin（`6.8.12-1021-tegra-xnulinux`）与 Jetson AGX Thor（`6.8.12-1021-tegra`）现网 48-bit VA / 4 级页表，在线分配最高 16 GiB 连续 DRAM 并干净卸载。
+- **提 PR 前待补**：
+  - 在 Ubuntu 24.04 generic / HWE（Linux 6.8 / 7.0）核对无回归。
+  - 确认 `linux/` 树内驱动头文件与 `fki-ko/fki.h` 保持同步。
+
+### PR 2：多 cluster ARM64 `MPIDR Aff2` CPU 槽位支持（ABI v5 -> v6）
+
+- **目标问题**：Orin（3x4 cluster，MPIDR `0x00000..0x20300`）等通过 `Aff2` 区分 cluster 的 ARM64 SoC 在 `LINUX64_CPU_SLOT` 与 XNU `ml_get_cpu_number()` 中因忽略 `Aff2` 导致槽位冲突，最多只能启用 4 核。
+- **涉及提交**：`d5821ac` + `1e96161`（提 PR 时压缩为 1 个干净提交）
+- **涉及文件**：`xnu-patches/include/linux64_abi.h`、`xnu-patches/0016-linux64-mpidr-aff2.patch`、`xnu-ko/world.S`、`xnu-ko/xnu_main.c`
+- **已验证**：Orin 10 核跨 3 cluster 满载、Thor 12 核满载（PureDarwin），`moved=0`。
+- **提 PR 前待补**：
+  - 明确说明 `LINUX64_ABI_VERSION` 从 `5` 升至 `6`，需同步重编 XNU 内核与内核集合（注意 `LINUX64_CPU_SLOTS=4096` 会使 `__DATA` 增长约 368 KiB，若遇到链接段冲突需同步调整 `k27/segaddrs.sh`）。
+  - 在完整 macOS 27 客体上验证多 cluster SMP 运行。
+
+### PR 3：无 `CONFIG_KPROBES` 原厂内核支持（`kallsyms_addr` 回退 + `VBAR_EL1` 向量回退 + BTI）
+
+- **目标问题**：部分发行版与嵌入式原厂内核（如 Jetson L4T `6.8.12-1021-tegra`）未开启 `CONFIG_KPROBES=y` 与 `CONFIG_FUNCTION_TRACER=y`，原实现无法查找 `kallsyms_lookup_name` 也无法通过 `__do_kernel_fault`/`die` kprobe 拦截 XNU EL1 缺页，被迫重编宿主内核。
+- **涉及提交**：`86e51ec`
+- **涉及文件**：`fki-ko/fki_arm64.c`、`xnu-ko/world.h`、`xnu-ko/world.S`、`xnu-ko/xnu_main.c`、`scripts/xnulinux-boot.sh`
+- **核心设计**：保留原 kprobes 路径不变，仅在 `register_kprobe()` 失败时启用回退——`fki.ko` 通过 `kallsyms_addr` 模块参数获取 `kallsyms_lookup_name`，`xnu.ko` 通过 `xnu_vbar_mode` 在世界切换时将 `VBAR_EL1` 切换至 2048 字节对齐的 `xnu_el1_vectors`（同时补齐 `bti` 着陆点以兼容开启 `CONFIG_ARM64_PTR_AUTH_KERNEL` / `CONFIG_ARM64_BTI` 的宿主内核）。
+- **已验证**：Thor 现网原厂内核（免重启、免重编内核）1/8/12 核 PureDarwin 启动（~230 ms 到 `zsh`）、1 GHz `arch_timer` 换算正常、HFS+ 持久化与干净卸载。
+- **提 PR 前待补**：
+  1. 对 `kallsyms_addr` 模块参数增加内核高地址范围与 4 字节对齐基本校验。
+  2. 核查 `.Lxnu_vbar_forward` 在 XNU PAC 密钥仍生效时切回 Linux `VBAR_EL1` 的边缘场景，确保不会产生 PAC 冲突或非预期异常（必要时直接走 `xnu_world_fault_abort` 或先恢复安全状态）。
+  3. 确认上游对 `xnu.ko` 在无 kprobes 时直接切换 `VBAR_EL1` 的模块边界态度（是否需要把向量切换进一步抽象到 `fki.ko` 或保持当前在 `xnu.ko` 内完成）。
+  4. 在完整 macOS 27 客体（含 Apple kext）上实测 `VBAR_EL1` 缺页与异常处理路径。
+
+### PR 4：`scripts/free-kc/kcc.py` 默认 `-march` 兼容 ARMv8.2（无 `FEAT_SHA3`）
+
+- **目标问题**：`scripts/free-kc/kcc.py` 从 XNU 编译配方继承 `-march=armv8.5a+crypto`，导致 `com.apple.kec.corecrypto` 在不支持 `FEAT_SHA3` 的 ARMv8.2 核心（如 Orin Cortex-A78AE）上生成 `eor3.16b` 并触发 `esr=0x02000000` 非法指令异常。
+- **涉及提交**：`fbdb843` 中的 `scripts/free-kc/kcc.py`
+- **改动**：默认改为 `armv8.2-a+aes+sha2+pauth`，保留 `KCC_MARCH` 环境变量覆盖。
+- **已验证**：Orin 与 Thor 实机重建 `kc-free.bin`，`library_aesce.o` 中 `eor3` 为 0。
+
+### PR 5：裸机 Linux 宿主启动与本地控制台脚本适配
+
+- **目标问题**：`scripts/xnulinux-boot.sh` 与 `scripts/xnu-console.sh` 原先偏重 Mac + VM 场景（硬编码 VM `carve_base`、强制 `vm-net-up.sh`、`xnu-console.sh` 仅支持 `serial-cap.log` + `vm.sh`、未自动签名、依赖 `/lib/modules/$(uname -r)/build` 软链）。
+- **涉及提交**：`fbdb843` 中的 `scripts/xnulinux-boot.sh`、`scripts/xnu-console.sh`，以及 `86e51ec` 中 `scripts/xnulinux-boot.sh` 的 `KDIR` / `kallsyms_addr` 自动探测。
+- **提 PR 前待补**：在 Mac VM（`krunkit`）和裸机 Ubuntu 宿主机上回归验证原有默认参数与 `CONSOLE_MODE=vm` 行为零变化；确认 `xnu-console.sh` 的 `sed -un` 在 macOS BSD `sed` 与 GNU `sed` 下均兼容（注意 macOS BSD `sed` 使用 `-l` 而非 `-u`，`-u` 为 GNU `sed` 选项，需按平台区分！）。
+
+## 3. 提 PR 前统一检查清单
+
+1. **分支隔离**：从最新 `upstream/main` 为每个 PR 创建独立分支，仅 `cherry-pick` 对应文件改动，不包含 `docs/jetson-orin-64g-xnulinux-worklog.md`、`docs/upstream-pr-prep.md` 与 `.gitignore`。
+2. **CI 对齐检查**（对应 `.github/workflows/modules.yml`）：
+   - 在 Ubuntu 24.04 arm64 最新 generic 内核头文件下编译通过 `fki-ko` 与 `xnu-ko`（`modinfo -F license` 分别为 `GPL` 与 `Proprietary`）。
+   - 全仓源码 SPDX 检查通过（所有 `.c` `.h` `.cpp` `.S` `.sh` `.py` 等前 3 行含 `SPDX-License-Identifier`）。
+3. **跨平台兼容性复核**：
+   - `scripts/xnu-console.sh` 的 `sed -un` 在 macOS（BSD `sed`）上需核对是否会报错（BSD `sed` 不支持 `-u`，可用 `-l` 或按 `$(uname -s)` 分支处理）。
+   - 多集群 MPIDR、无 kprobes `VBAR_EL1`、无 SHA3 的完整 macOS 27 桌面验证记录补齐后再提交对应 PR。
