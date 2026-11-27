@@ -25,6 +25,8 @@ extern "C" long linux64_net_recv(void *buffer, unsigned long size);
 
 namespace {
 constexpr unsigned frameBytes = 1514;       // a full ethernet frame without the FCS
+constexpr unsigned rxBatchMax = 512;
+constexpr unsigned microPollUs = 25, microPollRounds = 20;   // ~500 us micro-poll window on active traffic
 constexpr unsigned fastPollMs = 1, idlePollMs = 10, fastPollTicks = 1000;   // 1 ms polls for a second after any traffic
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 }
@@ -39,7 +41,7 @@ class XnuEthernet : public IOEthernetController {
     volatile bool fEnabled = false, fActive = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
-    void pollReceive();
+    unsigned pollReceive();
     static void pollThread(void *self, wait_result_t);
 
 public:
@@ -154,12 +156,13 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
 
 // Takes every frame the host has queued and hands it to the interface. One thread only, so the interface's inputPacket calls are
 // serialized as the family requires. The host's xnu0 delivers only what Linux routes to this guest: no filter here.
-void XnuEthernet::pollReceive()
+unsigned XnuEthernet::pollReceive()
 {
-    for (unsigned n = 0; n < 256; n++) {
+    unsigned count = 0;
+    for (; count < rxBatchMax; count++) {
         long length = linux64_net_recv(fRx, sizeof(fRx));
         if (length < ETHER_HDR_LEN)
-            return;
+            break;
         mbuf_t packet = nullptr;
         int copied = -1;
         if (fEnabled && fInterface && length <= frameBytes && (packet = allocatePacket(static_cast<UInt32>(length))) &&
@@ -174,20 +177,31 @@ void XnuEthernet::pollReceive()
         }
         fActive = true;
     }
+    return count;
 }
 
-// 1 ms polls for a second after traffic, 10 ms otherwise (as DroidVMEthernet).
+// Adaptive micro-poll (25 us x 20 = ~500 us) on active traffic, then 1 ms for a second, 10 ms idle.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
-    for (unsigned quiet = fastPollTicks;;) {
-        ethernet->pollReceive();
-        if (ethernet->fActive) {
+    unsigned quiet = fastPollTicks;
+    unsigned micro = microPollRounds;
+    for (;;) {
+        unsigned rx = ethernet->pollReceive();
+        if (rx > 0 || ethernet->fActive) {
             ethernet->fActive = false;
             quiet = 0;
-        } else if (quiet < fastPollTicks) {
-            ++quiet;
+            micro = 0;
+            if (rx >= rxBatchMax)
+                continue;
         }
+        if (micro < microPollRounds) {
+            ++micro;
+            IODelay(microPollUs);
+            continue;
+        }
+        if (quiet < fastPollTicks)
+            ++quiet;
         IOSleep(quiet < fastPollTicks ? fastPollMs : idlePollMs);
     }
 }

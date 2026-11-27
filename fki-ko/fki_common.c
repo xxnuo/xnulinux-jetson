@@ -296,7 +296,7 @@ EXPORT_SYMBOL(fki_realtime);
  * A virtual Ethernet link to the foreign kernel: the Linux netdev "xnu0". What Linux transmits on xnu0 is queued for
  * the foreign kernel (fki_net_recv); what the foreign kernel sends (fki_net_send) arrives on xnu0 as received frames.
  */
-#define FKI_NET_QLEN 1024
+#define FKI_NET_QLEN 4096
 static struct net_device *fki_netdev;
 static struct sk_buff_head fki_net_rxq;	/* Linux -> foreign */
 
@@ -400,7 +400,7 @@ EXPORT_SYMBOL(fki_net_recv);
 
 long fki_net_pending(void)
 {
-	return skb_queue_len(&fki_net_rxq);
+	return skb_queue_len_lockless(&fki_net_rxq);
 }
 EXPORT_SYMBOL(fki_net_pending);
 
@@ -418,7 +418,8 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
 }
 EXPORT_SYMBOL(fki_file_open);
 
-#define FKI_FILE_CHUNK (256UL << 10)
+#define FKI_FILE_CHUNK (1024UL << 10)
+#define FKI_FILE_KMALLOC_MAX (64UL << 10)
 
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 struct fki_file_args { void *file; int write; void *buf; unsigned long len; fki_u64 off; long ret; };
@@ -442,13 +443,15 @@ EXPORT_SYMBOL(fki_file_rw);
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
 	struct file *f = file;
+	unsigned long alloc_len = min(len, FKI_FILE_CHUNK);
+	bool use_kmalloc = alloc_len <= FKI_FILE_KMALLOC_MAX;
 	unsigned long done = 0;
 	long ret = 0;
 	void *bounce;
 
 	local_irq_enable();
 	preempt_enable();
-	bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
+	bounce = use_kmalloc ? kmalloc(alloc_len, GFP_KERNEL) : kvmalloc(alloc_len, GFP_KERNEL);
 	if (!bounce)
 		ret = -ENOMEM;
 	while (bounce && done < len) {
@@ -477,7 +480,10 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 		if ((unsigned long)r < n)
 			break;
 	}
-	kvfree(bounce);
+	if (use_kmalloc)
+		kfree(bounce);
+	else
+		kvfree(bounce);
 	preempt_disable();
 	local_irq_disable();
 	return ret < 0 && !done ? ret : (long)done;

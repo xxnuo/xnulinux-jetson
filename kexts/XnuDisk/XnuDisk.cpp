@@ -27,14 +27,20 @@ extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, u
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
+constexpr unsigned kBounceSlots = 16;        // concurrent bounce slots for parallel disk I/O across CPUs
 }
 
 class XnuDisk : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(XnuDisk)
     UInt64 fBlocks = 0, fBlockSize = kBlockSize;
     IOLock *fLock = nullptr;
-    uint8_t *fBounce = nullptr;
+    uint8_t *fBounce[kBounceSlots] = {};
+    unsigned fNumSlots = 0;
+    uint32_t fBusyMask = 0;
     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
+
+    int acquireBounceSlot();
+    void releaseBounceSlot(unsigned slot);
 
 public:
     bool start(IOService *provider) override;
@@ -79,12 +85,19 @@ bool XnuDisk::start(IOService *provider)
     if (bytes < 2 * 4096 || !IOBlockStorageDevice::start(provider))
         return false;
     fLock = IOLockAlloc();
-    fBounce = (uint8_t *)IOMallocData(kBounce);
-    if (!fLock || !fBounce)
+    if (!fLock)
+        return false;
+    for (unsigned i = 0; i < kBounceSlots; i++) {
+        fBounce[i] = (uint8_t *)IOMallocData(kBounce);
+        if (!fBounce[i])
+            break;
+        ++fNumSlots;
+    }
+    if (fNumSlots == 0)
         return false;
     // ... or 4096, when the GPT header (LBA 1) is at byte 4096 and not at 512
-    if (linux64_disk_rw(0, fBounce, 8, 4096) == 8 && !memcmp(fBounce, "EFI PART", 8) &&
-        !(linux64_disk_rw(0, fBounce, 8, 512) == 8 && !memcmp(fBounce, "EFI PART", 8)))
+    if (linux64_disk_rw(0, fBounce[0], 8, 4096) == 8 && !memcmp(fBounce[0], "EFI PART", 8) &&
+        !(linux64_disk_rw(0, fBounce[0], 8, 512) == 8 && !memcmp(fBounce[0], "EFI PART", 8)))
         fBlockSize = 4096;
     fBlocks = bytes / fBlockSize;
     // an internal disk, as the Mac's own: APFS and the system treat the container on it as the boot disk's
@@ -143,43 +156,77 @@ void XnuDisk::publishAfterBSD(void *arg, wait_result_t)
 
 void XnuDisk::free()
 {
-    if (fBounce)
-        IOFreeData(fBounce, kBounce);
+    for (unsigned i = 0; i < kBounceSlots; i++) {
+        if (fBounce[i]) {
+            IOFreeData(fBounce[i], kBounce);
+            fBounce[i] = nullptr;
+        }
+    }
+    fNumSlots = 0;
     if (fLock)
         IOLockFree(fLock);
+    fLock = nullptr;
     IOBlockStorageDevice::free();
+}
+
+int XnuDisk::acquireBounceSlot()
+{
+    IOLockLock(fLock);
+    for (;;) {
+        for (unsigned i = 0; i < fNumSlots; i++) {
+            if (!(fBusyMask & (1u << i))) {
+                fBusyMask |= (1u << i);
+                IOLockUnlock(fLock);
+                return static_cast<int>(i);
+            }
+        }
+        IOLockSleep(fLock, &fBusyMask, THREAD_UNINT);
+    }
+}
+
+void XnuDisk::releaseBounceSlot(unsigned slot)
+{
+    IOLockLock(fLock);
+    fBusyMask &= ~(1u << slot);
+    IOLockWakeup(fLock, &fBusyMask, true);
+    IOLockUnlock(fLock);
 }
 
 IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *,
                                    IOStorageCompletion *completion)
 {
-    if (!buffer || block + nblks > fBlocks)
+    if (!buffer || block > fBlocks || nblks > fBlocks - block)
         return kIOReturnBadArgument;
+    if (nblks == 0) {
+        IOStorage::complete(completion, kIOReturnSuccess, 0);
+        return kIOReturnSuccess;
+    }
     bool write = buffer->getDirection() == kIODirectionOut;
     IOByteCount total = nblks * fBlockSize, done = 0;
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
-        IOLockLock(fLock);
+        int slot = acquireBounceSlot();
+        uint8_t *bounce = fBounce[slot];
         while (done < total) {
             IOByteCount piece = total - done < kBounce ? total - done : kBounce;
-            if (write && buffer->readBytes(done, fBounce, piece) != piece) {
+            if (write && buffer->readBytes(done, bounce, piece) != piece) {
                 status = kIOReturnIOError;
                 break;
             }
-            long moved = linux64_disk_rw(write, fBounce, piece, block * fBlockSize + done);
+            long moved = linux64_disk_rw(write, bounce, piece, block * fBlockSize + done);
             if (moved != (long)piece) {
                 IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
                       block + done / fBlockSize, moved);
                 status = kIOReturnIOError;
                 break;
             }
-            if (!write && buffer->writeBytes(done, fBounce, piece) != piece) {
+            if (!write && buffer->writeBytes(done, bounce, piece) != piece) {
                 status = kIOReturnIOError;
                 break;
             }
             done += piece;
         }
-        IOLockUnlock(fLock);
+        releaseBounceSlot(static_cast<unsigned>(slot));
         buffer->complete();
     }
     IOStorage::complete(completion, status, status == kIOReturnSuccess ? total : done);
