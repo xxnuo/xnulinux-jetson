@@ -6,10 +6,12 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
 #include <drm/virtgpu_drm.h>
@@ -239,17 +241,52 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 	return 0;
 }
 
-/* No fence descriptor without the renderer's fence thread: poll. */
+static inline void cpu_relax(void)
+{
+#if defined(__aarch64__)
+	__builtin_arm_yield();
+#elif defined(__x86_64__)
+	__builtin_ia32_pause();
+#else
+	sched_yield();
+#endif
+}
+
+static inline uint64_t ns_since(const struct timespec *t0, const struct timespec *now)
+{
+	return (uint64_t)((int64_t)(now->tv_sec - t0->tv_sec) * 1000000000LL +
+	    (int64_t)(now->tv_nsec - t0->tv_nsec));
+}
+
+/* No fence descriptor without the renderer's fence thread: adaptive spin-then-sleep poll. */
 static int fence_wait(uint32_t c, struct fence *f, uint64_t ns)
 {
-	int us = ns / 1000 > 50000 ? 50000 : (int)(ns / 1000);	/* at most 50 ms per host call */
+	uint64_t cap_ns = ns > 50000000ULL ? 50000000ULL : ns;	/* at most 50 ms per host call */
+	struct timespec t0, now;
 
+	virgl_renderer_context_poll(c);
+	if (f->state == 2) return 0;
+	if (cap_ns == 0) return -XNUDRM_ETIME;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (;;) {
 		virgl_renderer_context_poll(c);
 		if (f->state == 2) return 0;
-		if (us <= 0) return -XNUDRM_ETIME;
-		usleep(100);
-		us -= 100;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		uint64_t elapsed = ns_since(&t0, &now);
+		if (elapsed >= cap_ns) return -XNUDRM_ETIME;
+		if (elapsed < 50000ULL) {
+			cpu_relax();
+			continue;
+		}
+		uint64_t rem_us = (cap_ns - elapsed) / 1000ULL;
+		if (rem_us == 0) {
+			cpu_relax();
+			continue;
+		}
+		unsigned int sleep_us = elapsed < 200000ULL ? 10U : elapsed < 1000000ULL ? 50U : 100U;
+		if (sleep_us > rem_us) sleep_us = (unsigned int)rem_us;
+		usleep(sleep_us);
 	}
 }
 
