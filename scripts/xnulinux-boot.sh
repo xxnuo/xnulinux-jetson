@@ -88,11 +88,13 @@ if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)"
 fi
 KALLSYMS_ARG=
 if [[ " ${FKI_ARGS:-} " != *" kallsyms_addr="* ]]; then
-  KPROBES_ON=1
+  KPROBES_ON=0
   if [ -r /proc/config.gz ]; then
-    zgrep -qx 'CONFIG_KPROBES=y' /proc/config.gz 2>/dev/null || KPROBES_ON=0
+    zgrep -qx 'CONFIG_KPROBES=y' /proc/config.gz 2>/dev/null && KPROBES_ON=1
   elif [ -r "/boot/config-$(uname -r)" ]; then
-    grep -qx 'CONFIG_KPROBES=y' "/boot/config-$(uname -r)" 2>/dev/null || KPROBES_ON=0
+    grep -qx 'CONFIG_KPROBES=y' "/boot/config-$(uname -r)" 2>/dev/null && KPROBES_ON=1
+  elif [ -r "$K/.config" ]; then
+    grep -qx 'CONFIG_KPROBES=y' "$K/.config" 2>/dev/null && KPROBES_ON=1
   fi
   if [ "$KPROBES_ON" = 0 ]; then
     KA=$(sudo awk '$3 == "kallsyms_lookup_name" { print "0x"$1; exit }' /proc/kallsyms 2>/dev/null || true)
