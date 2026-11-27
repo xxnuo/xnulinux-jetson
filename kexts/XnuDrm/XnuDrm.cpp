@@ -26,7 +26,7 @@
 
 extern "C" {
 long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
-struct linux64_drm_range { uint64_t pa, len; };
+/* struct linux64_drm_range is declared in osfmk/vm/pmap.h (via IOMemoryDescriptor.h) */
 kern_return_t linux64_drm_map_4k(task_t task, const struct linux64_drm_range *ranges, uint32_t nranges,
     uint64_t *va_out, void **handle_out);
 void linux64_drm_unmap_4k(void *handle);
