@@ -14,10 +14,13 @@
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
-#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
+#   CARVE_BASE  CARVE_MB  CPU_LIST  INSMOD_LOG (/var/tmp/xnu-insmod.log)  LOG_DIR (/var/log/xnulinux)  XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf	# for stop as well: the sync is typed into this system's CONSOLE_IN
+INSMOD_LOG=${INSMOD_LOG:-/var/tmp/xnu-insmod.log}
+LOG_DIR=${LOG_DIR:-/var/log/xnulinux}
 if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced first) and remove xnu.ko
   if [ ! -d /sys/module/xnu ]; then
     sudo systemctl stop xnudrmd 2>/dev/null || true
@@ -36,7 +39,7 @@ fi
 WAIT=0; [ "${1:-}" = --wait ] && WAIT=1
 MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
 [ -f "$MAC_CONF" ] && . "$MAC_CONF"
-DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
+DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; NET=${NET:-auto}; CPUS=${CPUS:-1}
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/console-in}; INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
@@ -45,27 +48,48 @@ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override
 
 K=/lib/modules/$(uname -r)/build
 build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
-  local log; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
+  local log ko; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
+  ko=$1/${1%-ko}.ko
+  if [ -x "$K/scripts/sign-file" ] && [ -r "$K/certs/signing_key.pem" ] && [ -r "$K/certs/signing_key.x509" ]; then
+    "$K/scripts/sign-file" sha512 "$K/certs/signing_key.pem" "$K/certs/signing_key.x509" "$ko"
+  fi
 }
 build fki-ko
 build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off
 sudo dmesg -n "${CONLEVEL:-1}"
-# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh): reload it only when it changed,
-# with the same carve-out
-CARVE="carve_base=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || echo 0x200000000) carve_mb=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 8156)"
-# (an fki.ko from before cpu_list has none: set -e must not stop here)
-CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
-if [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
+# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh) or dynamic alloc_contig (carve_mb=0):
+# reload when fki changed or explicit CARVE_BASE/CARVE_MB/CPU_LIST differ from loaded parameters.
+CUR_BASE=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || true)
+CUR_MB=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || true)
+CUR_CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true)
+if [ -n "${CARVE_BASE:-}" ] || [ -n "${CARVE_MB:-}" ]; then
+  WANT_BASE=${CARVE_BASE:-0}; WANT_MB=${CARVE_MB:-0}
+elif [ -n "$CUR_BASE" ] && [ -n "$CUR_MB" ]; then
+  WANT_BASE=$CUR_BASE; WANT_MB=$CUR_MB
+elif grep -qw 'mem=' /proc/cmdline; then
+  WANT_BASE=0x200000000; WANT_MB=8156
+else
+  WANT_BASE=0; WANT_MB=0
+fi
+WANT_CPULIST=${CPU_LIST-$CUR_CPULIST}
+CARVE="carve_base=$WANT_BASE carve_mb=$WANT_MB${WANT_CPULIST:+ cpu_list=$WANT_CPULIST}"
+FKI_RELOAD=0
+if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ] ||
+   [ "$((CUR_BASE))" != "$((WANT_BASE))" ] || [ "$((CUR_MB))" != "$((WANT_MB))" ] || [ "$CUR_CPULIST" != "$WANT_CPULIST" ]; then
+  FKI_RELOAD=1
+fi
+if [ "$FKI_RELOAD" = 1 ]; then
   sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
   sudo rmmod fki 2>/dev/null || true
   sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
 fi
-[ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
-  echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
-bash scripts/vm-net-up.sh
+if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
+  echo "fki: dynamic alloc_contig/CMA mode (carve_mb=0)"
+fi
+[ "$NET" = off ] || bash scripts/vm-net-up.sh
 
 # the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the keystore
 : > "$CONSOLE_IN"; : > "$INPUT_IN"; : > "$FB_DUMP"
@@ -146,7 +170,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     console_in="$CONSOLE_IN" input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
-    > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
+    > "$INSMOD_LOG" 2>&1 < /dev/null &
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
     sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
@@ -161,24 +185,31 @@ for try in 1 2 3 4 5 6 7 8 9; do
   fi
   echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
 done
+if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && ! sudo dmesg | grep -aq "the hosted system halted"; then
+  cat "$INSMOD_LOG" >&2 || true
+  sudo dmesg | tail -n 30 >&2
+  sudo rmmod xnu 2>/dev/null || true
+  sudo systemctl stop xnudrmd 2>/dev/null || true
+  exit 1
+fi
 echo "booting: console scripts/xnu-console.sh, screen tools/hosted/fb2png.py $FB_DUMP"
 [ $WAIT = 1 ] || exit 0
 
 # --wait: until the run ends (insmod returns), then keep its kernel log and say how it ended: 0 a halt (from inside, or
 # a stop asked for), 2 an XNU panic, 4 a restart the hosted system asked for, 3 the run ended otherwise
 collect() {	# the run's kernel log, kept; the status says how it ended
-  local LOGDIR=/var/log/xnulinux LOG
+  local LOG
   # insmod has returned but xnu.ko stays loaded after a run that ended by itself (a panic, a halt): unload it, or the
   # next start (systemd's restart after a panic) finds it and refuses
   if [ -d /sys/module/xnu ]; then sudo rmmod xnu || echo "xnu.ko did not unload" >&2; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
   # XNU's CPUs are Linux's again, as after a stop: a run that ended by itself otherwise left them out of the deep idle states
   for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done
-  sudo mkdir -p "$LOGDIR"
-  LOG=$LOGDIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
-  { cat /var/tmp/xnu-insmod.log; sudo journalctl -k -q -o short-monotonic --no-pager --since @"$START" | grep -a "fki:"; } |
+  sudo mkdir -p "$LOG_DIR"
+  LOG=$LOG_DIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
+  { cat "$INSMOD_LOG"; sudo journalctl -k -q -o short-monotonic --no-pager --since @"$START" | grep -a "fki:"; } |
     sudo tee "$LOG" >/dev/null
-  ls -1t "$LOGDIR"/run-*.log | tail -n +21 | xargs -r sudo rm -f	# the last 20 runs
+  ls -1t "$LOG_DIR"/run-*.log | tail -n +21 | xargs -r sudo rm -f	# the last 20 runs
   if grep -aq "XNU panic" "$LOG"; then echo "the hosted system panicked: $LOG" >&2; return 2; fi
   # shut down from inside (shutdown -h, the Apple menu): a halt is a clean end; a restart ends with 4 for systemd to start it again
   # (checked before the stop: the other CPUs log "run stopped by the host" as they leave after it)

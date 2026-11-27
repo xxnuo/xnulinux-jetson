@@ -57,6 +57,7 @@ def one(src):
         elif a.kext_view and v.startswith('-D') and v[2:].split('=')[0] in INTERNAL: pass
         elif a.macos and v.startswith('--target=') and '-ios' in v: cmd.append(v.replace('-ios', '-macos'))
         elif a.macos and v.startswith('-mios-version-min='): cmd.append('-mmacos-version-min=' + v.split('=')[1])
+        elif v.startswith('-march='): cmd.append('-march=' + os.environ.get('KCC_MARCH', 'armv8.2-a+aes+sha2+pauth'))
         elif v not in ('-MD', '-MMD', '-MP', '-g', '-Werror') and not v.startswith('-W'): cmd.append(v)
         i += 1
     # the kext's own headers first (they may shadow the kernel's copies of the same family headers)
