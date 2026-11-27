@@ -5,6 +5,10 @@
 # DNS on xnu0. The hosted system: en0 192.168.77.2/24, router and DNS 192.168.77.1.
 set -u
 ip link show xnu0 >/dev/null 2>&1 || { echo "vm-net-up: no xnu0 (fki.ko without the link)"; exit 0; }
+# Keep NetworkManager from running DHCP on xnu0 and flushing 192.168.77.1/24 after timeout
+if command -v nmcli >/dev/null 2>&1; then
+  sudo nmcli dev set xnu0 managed no >/dev/null 2>&1 || true
+fi
 sudo ip addr replace 192.168.77.1/24 dev xnu0
 sudo ip link set xnu0 up
 sudo sysctl -q -w net.ipv4.ip_forward=1
