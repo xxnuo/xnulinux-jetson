@@ -11,6 +11,9 @@ if command -v nmcli >/dev/null 2>&1; then
 fi
 sudo ip addr replace 192.168.77.1/24 dev xnu0
 sudo ip link set xnu0 up
+if [ -n "${XNU_MTU:-}" ]; then
+  sudo ip link set xnu0 mtu "$XNU_MTU"
+fi
 sudo sysctl -q -w net.ipv4.ip_forward=1
 # the default route's interface: the word after "dev", wherever it is ("default dev wg0 scope link" has no gateway before
 # it, and a multipath route names its interfaces on the next-hop lines)

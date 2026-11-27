@@ -24,9 +24,11 @@ extern "C" long linux64_net_send(const void *frame, unsigned long length);
 extern "C" long linux64_net_recv(void *buffer, unsigned long size);
 
 namespace {
-constexpr unsigned frameBytes = 1514;       // a full ethernet frame without the FCS
+constexpr unsigned frameBytes = 9018;       // jumbo frame up to 9000 MTU + 14-byte header + 4-byte FCS/VLAN headroom
+constexpr unsigned frameBufBytes = frameBytes + 64;
 constexpr unsigned rxBatchMax = 512;
-constexpr unsigned microPollUs = 25, microPollRounds = 20;   // ~500 us micro-poll window on active traffic
+constexpr unsigned burstPollUs = 5, burstPollRounds = 40;    // 200 us active RX micro-poll burst
+constexpr unsigned microPollUs = 25, microPollRounds = 16;   // +400 us tail micro-poll
 constexpr unsigned fastPollMs = 1, idlePollMs = 10, fastPollTicks = 1000;   // 1 ms polls for a second after any traffic
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 }
@@ -37,7 +39,7 @@ class XnuEthernet : public IOEthernetController {
     IOEthernetInterface *fInterface = nullptr;
     IOEthernetAddress fAddress = {{0x02, 0x58, 0x4e, 0x55, 0x00, 0x01}};   // locally administered, "XNU" (the kernel's en0 had it)
     IOLock *fTxLock = nullptr;
-    uint8_t fTx[frameBytes + 64], fRx[frameBytes + 64];
+    uint8_t *fTx = nullptr, *fRx = nullptr;
     volatile bool fEnabled = false, fActive = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
@@ -49,6 +51,8 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     IOReturn getHardwareAddress(IOEthernetAddress *address) override;
+    IOReturn getMaxPacketSize(UInt32 *maxSize) const override;
+    IOReturn setMaxPacketSize(UInt32 maxSize) override;
     IOReturn enable(IONetworkInterface *interface) override;
     IOReturn disable(IONetworkInterface *interface) override;
     // IOBSD is up (our IOResourceMatch); the family's wait for it from start() needs IOResources matched, which it is not while
@@ -67,7 +71,9 @@ bool XnuEthernet::start(IOService *provider)
     if (!IOEthernetController::start(provider))
         return false;
     fTxLock = IOLockAlloc();
-    if (!fTxLock)
+    fTx = static_cast<uint8_t *>(IOMallocData(frameBufBytes));
+    fRx = static_cast<uint8_t *>(IOMallocData(frameBufBytes));
+    if (!fTxLock || !fTx || !fRx)
         return false;
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), linkSpeed);
@@ -108,6 +114,14 @@ void XnuEthernet::stop(IOService *provider)
 
 void XnuEthernet::free()
 {
+    if (fTx) {
+        IOFreeData(fTx, frameBufBytes);
+        fTx = nullptr;
+    }
+    if (fRx) {
+        IOFreeData(fRx, frameBufBytes);
+        fRx = nullptr;
+    }
     if (fTxLock)
         IOLockFree(fTxLock);
     fTxLock = nullptr;
@@ -117,6 +131,21 @@ void XnuEthernet::free()
 IOReturn XnuEthernet::getHardwareAddress(IOEthernetAddress *address)
 {
     *address = fAddress;
+    return kIOReturnSuccess;
+}
+
+IOReturn XnuEthernet::getMaxPacketSize(UInt32 *maxSize) const
+{
+    if (!maxSize)
+        return kIOReturnBadArgument;
+    *maxSize = frameBytes;
+    return kIOReturnSuccess;
+}
+
+IOReturn XnuEthernet::setMaxPacketSize(UInt32 maxSize)
+{
+    if (maxSize < kIOEthernetMinPacketSize || maxSize > frameBytes)
+        return kIOReturnBadArgument;
     return kIOReturnSuccess;
 }
 
@@ -160,7 +189,7 @@ unsigned XnuEthernet::pollReceive()
 {
     unsigned count = 0;
     for (; count < rxBatchMax; count++) {
-        long length = linux64_net_recv(fRx, sizeof(fRx));
+        long length = linux64_net_recv(fRx, frameBufBytes);
         if (length < ETHER_HDR_LEN)
             break;
         mbuf_t packet = nullptr;
@@ -180,12 +209,12 @@ unsigned XnuEthernet::pollReceive()
     return count;
 }
 
-// Adaptive micro-poll (25 us x 20 = ~500 us) on active traffic, then 1 ms for a second, 10 ms idle.
+// Adaptive micro-poll (5 us x 40 = 200 us burst, then 25 us x 16 = 400 us) on active traffic, then 1 ms for a second, 10 ms idle.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
     unsigned quiet = fastPollTicks;
-    unsigned micro = microPollRounds;
+    unsigned micro = burstPollRounds + microPollRounds;
     for (;;) {
         unsigned rx = ethernet->pollReceive();
         if (rx > 0 || ethernet->fActive) {
@@ -195,7 +224,12 @@ void XnuEthernet::pollThread(void *self, wait_result_t)
             if (rx >= rxBatchMax)
                 continue;
         }
-        if (micro < microPollRounds) {
+        if (micro < burstPollRounds) {
+            ++micro;
+            IODelay(burstPollUs);
+            continue;
+        }
+        if (micro < burstPollRounds + microPollRounds) {
             ++micro;
             IODelay(microPollUs);
             continue;

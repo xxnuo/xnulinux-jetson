@@ -345,8 +345,13 @@ static void fki_net_send_body(void *p)
 	struct sk_buff *skb;
 
 	io->result = -ENODEV;
-	if (!fki_netdev || io->len < ETH_HLEN || io->len > ETH_FRAME_LEN + 4)
+	if (!fki_netdev)
 		return;
+	if (io->len < ETH_HLEN || io->len > 9018 ||
+	    io->len > READ_ONCE(fki_netdev->mtu) + ETH_HLEN + 4) {
+		io->result = -EMSGSIZE;
+		return;
+	}
 	skb = netdev_alloc_skb(fki_netdev, io->len + NET_IP_ALIGN);
 	if (!skb) {
 		fki_netdev->stats.rx_dropped++;
@@ -609,8 +614,8 @@ static int __init fki_init(void)
 	strscpy(dev->name, "xnu0", IFNAMSIZ);
 	dev->netdev_ops = &fki_net_ops;
 	eth_hw_addr_random(dev);
-	dev->min_mtu = 68;
-	dev->max_mtu = ETH_DATA_LEN;
+	dev->min_mtu = ETH_MIN_MTU;
+	dev->max_mtu = 9000;
 	err = register_netdev(dev);
 	if (err) {
 		free_netdev(dev);
