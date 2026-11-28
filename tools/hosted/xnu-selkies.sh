@@ -110,6 +110,23 @@ find_pcie_nvidia_render_node() {
 	return 1
 }
 
+has_libnvidia_encode() {
+	local ldcfg=""
+	ldcfg=$(command -v ldconfig 2>/dev/null || true)
+	if [ -z "$ldcfg" ] && [ -x /sbin/ldconfig ]; then
+		ldcfg="/sbin/ldconfig"
+	fi
+	if [ -n "$ldcfg" ]; then
+		# Drain full ldconfig output (no grep -q) to avoid SIGPIPE under set -o pipefail.
+		if "$ldcfg" -p 2>/dev/null | grep 'libnvidia-encode\.so\.1' >/dev/null; then
+			return 0
+		fi
+	fi
+	[ -e /usr/lib/aarch64-linux-gnu/nvidia/libnvidia-encode.so.1 ] ||
+	[ -e /usr/lib/aarch64-linux-gnu/libnvidia-encode.so.1 ] ||
+	[ -e /usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1 ]
+}
+
 probe_pixelflux_hw() {
 	local codec="$1" preload="$2" dri_node="$3" auto_gpu_val="$4" fullcolor="$5"
 	local env_args=("DISPLAY=$DISPLAY_NUM")
@@ -144,7 +161,7 @@ cs.auto_gpu = auto_gpu_val
 cs.video_fullframe = True
 cap = pixelflux.ScreenCapture()
 cap.start_capture(lambda _r: got.__setitem__(0, got[0] + 1), cs)
-deadline = time.monotonic() + 0.8
+deadline = time.monotonic() + 2.5
 while time.monotonic() < deadline and got[0] == 0:
     time.sleep(0.05)
 cap.stop_capture()
@@ -187,8 +204,7 @@ resolve_encoder_backend() {
 		# On Jetson AGX Thor (T264 Blackwell), a PCIe NVIDIA GPU render node
 		# (e.g. /dev/dri/renderD129) exposes full NVENC API 13.0 + 4:4:4 + zero-copy DRI3,
 		# whereas pixelflux's Tegra V4L2 path fails with EINVAL (os error 22).
-		if [ -n "$pcie_nv_node" ] && [ -e /etc/nv_tegra_release ] &&
-		   ldconfig -p 2>/dev/null | grep -q 'libnvidia-encode\.so\.1'; then
+		if [ -n "$pcie_nv_node" ] && [ -e /etc/nv_tegra_release ] && has_libnvidia_encode; then
 			if [ ! -f "$NVENC_SHIM" ] && [ -f "$SCRIPT_DIR/xnu-thor-nvenc-shim.c" ]; then
 				make -s -C "$SCRIPT_DIR" libxnu-thor-nvenc-shim.so 2>/dev/null || true
 			fi
@@ -374,7 +390,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ "$AUDIO_BRIDGE" = "1" ] && [ "$AUDIO_ENABLED" = "true" ] && [ -f "$AUDIO_RECV" ]; then
-	if ! ss -uln 2>/dev/null | grep -qE ":${AUDIO_PORT}[[:space:]]"; then
+	if ! ss -uln 2>/dev/null | grep -E ":${AUDIO_PORT}[[:space:]]" >/dev/null; then
 		python3 "$AUDIO_RECV" --port "$AUDIO_PORT" >/dev/null 2>&1 &
 		audio_pid=$!
 	fi
@@ -442,7 +458,7 @@ EOF
 	local ok=0
 	for _ in $(seq 1 50); do
 		if [ "$(systemctl is-active xnu-selkies 2>/dev/null || true)" = "active" ] &&
-		   ss -tln 2>/dev/null | grep -qE ":${PORT}[[:space:]]"; then
+		   ss -tln 2>/dev/null | grep -E ":${PORT}[[:space:]]" >/dev/null; then
 			ok=1
 			break
 		fi
