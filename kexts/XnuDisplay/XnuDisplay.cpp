@@ -214,6 +214,8 @@ private:
     // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): the app's window shows 120 Hz (its gpu-0
     // screen's refresh rate).
     uint32_t fRefreshHz;
+    bool fHiDPI;
+    uint32_t fWidthMM, fHeightMM;
     static constexpr uint32_t kWidthMM = 286, kHeightMM = 179;   // a 13.3-inch 16:10 panel: about 114 dpi at 1280x800
     static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
 
@@ -361,6 +363,25 @@ bool XnuDisplay::start(IOService *provider)
         IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
         return false;
     }
+    unsigned hidpi = (fVideo.v_width >= 2560 && fVideo.v_height >= 1600) ? 1 : 0;
+    PE_parse_boot_argn("xnu-hidpi", &hidpi, sizeof(hidpi));
+    fHiDPI = (hidpi != 0);
+    if (fHiDPI) {
+        // Target ~240 DPI so WindowServer / CoreDisplay sees >= 200 DPI (Retina HiDPI) with matching aspect ratio.
+        fWidthMM = static_cast<uint32_t>((fVideo.v_width * 254 + 1200) / 2400);
+        fHeightMM = static_cast<uint32_t>((fVideo.v_height * 254 + 1200) / 2400);
+    } else if (fVideo.v_width == 1280 && fVideo.v_height == 800) {
+        fWidthMM = kWidthMM;
+        fHeightMM = kHeightMM;
+    } else {
+        // Non-HiDPI (~114 DPI) so xnu-hidpi=0 stays < 200 DPI even on >= 2560x1600 framebuffers.
+        fWidthMM = static_cast<uint32_t>((fVideo.v_width * 254 + 570) / 1140);
+        fHeightMM = static_cast<uint32_t>((fVideo.v_height * 254 + 570) / 1140);
+    }
+    if (fWidthMM < 10)
+        fWidthMM = 10;
+    if (fHeightMM < 10)
+        fHeightMM = 10;
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, fVideo.v_rowBytes * fVideo.v_height,
                                                                          kIODirectionInOut);
     if (memory) {
@@ -414,7 +435,8 @@ bool XnuDisplay::start(IOService *provider)
         OSSafeReleaseNULL(fScanoutMap);
         return false;
     }
-    IOLog("XnuDisplay: started, display %ux%u at %u Hz\n", display_width(), display_height(), fRefreshHz);
+    IOLog("XnuDisplay: started, display %ux%u at %u Hz (%s, %ux%u mm)\n", display_width(), display_height(), fRefreshHz,
+          fHiDPI ? "HiDPI" : "1x", fWidthMM, fHeightMM);
     return true;
 }
 
@@ -1371,8 +1393,8 @@ bool XnuDisplay::createDisplayAttributes()
               attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanFalse) &&
               attributes->setObject("DefaultWhitePoint", whitePoint) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
-              appendNumber(attributes, "MaxHorizontalImageSize", (kWidthMM + 5) / 10) &&
-              appendNumber(attributes, "MaxVerticalImageSize", (kHeightMM + 5) / 10) &&
+              appendNumber(attributes, "MaxHorizontalImageSize", (fWidthMM + 5) / 10) &&
+              appendNumber(attributes, "MaxVerticalImageSize", (fHeightMM + 5) / 10) &&
               appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
               appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
             break;
@@ -1430,7 +1452,7 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
 // AppleParavirtDisplay: dots per inch from the physical width (IOMobileFramebufferLegacy's reads "dot-pitch" of the AppleARMIODevice).
 IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
 {
-    *pitch = static_cast<unsigned int>(fVideo.v_width * 25.46 / kWidthMM + 0.5);
+    *pitch = static_cast<unsigned int>(fVideo.v_width * 25.46 / fWidthMM + 0.5);
     return kIOReturnSuccess;
 }
 

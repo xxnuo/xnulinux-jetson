@@ -9,6 +9,12 @@
  *        module through linux64_hook (the interface: linux64_abi.h).
  */
 #include <linux/module.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/poll.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 #include "../fki-ko/fki.h"
 #include "xrt.h"
 #include "macho.h"
@@ -152,8 +158,20 @@ module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
 module_param(fb_dump_ms, int, 0644);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
-#define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
+#define FB_MAX_WIDTH 3840
+#define FB_MAX_HEIGHT 2160
+#define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * (u64_t)fb_height * 4ULL : 0ULL)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
+
+struct xnu_fb_info {
+	__u32 width;
+	__u32 height;
+	__u32 stride;
+	__u32 flags;
+	__u64 size;
+	__u64 seq;
+};
+#define XNU_FB_GET_INFO _IOR('F', 1, struct xnu_fb_info)
 /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
 static char *hostdisk;
 static int hostdisk_rw;
@@ -255,9 +273,24 @@ struct boot_args_v2 {			/* pexpert/arm64/boot.h layout */
  */
 static char *model = "VirtualMac2,1";	/* Apple's own virtual Mac's model identifier */
 module_param(model, charp, 0444);
+static char *product_name = "xnulinux";	/* /product product-name */
+module_param(product_name, charp, 0444);
 /* Names for System Information: the chip (/product product-soc-name) and the GPU (the sgx node's "model"). */
 static char *soc_name;
 module_param(soc_name, charp, 0444);
+/* Persistent platform identity (ADT root, /chosen, and XnuEthernet built-in MAC) */
+static char *serial_number;
+module_param(serial_number, charp, 0444);
+static char *mlb;
+module_param(mlb, charp, 0444);
+static char *model_number;
+module_param(model_number, charp, 0444);
+static char *region_info;
+module_param(region_info, charp, 0444);
+static unsigned long long ecid = 0x0000584e554c4e58ULL;
+module_param(ecid, ullong, 0444);
+static char *mac_addr;
+module_param(mac_addr, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
 static unsigned long ecpus;
@@ -1238,6 +1271,86 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	return 0;
 }
 
+static int parse_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static int parse_mac_addr(const char *s, unsigned char out[6])
+{
+	unsigned char nz = 0;
+
+	if (!s || !s[0])
+		return 0;
+	for (int i = 0; i < 6; i++) {
+		int hi = parse_hex_nibble(*s++);
+		int lo = hi >= 0 ? parse_hex_nibble(*s++) : -1;
+		if (hi < 0 || lo < 0)
+			return 0;
+		out[i] = (unsigned char)((hi << 4) | lo);
+		nz |= out[i];
+		if (i < 5) {
+			if (*s != ':' && *s != '-')
+				return 0;
+			s++;
+		}
+	}
+	if (*s != 0 || (out[0] & 1) || !nz)
+		return 0;
+	return 1;
+}
+
+static void put_le32(unsigned char *p, unsigned v)
+{
+	p[0] = (unsigned char)(v & 0xffu);
+	p[1] = (unsigned char)((v >> 8) & 0xffu);
+	p[2] = (unsigned char)((v >> 16) & 0xffu);
+	p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static void syscfg_add_str(unsigned char *buf, unsigned *idx, unsigned tag, const char *s)
+{
+	unsigned char *e = buf + 24 + (*idx) * 20;
+	unsigned long len;
+
+	if (!s || !s[0])
+		return;
+	put_le32(e, tag);
+	for (unsigned i = 0; i < 16; i++)
+		e[4 + i] = 0;
+	len = x_strlen(s);
+	if (len > 16)
+		len = 16;
+	x_memcpy(e + 4, s, len);
+	(*idx)++;
+}
+
+static unsigned build_syscfg_v2(unsigned char *buf, unsigned cap,
+    const char *srnm, const char *mlb_str, const char *mod, const char *regn)
+{
+	unsigned count = (srnm && srnm[0] ? 1u : 0u) + (mlb_str && mlb_str[0] ? 1u : 0u) +
+	    (mod && mod[0] ? 1u : 0u) + (regn && regn[0] ? 1u : 0u);
+	unsigned total = 24u + count * 20u;
+	unsigned idx = 0;
+
+	if (!count || cap < total)
+		return 0;
+	put_le32(buf + 0, 0x53436667u);		/* 'SCfg' LE */
+	put_le32(buf + 4, total);
+	put_le32(buf + 8, total);
+	put_le32(buf + 12, 0x00020000u);
+	put_le32(buf + 16, 0u);
+	put_le32(buf + 20, count);
+	syscfg_add_str(buf, &idx, 0x53724e6du, srnm);	/* 'SrNm' */
+	syscfg_add_str(buf, &idx, 0x4d4c4223u, mlb_str);/* 'MLB#' */
+	syscfg_add_str(buf, &idx, 0x4d6f6423u, mod);	/* 'Mod#' */
+	syscfg_add_str(buf, &idx, 0x5265676eu, regn);	/* 'Regn' */
+	return total;
+}
+
 /*
  * Boot handoff. The XNU "DRAM" region is described by (virtBase, physBase, size): XNU sees base_va as the
  * kernel virtual address of physBase. The image's vmlow sits at base_va + image_off.
@@ -1279,8 +1392,17 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	logkv("xnu: running on MPIDR Aff2:Aff1:Aff0", mpidr);
 	logkv("xnu: XNU CPUs", (u64_t)cpus);
 
+	int has_serial = serial_number && serial_number[0];
+	int has_mlb = mlb && mlb[0];
+	int has_mod = model_number && model_number[0];
+	int has_regn = region_info && region_info[0];
+	unsigned char syscfg_buf[256];
+	unsigned syscfg_len = build_syscfg_v2(syscfg_buf, sizeof(syscfg_buf), serial_number, mlb, model_number, region_info);
+	unsigned char mac_bytes[6];
+	int has_mac = parse_mac_addr(mac_addr, mac_bytes);
+
 	adt_init(&a, base_va + off_dt, 0x40000);
-	adt_node(&a, 3, 7);				/* / */
+	adt_node(&a, 3 + has_serial + has_mlb + has_mod + has_regn, 7);	/* / */
 	adt_prop_str(&a, "name", "device-tree");
 	{	/* the platform's own name, then the model: user space's product type (MobileGestalt) comes from this list */
 		static char compat[96];
@@ -1294,6 +1416,10 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		adt_prop(&a, "compatible", compat, n);
 	}
 	adt_prop_str(&a, "model", model);
+	if (has_serial) adt_prop_str(&a, "serial-number", serial_number);
+	if (has_mlb) adt_prop_str(&a, "mlb-serial-number", mlb);
+	if (has_mod) adt_prop_str(&a, "model-number", model_number);
+	if (has_regn) adt_prop_str(&a, "region-info", region_info);
 	if (root_uuid && x_strlen(root_uuid) == 36) {
 		static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
 		    "<dict><key>UUID</key><string>", post[] = "</string></dict></dict>";
@@ -1301,10 +1427,13 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1, root_uuid, 36);
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
-	adt_node(&a, 22 + (boot_uuid ? 1 : 0) + (preboot_uuid ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
+	adt_node(&a, 22 + (boot_uuid ? 1 : 0) + (preboot_uuid ? 1 : 0) + (root_matching[0] ? 1 : 0) +
+	    (syscfg_len ? 1 : 0) + (has_mac ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+	if (syscfg_len) adt_prop(&a, "syscfg-v2-data", syscfg_buf, syscfg_len);
+	if (has_mac) adt_prop(&a, "en0-mac-address", mac_bytes, sizeof(mac_bytes));
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);
@@ -1331,7 +1460,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "crypto-hash-method", "sha2-384");
 	adt_prop_u32(&a, "chip-id", 0xfe00);
 	adt_prop_u32(&a, "board-id", 0x20);
-	adt_prop_u64(&a, "unique-chip-id", 0x0000584e554c4e58ULL);
+	adt_prop_u64(&a, "unique-chip-id", ecid ? ecid : 0x0000584e554c4e58ULL);
 	adt_prop_u32(&a, "chip-epoch", 0);
 	adt_prop_u32(&a, "security-domain", 1);
 	adt_prop_u32(&a, "certificate-production-status", 0);
@@ -1386,7 +1515,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	 */
 	adt_prop_str(&a, "sub-product-type", model);
 	adt_prop_str(&a, "unique-model", model);
-	adt_prop_str(&a, "product-name", "xnulinux");
+	adt_prop_str(&a, "product-name", (product_name && product_name[0]) ? product_name : "xnulinux");
 	if (soc_name && soc_name[0])
 		adt_prop_str(&a, "product-soc-name", soc_name);
 	/* /sgx: System Information describes the GPU from the first child of the service of this name (kexts/XnuCpuMetal) */
@@ -1435,6 +1564,10 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		logkv("xnu: static trust cache bytes", tc_size);
 	}
 	if (FB_SIZE) {
+		if (off_fb > size || FB_SIZE > size - off_fb) {
+			logs("xnu: framebuffer does not fit in DRAM region");
+			return 0;
+		}
 		unsigned int *px = (unsigned int *)(base_va + off_fb);
 		for (u64_t i = 0; i < FB_SIZE / 4; i++)
 			px[i] = 0xff000000;	/* opaque black until the first frame */
@@ -1636,6 +1769,53 @@ static int monitor_fn(void *arg)
 
 /* The framebuffer to fb_dump every fb_dump_ms (a host thread: plain Linux context, XNU keeps running on its CPU). */
 static void *fb_thread;
+static atomic64_t fb_seq = ATOMIC64_INIT(0);
+static atomic64_t fb_sample_hash = ATOMIC64_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(fb_wait);
+static DECLARE_WAIT_QUEUE_HEAD(xnu_fb_close_wait);
+static DEFINE_MUTEX(xnu_fb_lock);
+static atomic_t xnu_fb_users = ATOMIC_INIT(0);
+static bool xnu_fb_registered;
+
+static u64 xnu_fb_calc_sample(void)
+{
+	u64 sz = FB_SIZE;
+	u64 h = 0xcbf29ce484222325ULL;
+	const unsigned samples = 64;
+	u64 step;
+
+	if (!sz || !fb_off || !img.region.va)
+		return 0;
+	step = sz / samples;
+	if (step < 16)
+		step = 16;
+	step &= ~7ULL;
+	for (u64 off = 0; off + 8 <= sz; off += step) {
+		u64 v = 0;
+		if (el0_mode) {
+			fki_u64 w0 = 0, w1 = 0;
+			if (off + 16 <= sz &&
+			    fki_high_read_u64x2((unsigned long)((char *)img.region.va + fb_off + off), &w0, &w1) == 0)
+				v = w0 ^ w1;
+		} else {
+			v = READ_ONCE(*(const u64 *)((const char *)img.region.va + fb_off + off));
+		}
+		h ^= v;
+		h *= 0x100000001b3ULL;
+	}
+	return h;
+}
+
+static void xnu_fb_check_seq(void)
+{
+	u64 h = xnu_fb_calc_sample();
+	if (h != (u64)atomic64_read(&fb_sample_hash) &&
+	    (u64)atomic64_xchg(&fb_sample_hash, (s64)h) != h) {
+		atomic64_inc(&fb_seq);
+		wake_up_interruptible(&fb_wait);
+	}
+}
+
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
@@ -1644,11 +1824,199 @@ static int fb_fn(void *arg)
 	while (!fki_thread_should_stop()) {
 		int ms = READ_ONCE(fb_dump_ms);
 		fki_msleep(ms > 0 ? ms : 200);
-		if (READ_ONCE(fb_dump_ms) > 0 && !fki_thread_should_stop())
+		if (READ_ONCE(fb_dump_ms) > 0 && !fki_thread_should_stop()) {
 			fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+			atomic64_inc(&fb_seq);
+			wake_up_interruptible(&fb_wait);
+		}
 	}
 	fki_file_close(f);
 	return 0;
+}
+
+static void xnu_fb_vma_open(struct vm_area_struct *vma)
+{
+	(void)vma;
+	atomic_inc(&xnu_fb_users);
+}
+
+static void xnu_fb_vma_close(struct vm_area_struct *vma)
+{
+	(void)vma;
+	if (atomic_dec_and_test(&xnu_fb_users))
+		wake_up_all(&xnu_fb_close_wait);
+}
+
+static const struct vm_operations_struct xnu_fb_vm_ops = {
+	.open = xnu_fb_vma_open,
+	.close = xnu_fb_vma_close,
+};
+
+static int xnu_fb_open(struct inode *inode, struct file *filp)
+{
+	int err = 0;
+
+	(void)inode;
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		err = -ENODEV;
+	} else {
+		atomic_inc(&xnu_fb_users);
+		filp->private_data = (void *)(unsigned long)atomic64_read(&fb_seq);
+	}
+	mutex_unlock(&xnu_fb_lock);
+	return err;
+}
+
+static int xnu_fb_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	(void)filp;
+	if (atomic_dec_and_test(&xnu_fb_users))
+		wake_up_all(&xnu_fb_close_wait);
+	return 0;
+}
+
+static int xnu_fb_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	unsigned long len;
+	unsigned long fb_aligned;
+	int err = 0;
+
+	(void)filp;
+	if (vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+	if (vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		err = -ENODEV;
+		goto out_unlock;
+	}
+	len = vma->vm_end - vma->vm_start;
+	fb_aligned = PAGE_ALIGN((unsigned long)FB_SIZE);
+	if (vma->vm_pgoff != 0 || len > fb_aligned) {
+		err = -EINVAL;
+		goto out_unlock;
+	}
+	if (!el0_mode && mode == 3) {
+		unsigned long pfn = (unsigned long)((img.region.pa + fb_off) >> PAGE_SHIFT);
+		err = remap_pfn_range(vma, vma->vm_start, pfn, len, vma->vm_page_prot);
+	} else {
+		for (unsigned long off = 0; off < len; off += PAGE_SIZE) {
+			unsigned long pfn = vmalloc_to_pfn((char *)img.region.va + fb_off + off);
+			if (!pfn) {
+				err = -EFAULT;
+				break;
+			}
+			if (remap_pfn_range(vma, vma->vm_start + off, pfn, PAGE_SIZE, vma->vm_page_prot)) {
+				err = -EAGAIN;
+				break;
+			}
+		}
+	}
+	if (!err) {
+		vma->vm_ops = &xnu_fb_vm_ops;
+		xnu_fb_vma_open(vma);
+	}
+out_unlock:
+	mutex_unlock(&xnu_fb_lock);
+	return err;
+}
+
+static long xnu_fb_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct xnu_fb_info info;
+
+	if (cmd != XNU_FB_GET_INFO)
+		return -ENOTTY;
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		mutex_unlock(&xnu_fb_lock);
+		return -ENODEV;
+	}
+	xnu_fb_check_seq();
+	info.width = (__u32)fb_width;
+	info.height = (__u32)fb_height;
+	info.stride = (__u32)fb_width * 4U;
+	info.flags = el0_mode ? 1U : 0U;
+	info.size = (__u64)FB_SIZE;
+	info.seq = (__u64)atomic64_read(&fb_seq);
+	filp->private_data = (void *)(unsigned long)info.seq;
+	mutex_unlock(&xnu_fb_lock);
+	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+static __poll_t xnu_fb_poll(struct file *filp, poll_table *wait)
+{
+	__poll_t mask = 0;
+	u64 cur;
+
+	poll_wait(filp, &fb_wait, wait);
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		mutex_unlock(&xnu_fb_lock);
+		return EPOLLHUP | EPOLLERR;
+	}
+	xnu_fb_check_seq();
+	cur = (u64)atomic64_read(&fb_seq);
+	mutex_unlock(&xnu_fb_lock);
+	if (cur != (u64)(unsigned long)filp->private_data)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static const struct file_operations xnu_fb_fops = {
+	.owner = THIS_MODULE,
+	.open = xnu_fb_open,
+	.release = xnu_fb_release,
+	.mmap = xnu_fb_mmap,
+	.unlocked_ioctl = xnu_fb_ioctl,
+	.poll = xnu_fb_poll,
+};
+
+static struct miscdevice xnu_fb_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "xnu-fb",
+	.fops = &xnu_fb_fops,
+	.mode = 0660,
+};
+
+static void xnu_fb_register(void)
+{
+	mutex_lock(&xnu_fb_lock);
+	if (FB_SIZE > 0 && fb_off && img.region.va && !xnu_fb_registered) {
+		atomic64_set(&fb_seq, 0);
+		atomic_set(&xnu_fb_users, 0);
+		atomic64_set(&fb_sample_hash, (s64)xnu_fb_calc_sample());
+		int err = misc_register(&xnu_fb_dev);
+		if (err) {
+			logkv("xnu: failed to register /dev/xnu-fb, err", (u64_t)(long)err);
+		} else {
+			WRITE_ONCE(xnu_fb_registered, true);
+			logs("xnu: /dev/xnu-fb registered");
+		}
+	}
+	mutex_unlock(&xnu_fb_lock);
+}
+
+static void xnu_fb_deregister(void)
+{
+	bool was_reg;
+
+	mutex_lock(&xnu_fb_lock);
+	was_reg = xnu_fb_registered;
+	if (was_reg) {
+		WRITE_ONCE(xnu_fb_registered, false);
+		wake_up_interruptible_all(&fb_wait);
+	}
+	mutex_unlock(&xnu_fb_lock);
+	if (was_reg) {
+		misc_deregister(&xnu_fb_dev);
+		wait_event_timeout(xnu_fb_close_wait, atomic_read(&xnu_fb_users) == 0, 5 * HZ);
+	}
 }
 
 /*
@@ -2215,6 +2583,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
 		if (fb_off && fb_dump && fb_dump[0] && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		xnu_fb_register();
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2291,6 +2660,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
 	fki_thread_stop(monitor);
 	monitor = 0;
+	xnu_fb_deregister();
 	fki_thread_stop(fb_thread);
 	fb_thread = 0;
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
@@ -2416,6 +2786,7 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
+	xnu_fb_deregister();
 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
 		if (cpu_hot[i].utcb) {
 			fki_utcb_destroy(cpu_hot[i].utcb);
@@ -2466,6 +2837,10 @@ static int __init xnu_init(void)
 		return -22;
 	if (ram_mb <= 0 || ram_mb > 131072)
 		return -22;
+	if (fb_width < 0 || fb_height < 0 || fb_width > FB_MAX_WIDTH || fb_height > FB_MAX_HEIGHT) {
+		logs("xnu: invalid fb_width/fb_height (max 3840x2160)");
+		return -22;
+	}
 	el0_mode = !!(fki_caps() & FKI_CAP_EL0);
 	logkv("xnu: FKI caps", fki_caps());
 	if (el0_mode && !(fki_caps() & FKI_CAP_PAC)) {

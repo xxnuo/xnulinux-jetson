@@ -4,6 +4,7 @@
  * Presents a single 48 kHz stereo s16le output stream and forwards non-silent
  * PCM frames over non-blocking UDP to Linux (default 192.168.77.1:47130).
  */
+#include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
@@ -35,6 +36,9 @@ enum {
 #define XNU_AUDIO_SAMPLE_RATE   48000.0
 #define XNU_AUDIO_CHANNELS      2u
 #define XNU_AUDIO_RING_FRAMES   16384u /* >= 10923 per AudioServerPlugIn.h */
+#define XNU_AUDIO_MIN_FRAMES    240u   /* 5 ms @ 48 kHz (960 bytes = 1 UDP packet) */
+#define XNU_AUDIO_MAX_FRAMES    480u   /* 10 ms @ 48 kHz */
+#define XNU_AUDIO_DEFAULT_FRAMES 240u
 #define XNU_AUDIO_UDP_MAX_BYTES 1400u  /* 350 stereo s16le frames; avoids IP fragmentation */
 
 static const AudioStreamBasicDescription kStreamFormat = {
@@ -54,6 +58,7 @@ static struct {
 	AudioServerPlugInHostRef host;
 	uint32_t ref_count;
 	uint32_t io_clients;
+	UInt32 buffer_frames;
 	uint64_t anchor_host_time;
 	Float64 host_ticks_per_frame;
 	int udp_fd;
@@ -61,6 +66,7 @@ static struct {
 } g_state = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.ref_count = 1,
+	.buffer_frames = XNU_AUDIO_DEFAULT_FRAMES,
 	.udp_fd = -1,
 };
 
@@ -281,6 +287,8 @@ static Boolean STDMETHODCALLTYPE xnu_HasProperty(AudioServerPlugInDriverRef inDr
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
 		case kAudioDevicePropertyLatency:
+		case kAudioDevicePropertyBufferFrameSize:
+		case kAudioDevicePropertyBufferFrameSizeRange:
 		case kAudioDevicePropertyStreams:
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyNominalSampleRate:
@@ -329,7 +337,8 @@ static OSStatus STDMETHODCALLTYPE xnu_IsPropertySettable(AudioServerPlugInDriver
 		return kAudioHardwareIllegalOperationError;
 	if (!xnu_HasProperty(inDriver, inObjectID, inClientProcessID, inAddress))
 		return kAudioHardwareUnknownPropertyError;
-	*outIsSettable = false;
+	*outIsSettable = (inObjectID == kObjectID_Device &&
+	                  inAddress->mSelector == kAudioDevicePropertyBufferFrameSize) ? true : false;
 	return kAudioHardwareNoError;
 }
 
@@ -420,12 +429,14 @@ static OSStatus STDMETHODCALLTYPE xnu_GetPropertyDataSize(AudioServerPlugInDrive
 		case kAudioDevicePropertyClockAlgorithm:
 		case kAudioDevicePropertyClockIsStable:
 		case kAudioDevicePropertyWantsControlsRestored:
+		case kAudioDevicePropertyBufferFrameSize:
 			*outDataSize = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyNominalSampleRate:
 			*outDataSize = sizeof(Float64);
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyAvailableNominalSampleRates:
+		case kAudioDevicePropertyBufferFrameSizeRange:
 			*outDataSize = sizeof(AudioValueRange);
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyPreferredChannelsForStereo:
@@ -605,6 +616,21 @@ static OSStatus STDMETHODCALLTYPE xnu_GetPropertyData(AudioServerPlugInDriverRef
 			                 inAddress->mScope == kAudioObjectPropertyScopeInput ? 0u : 1u);
 		case kAudioDevicePropertyZeroTimeStampPeriod:
 			return write_u32(inDataSize, outDataSize, outData, XNU_AUDIO_RING_FRAMES);
+		case kAudioDevicePropertyBufferFrameSize: {
+			pthread_mutex_lock(&g_state.lock);
+			UInt32 frames = g_state.buffer_frames;
+			pthread_mutex_unlock(&g_state.lock);
+			return write_u32(inDataSize, outDataSize, outData, frames);
+		}
+		case kAudioDevicePropertyBufferFrameSizeRange:
+			if (inDataSize < sizeof(AudioValueRange))
+				return kAudioHardwareBadPropertySizeError;
+			*(AudioValueRange *)outData = (AudioValueRange){
+				(Float64)XNU_AUDIO_MIN_FRAMES,
+				(Float64)XNU_AUDIO_MAX_FRAMES,
+			};
+			*outDataSize = sizeof(AudioValueRange);
+			return kAudioHardwareNoError;
 		case kAudioDevicePropertyClockAlgorithm:
 			return write_u32(inDataSize, outDataSize, outData, kAudioDeviceClockAlgorithmRaw);
 		case kAudioDevicePropertyNominalSampleRate:
@@ -691,8 +717,33 @@ static OSStatus STDMETHODCALLTYPE xnu_SetPropertyData(AudioServerPlugInDriverRef
                                                      UInt32 inQualifierDataSize, const void *inQualifierData,
                                                      UInt32 inDataSize, const void *inData)
 {
-	(void)inDriver; (void)inObjectID; (void)inClientProcessID; (void)inAddress;
-	(void)inQualifierDataSize; (void)inQualifierData; (void)inDataSize; (void)inData;
+	(void)inDriver; (void)inClientProcessID;
+	(void)inQualifierDataSize; (void)inQualifierData;
+	if (!inAddress)
+		return kAudioHardwareIllegalOperationError;
+	if (inObjectID == kObjectID_Device && inAddress->mSelector == kAudioDevicePropertyBufferFrameSize) {
+		if (!inData || inDataSize < sizeof(UInt32))
+			return kAudioHardwareBadPropertySizeError;
+		UInt32 req = *(const UInt32 *)inData;
+		if (req < XNU_AUDIO_MIN_FRAMES)
+			req = XNU_AUDIO_MIN_FRAMES;
+		else if (req > XNU_AUDIO_MAX_FRAMES)
+			req = XNU_AUDIO_MAX_FRAMES;
+		AudioServerPlugInHostRef host = NULL;
+		Boolean changed = false;
+		pthread_mutex_lock(&g_state.lock);
+		if (g_state.buffer_frames != req) {
+			g_state.buffer_frames = req;
+			host = g_state.host;
+			changed = true;
+		}
+		pthread_mutex_unlock(&g_state.lock);
+		if (changed && host && host->PropertiesChanged) {
+			AudioObjectPropertyAddress addr = *inAddress;
+			host->PropertiesChanged(host, kObjectID_Device, 1, &addr);
+		}
+		return kAudioHardwareNoError;
+	}
 	return kAudioHardwareUnsupportedOperationError;
 }
 

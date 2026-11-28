@@ -4,13 +4,16 @@ CFLAGS ?= -O2 -Wall -Wextra
 
 .PHONY: all clean audio-recv
 
-all: xnu-sdl-viewer
+all: xnu-sdl-viewer xnu-stream-server
 
 xnu-sdl-viewer: xnu-sdl-viewer.c
 	$(CC) $(CFLAGS) -o $@ $< -ldl
+
+xnu-stream-server: xnu-stream-server.c
+	$(CC) $(CFLAGS) -o $@ $< -pthread -ldl
 
 audio-recv:
 	$(MAKE) -C xnu-audio recv
 
 clean:
-	rm -f xnu-sdl-viewer
+	rm -f xnu-sdl-viewer xnu-stream-server

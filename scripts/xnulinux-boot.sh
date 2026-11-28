@@ -13,7 +13,9 @@
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
-#   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
+#   FB_DUMP (/var/tmp/xnu-fb.raw; xnu.ko also exposes zero-copy /dev/xnu-fb)  FB_WIDTH (1280)  FB_HEIGHT (800)  FB_HZ (120)  FB_HIDPI (auto|0|1)
+#   KEYSTORE (/var/tmp/xnu-keystore.bin)  PERSIST_KEYSTORE (1: keep valid 1M keystore across boots)  KEYSTORE_RESET (0|1)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
+#   IDENTITY_FILE (/var/tmp/xnu-identity.conf)  IDENTITY_RESET (0|1)  XNU_MODEL  XNU_PRODUCT_NAME  XNU_ECID  XNU_SERIAL  XNU_MLB  XNU_MAC  XNU_MODEL_NUMBER  XNU_REGION_INFO
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port|unix:/path: gpu/xnu-m2v-remote)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
 #   CARVE_BASE  CARVE_MB  CPU_LIST  INSMOD_LOG (/var/tmp/xnu-insmod.log)  LOG_DIR (/var/log/xnulinux)  XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
@@ -43,6 +45,8 @@ DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; NET=${
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/console-in}; INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
+[ -n "${FB_HZ:-}" ] && BOOTARGS="$BOOTARGS droidvm-display-hz=$FB_HZ"
+[ -n "${FB_HIDPI:-}" ] && BOOTARGS="$BOOTARGS xnu-hidpi=$FB_HIDPI"
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 
@@ -114,9 +118,46 @@ if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
 fi
 [ "$NET" = off ] || bash scripts/vm-net-up.sh
 
-# the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the keystore
+# the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the persistent keystore & identity
 : > "$CONSOLE_IN"; : > "$INPUT_IN"; [ -z "$FB_DUMP" ] || : > "$FB_DUMP"
-rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
+PERSIST_KEYSTORE=${PERSIST_KEYSTORE:-1}
+if [ "$PERSIST_KEYSTORE" = 0 ] || [ "${KEYSTORE_RESET:-0}" = 1 ] || [ ! -f "$KEYSTORE" ] || [ "$(stat -c%s "$KEYSTORE" 2>/dev/null || echo 0)" -ne 1048576 ]; then
+  rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"
+fi
+IDENTITY_FILE=${IDENTITY_FILE:-/var/tmp/xnu-identity.conf}
+_OV_MODEL=${XNU_MODEL:-}; _OV_PRODUCT_NAME=${XNU_PRODUCT_NAME:-}; _OV_ECID=${XNU_ECID:-}
+_OV_SERIAL=${XNU_SERIAL:-}; _OV_MLB=${XNU_MLB:-}; _OV_MAC=${XNU_MAC:-}
+_OV_MODEL_NUMBER=${XNU_MODEL_NUMBER:-}; _OV_REGION_INFO=${XNU_REGION_INFO:-}
+if [ "${IDENTITY_RESET:-0}" = 1 ] || [ ! -s "$IDENTITY_FILE" ]; then
+  python3 - "$IDENTITY_FILE" <<'PY'
+import os, secrets, sys
+path = sys.argv[1]
+alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+ecid = 0
+while ecid == 0:
+    ecid = secrets.randbits(48)
+serial = "XNU" + "".join(secrets.choice(alpha) for _ in range(9))
+mlb = "XNUM" + "".join(secrets.choice(alpha) for _ in range(12))
+b3, b4, b5 = secrets.randbelow(256), secrets.randbelow(256), secrets.randbelow(256)
+mac = f"02:58:4e:{b3:02x}:{b4:02x}:{b5:02x}"
+os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w") as f:
+    f.write(f'XNU_ECID=0x{ecid:012x}\nXNU_SERIAL="{serial}"\nXNU_MLB="{mlb}"\n'
+            f'XNU_MAC="{mac}"\nXNU_MODEL_NUMBER="XNU01"\nXNU_REGION_INFO="LL/A"\n')
+os.replace(tmp, path)
+PY
+fi
+[ -f "$IDENTITY_FILE" ] && . "$IDENTITY_FILE"
+[ -n "$_OV_MODEL" ] && XNU_MODEL=$_OV_MODEL
+[ -n "$_OV_PRODUCT_NAME" ] && XNU_PRODUCT_NAME=$_OV_PRODUCT_NAME
+[ -n "$_OV_ECID" ] && XNU_ECID=$_OV_ECID
+[ -n "$_OV_SERIAL" ] && XNU_SERIAL=$_OV_SERIAL
+[ -n "$_OV_MLB" ] && XNU_MLB=$_OV_MLB
+[ -n "$_OV_MAC" ] && XNU_MAC=$_OV_MAC
+[ -n "$_OV_MODEL_NUMBER" ] && XNU_MODEL_NUMBER=$_OV_MODEL_NUMBER
+[ -n "$_OV_REGION_INFO" ] && XNU_REGION_INFO=$_OV_REGION_INFO
+echo "identity: model=${XNU_MODEL:-VirtualMac2,1} serial=${XNU_SERIAL:-} ecid=${XNU_ECID:-} mac=${XNU_MAC:-} ($IDENTITY_FILE)"
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
 # for up to three minutes.
@@ -178,8 +219,16 @@ if [ "$GPU" = remote ]; then
   esac
 elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   make -s -C gpu/xnu-drm >/dev/null
+  sudo mkdir -p /var/cache/xnudrmd-shaders /var/cache/xnudrmd-mesa
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
-  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+    -E __GL_SHADER_DISK_CACHE=1 \
+    -E __GL_SHADER_DISK_CACHE_SIZE=2147483648 \
+    -E __GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd-shaders \
+    -E __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 \
+    -E MESA_SHADER_CACHE_DIR=/var/cache/xnudrmd-mesa \
+    -E MESA_SHADER_CACHE_MAX_SIZE=2G \
+    "$PWD/gpu/xnu-drm/xnudrmd"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 100); do
@@ -207,6 +256,14 @@ SOC_NAME=${SOC_NAME:-$(lscpu -e=CPU,MODELNAME 2>/dev/null | awk -v c="$XCPU0" '$
 NAMES=()
 [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
 [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
+[ -n "${XNU_MODEL:-}" ] && NAMES+=("model=\"$XNU_MODEL\"")
+[ -n "${XNU_PRODUCT_NAME:-}" ] && NAMES+=("product_name=\"$XNU_PRODUCT_NAME\"")
+[ -n "${XNU_ECID:-}" ] && NAMES+=("ecid=$XNU_ECID")
+[ -n "${XNU_SERIAL:-}" ] && NAMES+=("serial_number=\"$XNU_SERIAL\"")
+[ -n "${XNU_MLB:-}" ] && NAMES+=("mlb=\"$XNU_MLB\"")
+[ -n "${XNU_MAC:-}" ] && NAMES+=("mac_addr=\"$XNU_MAC\"")
+[ -n "${XNU_MODEL_NUMBER:-}" ] && NAMES+=("model_number=\"$XNU_MODEL_NUMBER\"")
+[ -n "${XNU_REGION_INFO:-}" ] && NAMES+=("region_info=\"$XNU_REGION_INFO\"")
 # mode=3: the kernel collection; the run lasts until the hosted system halts.
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
@@ -215,7 +272,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+    console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
     > "$INSMOD_LOG" 2>&1 < /dev/null &
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
