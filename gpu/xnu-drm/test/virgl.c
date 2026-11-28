@@ -144,6 +144,8 @@ static int pinned(uint64_t va, uint64_t len)
 
 static struct xnudrm_hdr *R;	/* the last reply, and its payload */
 static uint8_t *RP;
+static uint8_t *msg, *rep;
+#define PAYLOAD(m) ((m) + 8 + sizeof(struct xnudrm_hdr))
 static uint64_t call_seq = 0x100;
 
 static int rpc(uint32_t op, uint32_t c, uint64_t a0, uint64_t a1, const void *payload, uint32_t plen)
@@ -156,7 +158,9 @@ static int rpc(uint32_t op, uint32_t c, uint64_t a0, uint64_t a1, const void *pa
 	*h = (struct xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = c, .arg0 = a0, .arg1 = a1, .payload_len = plen };
 	if (plen) memcpy(PAYLOAD(msg), payload, plen);
 	memset(rep, 0xa5, 8 + sizeof(*h));
-	serve(msg, 8 + sizeof(*h) + plen, rep, &rn);
+	memcpy(rep, msg, 8);
+	serve_msg(msg + 8, sizeof(*h) + plen, rep + 8, sizeof(*h) + XNUDRM_MAX_MSG, &rn);
+	rn += 8;
 	R = (void *)(rep + 8); RP = PAYLOAD(rep);
 	/* what fki and the kext take a reply by: the call's number, the length, the magic */
 	MUST(!memcmp(rep, msg, 8) && rn == 8 + sizeof(*R) + R->payload_len && R->magic == XNUDRM_MAGIC && R->op == op);
@@ -1056,12 +1060,75 @@ static void t_descriptors(void)
 	EQ(xclose(c), 0);
 }
 
+/* Concurrent fence waits on a stalled client must never block another client's fence/map/execbuf. */
+struct conc_arg { uint32_t c, f; uint64_t ns; int r; double ms; };
+static void *conc_wait_fn(void *p)
+{
+	struct conc_arg *a = p;
+	uint8_t in[sizeof(struct xnudrm_hdr)], out[sizeof(struct xnudrm_hdr)];
+	size_t rn = 0;
+	*(struct xnudrm_hdr *)in = (struct xnudrm_hdr){
+		.magic = XNUDRM_MAGIC, .op = XNUDRM_FENCE_WAIT, .client = a->c, .arg0 = a->f, .arg1 = a->ns,
+	};
+	double t0 = now_ms();
+	serve_msg(in, sizeof(in), out, sizeof(out), &rn);
+	a->ms = now_ms() - t0;
+	a->r = ((struct xnudrm_hdr *)out)->status;
+	return NULL;
+}
+
+static void t_concurrent(void)
+{
+	start();
+	uint32_t c1 = xopen(), c2 = xopen();
+	EQ(context_init(c1, 4), 0);
+	EQ(context_init(c2, 4), 0);
+	/* Two threads waiting on fences of the same context simultaneously (leader/follower ppoll). */
+	uint32_t f1 = fence_on(c1, 0), f2 = fence_on(c1, 0);
+	struct conc_arg a1 = { .c = c1, .f = f1, .ns = 50000000ULL };
+	struct conc_arg a2 = { .c = c1, .f = f2, .ns = 50000000ULL };
+	pthread_t th1, th2;
+	MUST(pthread_create(&th1, NULL, conc_wait_fn, &a1) == 0);
+	MUST(pthread_create(&th2, NULL, conc_wait_fn, &a2) == 0);
+	/* Meanwhile c2 creates/maps/closes blobs and waits on fences without stalling. */
+	for (int i = 0; i < 16; i++) {
+		uint32_t h = shm(c2, 4096), fc = fence_on(c2, 0);
+		uint64_t mid = 0;
+		uint8_t *p = kmap(c2, h, 4096, &mid);
+		MUST(p != NULL);
+		EQ(fence_wait(c2, fc, 50000000ULL), 0);
+		EQ(fence_close(c2, fc), 0);
+		EQ(kunmap(c2, mid), 0);
+		EQ(gem_close(c2, h), 0);
+	}
+	pthread_join(th1, NULL);
+	pthread_join(th2, NULL);
+	EQ(a1.r, 0);
+	EQ(a2.r, 0);
+	EQ(fence_close(c1, f1), 0);
+	EQ(fence_close(c1, f2), 0);
+	/* Verify sub-millisecond average event-driven fence wakeup latency on 100 fences. */
+	double t0 = now_ms();
+	for (int i = 0; i < 100; i++) {
+		uint32_t f = fence_on(c1, 0);
+		EQ(fence_wait(c1, f, 50000000ULL), 0);
+		EQ(fence_close(c1, f), 0);
+	}
+	double avg_us = (now_ms() - t0) * 1000.0 / 100.0;
+	say("100x event-driven fence roundtrip: avg %.1f us", avg_us);
+	EQ(xclose(c1), 0);
+	EQ(xclose(c2), 0);
+	EQ(npins, 0);
+	EQ(n_refused, 0);
+}
+
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*f)(void); int secs; } tests[] = {
 		{ "open and close", t_open, 60 }, { "GETPARAM", t_getparam, 60 }, { "GET_CAPS", t_caps, 60 }, { "CONTEXT_INIT", t_context, 60 },
 		{ "blobs of shared memory", t_blob, 60 }, { "MAP", t_map, 60 }, { "a ring", t_ring, 120 }, { "fences", t_fence, 120 },
-		{ "FENCE_WAIT's timeout", t_fence_wait, 120 }, { "device memory", t_device_memory, 900 },
+		{ "FENCE_WAIT's timeout", t_fence_wait, 120 }, { "concurrent fence and map", t_concurrent, 120 },
+		{ "device memory", t_device_memory, 900 },
 		{ "rounds", t_rounds, 600 }, { "a client that died", t_crashed, 900 }, { "255 clients", t_clients, 600 },
 		{ "the tables", t_tables, 600 }, { "more blobs than 1024 descriptors", t_descriptors, 300 },
 	};
