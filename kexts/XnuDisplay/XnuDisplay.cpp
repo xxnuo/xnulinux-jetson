@@ -291,13 +291,17 @@ private:
     uint32_t fSurfaceFormat;
     bool fDisplayOn;
     uint64_t fFrames;
-    uint64_t fLayerShape;             // bring-up: the layers of the last swap, logged when they change
+    uint64_t fMainLayerShape;         // bring-up: main desktop surface geometry/format, logged only on mode/format change
+    uint64_t fCursorLayerShape;       // bring-up: cursor surface geometry/format, logged only when cursor size/format changes
     uint64_t fLastLit, fLastCenter;   // bring-up: lit pixels and centre pixel of the last frame shown
     uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
     uint64_t fPrepareNs, fReadNs, fConvertNs, fWriteNs;   // diagnostic: the parts of fCopyNs
+    uint64_t fDirtyRowsTotal, fTotalRowsTotal;            // diagnostic: rows written vs scanned in BGRA dirty-row copy
+    uint64_t fScanoutWidth, fScanoutHeight;               // last copied BGRA geometry for dirty-row diffing
+    bool fScanoutSynced;                                  // true once fScanout holds a valid full BGRA frame
     // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn); readBytes of each row of an
     // unmapped descriptor was most of the copy's time.
     struct SurfaceMap {
@@ -323,6 +327,7 @@ private:
     // committed and clears it after the write, and the copy thread shows a surface once it is clear.
     uint32_t fSeedFence;
     uint64_t fSeedWaits, fSeedWaitNs, fSeedWaitMaxNs, fSeedLate;
+    volatile bool fLastFrameLate;
     bool framePending(IOSurface *);
     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
     SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
@@ -472,6 +477,9 @@ void XnuDisplay::stop(IOService *provider)
     fCursorSurface = nullptr;
     OSSafeReleaseNULL(fScanoutMap);
     fScanout = nullptr;
+    fScanoutSynced = false;
+    fScanoutWidth = 0;
+    fScanoutHeight = 0;
 }
 
 // Called by IOMobileFramebufferLegacy::start before it creates the default surface and registers the service (it tests bit 0).
@@ -571,42 +579,36 @@ IOReturn XnuDisplay::swap_begin_gated()
     }
     if (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         fStalled++;
-    if (++fTicks % (10 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // about every 10 s while swaps arrive
+    if (++fTicks % (60 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // every ~60 s while swaps arrive
         fReported = fSubmitted + fFrames + fDropped + fStalled;
-        IOLog("XnuDisplay: %llu swaps submitted, %llu shown, %llu dropped, %llu ticks stalled (current %p), last frame %llu lit centre %#llx; "
-              "%llu copies mean %llu us (prepare %llu read %llu convert %llu write %llu) max %llu us, %llu waits released\n",
-              fSubmitted, fFrames, fDropped, fStalled, at<IOMFBSwapIORequest *>(this, kCurrentSwap), fLastLit, fLastCenter,
+        IOLog("XnuDisplay: %llu swaps (%llu shown %llu drop %llu stall), %llu copies mean %llu us (prep %llu rd %llu cvt %llu wr %llu) max %llu us (dirty %llu/%llu rows), %llu skipped, peak %llu fps, %llu waits rel\n",
+              fSubmitted, fFrames, fDropped, fStalled,
               fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0, fCopies ? fPrepareNs / fCopies / 1000 : 0,
               fCopies ? fReadNs / fCopies / 1000 : 0, fCopies ? fConvertNs / fCopies / 1000 : 0, fCopies ? fWriteNs / fCopies / 1000 : 0,
-              fCopyMaxNs / 1000, fWaitReleased);
-        if (fCopiesSkipped)
-            IOLog("XnuDisplay: %llu copies skipped for newer ones\n", fCopiesSkipped);
+              fCopyMaxNs / 1000, fDirtyRowsTotal, fTotalRowsTotal, fCopiesSkipped, fPeakFps, fWaitReleased);
+        if (fSeedWaits || fFenceWaits || fWakeLate || fVBLLate) {
+            IOLog("XnuDisplay: waits: %llu pixels mean %llu us max %llu us (%llu late); %llu fence mean %llu us max %llu us; sched wake>20ms %llu (%llu ms) vbl>20ms %llu (%llu ms)\n",
+                  fSeedWaits, fSeedWaits ? fSeedWaitNs / fSeedWaits / 1000 : 0, fSeedWaitMaxNs / 1000, fSeedLate,
+                  fFenceWaits, fFenceWaits ? fFenceWaitNs / fFenceWaits / 1000 : 0, fFenceWaitMaxNs / 1000,
+                  fWakeLate, fWakeMaxNs / 1000000, fVBLLate, fVBLLateMaxNs / 1000000);
+        }
         if (fFlushes)
             IOLog("XnuDisplay: %llu virtio-gpu flushes mean %llu us max %llu us, %llu commands; %llu frame gaps of 50-500 ms, longest %llu ms\n",
                   fFlushes, fFlushNs / fFlushes / 1000, fFlushMaxNs / 1000, fGpu.commands(), fHitches, fFrameGapMaxNs / 1000000);
         if (fCursorUpdates)
             IOLog("XnuDisplay: cursor %ux%u, %llu image updates, %llu moves, position %d,%d\n",
                 fCursorWidth, fCursorHeight, fCursorUpdates, fCursorMoves, fCursorOffsetX, fCursorOffsetY);
-        IOLog("XnuDisplay: at most %llu frames in a second\n", fPeakFps);
-        if (fSeedWaits) {
-            IOLog("XnuDisplay: %llu waits for a frame's pixels mean %llu us max %llu us, %llu not seen\n", fSeedWaits,
-                  fSeedWaitNs / fSeedWaits / 1000, fSeedWaitMaxNs / 1000, fSeedLate);
-            fSeedWaits = fSeedWaitNs = fSeedWaitMaxNs = fSeedLate = 0;
-        }
-        if (fFenceWaits)
-            IOLog("XnuDisplay: %llu swaps from submit to programmed mean %llu us max %llu us\n", fFenceWaits,
-                  fFenceWaitNs / fFenceWaits / 1000, fFenceWaitMaxNs / 1000);
-        fFenceWaits = fFenceWaitNs = fFenceWaitMaxNs = 0;
         if (fGpuWaits)
             IOLog("XnuDisplay: %llu frames waited for their GPU work, mean %llu us max %llu us, %llu given up\n", fGpuWaits,
                   fGpuWaitNs / fGpuWaits / 1000, fGpuWaitMaxNs / 1000, fGpuLate);
+        fSeedWaits = fSeedWaitNs = fSeedWaitMaxNs = fSeedLate = 0;
+        fFenceWaits = fFenceWaitNs = fFenceWaitMaxNs = 0;
         fGpuWaits = fGpuWaitNs = fGpuWaitMaxNs = fGpuLate = 0;
         fPeakFps = 0;
-        IOLog("XnuDisplay: scheduling: %llu copy wakeups over 20 ms (longest %llu ms), %llu VBL ticks over 20 ms late (latest by %llu ms)\n",
-              fWakeLate, fWakeMaxNs / 1000000, fVBLLate, fVBLLateMaxNs / 1000000);
         fFlushes = fFlushNs = fFlushMaxNs = fHitches = fFrameGapMaxNs = 0;
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
+        fDirtyRowsTotal = fTotalRowsTotal = 0;
     }
     uint64_t period;
     nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
@@ -792,34 +794,32 @@ void XnuDisplay::program_hardware_gated()
         if (waited > fFenceWaitMaxNs)
             fFenceWaitMaxNs = waited;
     }
-    // Layer 1 is the independent cursor. The largest surface is the desktop; cursor-only swaps leave its scanout unchanged.
+    // Layer 1 is the independent cursor. Only forward cursor updates to virtio-gpu when stage 2 is active;
+    // in stage 1 (CPU scanout), the host X11/SDL/Selkies cursor provides zero-latency pointer rendering and
+    // calling updateCursor without virtio-gpu would repeatedly allocate and discard DMA cursor buffers.
     uint8_t layers = at<uint8_t>(swap, kSwapLayers);
-    if (layers & 2)
+    if ((layers & 2) && fGpu.ready())
         updateCursor(at<IOSurface *>(swap, kSwapMainSurface + 8), at<int32_t>(swap, 97), at<int32_t>(swap, 101));
     IOSurface *surface = nullptr;
-    uint64_t area = 0, shape = layers;
+    uint64_t area = 0;
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
         IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
         if (!candidate)
             continue;
         uint64_t width = ioSurfaceWidth(candidate), height = ioSurfaceHeight(candidate);
-        shape = shape * 31 + width * 65537 + height;
         if (width * height > area) {
             area = width * height;
             surface = candidate;
         }
     }
-    if (shape != fLayerShape) {   // bring-up: each new combination of layers
-        fLayerShape = shape;
-        IOLog("XnuDisplay: swap layers %#x:", layers);
-        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
-            IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
-            if (candidate)
-                IOLog(" %u: %llux%llu %#x", layer, ioSurfaceWidth(candidate), ioSurfaceHeight(candidate), ioSurfacePixelFormat(candidate));
-        }
-        IOLog("\n");
-    }
     if (surface && area * 4 >= static_cast<uint64_t>(fVideo.v_width) * fVideo.v_height) {   // a quarter of the screen at least
+        uint64_t mw = ioSurfaceWidth(surface), mh = ioSurfaceHeight(surface);
+        uint32_t mf = ioSurfacePixelFormat(surface);
+        uint64_t mainShape = (mw << 32) ^ (mh << 16) ^ mf;
+        if (mainShape != fMainLayerShape) {
+            fMainLayerShape = mainShape;
+            IOLog("XnuDisplay: desktop layer %llux%llu %#x (layers %#x)\n", mw, mh, mf, layers);
+        }
         if (!fFrames++)   // WindowServer's first frame: the verbose boot console stops drawing over the framebuffer (it goes to serial)
             PE_initialize_console(nullptr, kPEDisableScreen);
         uint64_t now = mach_absolute_time(), gap = 0;
@@ -847,7 +847,20 @@ void XnuDisplay::program_hardware_gated()
                 reinterpret_cast<OSObject *>(fShown)->release();
             fShown = surface;
         }
-        fRefreshLeft = kRefreshTicks;
+        // Only schedule follow-up refresh copies when pixel fencing is disabled or the last frame timed out;
+        // with fSeedFence active, awaitFrame() already waits for XnuDisplayPending to clear before copying.
+        fRefreshLeft = (!fSeedFence || fLastFrameLate || fFrames <= 2) ? kRefreshTicks : 0;
+    } else if ((layers & 2) && fGpu.ready()) {
+        IOSurface *cur = at<IOSurface *>(swap, kSwapMainSurface + 8);
+        if (cur) {
+            uint64_t cw = ioSurfaceWidth(cur), ch = ioSurfaceHeight(cur);
+            uint32_t cf = ioSurfacePixelFormat(cur);
+            uint64_t curShape = (cw << 32) ^ (ch << 16) ^ cf;
+            if (curShape != fCursorLayerShape) {
+                fCursorLayerShape = curShape;
+                IOLog("XnuDisplay: cursor layer %llux%llu %#x\n", cw, ch, cf);
+            }
+        }
     }
     swap_complete_gated();
 }
@@ -961,15 +974,19 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
             ioSurfaceSetValue(surface, "XnuDisplayFence", kOSBooleanTrue, &unused);
         OSSafeReleaseNULL(value);
     }
-    if (!framePending(surface))
+    if (!framePending(surface)) {
+        fLastFrameLate = false;
         return true;
+    }
     const uint64_t begin = mach_absolute_time();
     uint64_t ns = 0;
     bool pending = true, newer = false;
+    unsigned polls = 0;
     IOLockLock(fCopyLock);
     while (!fCopyStop && (pending = framePending(surface)) && !(newer = fCopyNext && !fCopyRefresh) && ns < 100000000) {
         AbsoluteTime deadline;
-        clock_interval_to_deadline(250, kMicrosecondScale, &deadline);
+        clock_interval_to_deadline(polls < 4 ? 100 : 250, kMicrosecondScale, &deadline);
+        polls++;
         IOLockSleepDeadline(fCopyLock, &fCopyNext, deadline, THREAD_UNINT);
         absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
     }
@@ -979,6 +996,7 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
     fSeedWaitNs += ns;
     if (ns > fSeedWaitMaxNs)
         fSeedWaitMaxNs = ns;
+    fLastFrameLate = pending;
     if (pending)
         fSeedLate++;
     return !(pending && newer);
@@ -1247,15 +1265,61 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
     if (format == kFormatBGRA) {
-        if (rowBytes == copyWidth * 4 && fVideo.v_rowBytes == copyWidth * 4) {
-            memcpy(fScanout, bytes + base, copyWidth * 4 * copyHeight);
+        const uint64_t copyRowBytes = copyWidth * 4;
+        const bool canDiff = fScanoutSynced && fScanoutWidth == copyWidth && fScanoutHeight == copyHeight;
+        uint64_t dirtyRows = 0;
+        if (!canDiff) {
+            if (rowBytes == copyRowBytes && fVideo.v_rowBytes == copyRowBytes) {
+                memcpy(fScanout, bytes + base, copyRowBytes * copyHeight);
+            } else {
+                for (uint64_t y = 0; y < copyHeight; y++)
+                    memcpy(fScanout + y * fVideo.v_rowBytes, bytes + base + y * rowBytes, copyRowBytes);
+            }
+            dirtyRows = copyHeight;
+            fScanoutWidth = copyWidth;
+            fScanoutHeight = copyHeight;
+            fScanoutSynced = true;
         } else {
+            // Dirty-row scanout copy: skip unchanged rows so partial UI updates (terminal typing,
+            // clock, blinking caret) avoid dirtying fScanout cache lines and cross-cluster traffic.
+            const uint8_t *srcBase = bytes + base;
+            uint64_t runStart = copyHeight;
+            const bool packed = (rowBytes == copyRowBytes && fVideo.v_rowBytes == copyRowBytes);
             for (uint64_t y = 0; y < copyHeight; y++) {
-                memcpy(fScanout + y * fVideo.v_rowBytes, bytes + base + y * rowBytes, copyWidth * 4);
+                const uint8_t *srcRow = srcBase + y * rowBytes;
+                uint8_t *dstRow = fScanout + y * fVideo.v_rowBytes;
+                if (memcmp(dstRow, srcRow, copyRowBytes) != 0) {
+                    if (runStart == copyHeight)
+                        runStart = y;
+                } else if (runStart != copyHeight) {
+                    uint64_t runLen = y - runStart;
+                    if (packed) {
+                        memcpy(fScanout + runStart * copyRowBytes, srcBase + runStart * copyRowBytes, runLen * copyRowBytes);
+                    } else {
+                        for (uint64_t r = runStart; r < y; r++)
+                            memcpy(fScanout + r * fVideo.v_rowBytes, srcBase + r * rowBytes, copyRowBytes);
+                    }
+                    dirtyRows += runLen;
+                    runStart = copyHeight;
+                }
+            }
+            if (runStart != copyHeight) {
+                uint64_t runLen = copyHeight - runStart;
+                if (packed) {
+                    memcpy(fScanout + runStart * copyRowBytes, srcBase + runStart * copyRowBytes, runLen * copyRowBytes);
+                } else {
+                    for (uint64_t r = runStart; r < copyHeight; r++)
+                        memcpy(fScanout + r * fVideo.v_rowBytes, srcBase + r * rowBytes, copyRowBytes);
+                }
+                dirtyRows += runLen;
             }
         }
+        fDirtyRowsTotal += dirtyRows;
+        fTotalRowsTotal += copyHeight;
         lap(fWriteNs);
-    } else for (uint64_t y = 0; y < copyHeight; y++) {
+    } else {
+        fScanoutSynced = false;
+        for (uint64_t y = 0; y < copyHeight; y++) {
         uint8_t *line = fScanout + y * fVideo.v_rowBytes;
         const uint8_t *source = bytes + base + y * rowBytes;
         if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
@@ -1293,6 +1357,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
         lap(fConvertNs);
         memcpy(line, fLine, copyWidth * 4);
         lap(fWriteNs);
+    }
     }
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
