@@ -27,9 +27,9 @@
 - **目标问题**：Orin（3x4 cluster，MPIDR `0x00000..0x20300`）等通过 `Aff2` 区分 cluster 的 ARM64 SoC 在 `LINUX64_CPU_SLOT` 与 XNU `ml_get_cpu_number()` 中因忽略 `Aff2` 导致槽位冲突，最多只能启用 4 核。
 - **涉及提交**：`d5821ac` + `1e96161`（提 PR 时压缩为 1 个干净提交）
 - **涉及文件**：`xnu-patches/include/linux64_abi.h`、`xnu-patches/0016-linux64-mpidr-aff2.patch`、`xnu-ko/world.S`、`xnu-ko/xnu_main.c`
-- **已验证**：Orin 10 核跨 3 cluster 满载、Thor 12 核满载（PureDarwin），`moved=0`。
+- **已验证**：Orin 10 核跨 3 cluster 满载、Thor 12 核满载（PureDarwin 与完整 macOS 27.2.1 桌面及多核 `llama.cpp`/`darwin-bench`），`moved=0`。
 - **提 PR 前待补**：
-  - 明确说明 `LINUX64_ABI_VERSION` 从 `5` 升至 `6`，需同步重编 XNU 内核与内核集合（注意 `LINUX64_CPU_SLOTS=4096` 会使 `__DATA` 增长约 368 KiB，若遇到链接段冲突需同步调整 `k27/segaddrs.sh`）。
+  - 明确说明 `LINUX64_ABI_VERSION` 从 `5` 升至 `6`（如合并 `0020` 则为 `7`），需同步重编 XNU 内核与内核集合（注意 `LINUX64_CPU_SLOTS=4096` 会使 `__DATA` 增长约 368 KiB，若遇到链接段冲突需同步调整 `k27/segaddrs.sh`）。
   - 在完整 macOS 27 客体上验证多 cluster SMP 运行。
 
 ### PR 3：无 `CONFIG_KPROBES` 原厂内核支持（`kallsyms_addr` 回退 + `VBAR_EL1` 向量回退 + BTI）
@@ -38,7 +38,7 @@
 - **涉及提交**：`86e51ec`
 - **涉及文件**：`fki-ko/fki_arm64.c`、`xnu-ko/world.h`、`xnu-ko/world.S`、`xnu-ko/xnu_main.c`、`scripts/xnulinux-boot.sh`
 - **核心设计**：保留原 kprobes 路径不变，仅在 `register_kprobe()` 失败时启用回退——`fki.ko` 通过 `kallsyms_addr` 模块参数获取 `kallsyms_lookup_name`，`xnu.ko` 通过 `xnu_vbar_mode` 在世界切换时将 `VBAR_EL1` 切换至 2048 字节对齐的 `xnu_el1_vectors`（同时补齐 `bti` 着陆点以兼容开启 `CONFIG_ARM64_PTR_AUTH_KERNEL` / `CONFIG_ARM64_BTI` 的宿主内核）。
-- **已验证**：Thor 现网原厂内核（免重启、免重编内核）1/8/12 核 PureDarwin 启动（~230 ms 到 `zsh`）、1 GHz `arch_timer` 换算正常、HFS+ 持久化与干净卸载。
+- **已验证**：Orin 与 Thor 原厂 `6.8.12-1021-tegra`（免重启、免重编内核）1/8/10/12 核 PureDarwin（~230 ms 到 `zsh`）及完整 macOS 27.2.1 桌面 / GPU / 网络 / LLM 全流程实测通过、1 GHz `arch_timer` 换算正常、干净卸载。
 - **提 PR 前待补**：
   1. 对 `kallsyms_addr` 模块参数增加内核高地址范围与 4 字节对齐基本校验。
   2. 核查 `.Lxnu_vbar_forward` 在 XNU PAC 密钥仍生效时切回 Linux `VBAR_EL1` 的边缘场景，确保不会产生 PAC 冲突或非预期异常（必要时直接走 `xnu_world_fault_abort` 或先恢复安全状态）。
@@ -50,17 +50,51 @@
 - **目标问题**：`scripts/free-kc/kcc.py` 从 XNU 编译配方继承 `-march=armv8.5a+crypto`，导致 `com.apple.kec.corecrypto` 在不支持 `FEAT_SHA3` 的 ARMv8.2 核心（如 Orin Cortex-A78AE）上生成 `eor3.16b` 并触发 `esr=0x02000000` 非法指令异常。
 - **涉及提交**：`fbdb843` 中的 `scripts/free-kc/kcc.py`
 - **改动**：默认改为 `armv8.2-a+aes+sha2+pauth`，保留 `KCC_MARCH` 环境变量覆盖。
-- **已验证**：Orin 与 Thor 实机重建 `kc-free.bin`，`library_aesce.o` 中 `eor3` 为 0。
+- **已验证**：`gpu/venus/build-darwin.sh`（`e92b800`）已在 M4 编译 `arm64 + arm64e` 通用 `libvulkan_virtio.dylib`（含 `0` 条 `eor3`）并在 Orin 上驱动 macOS 27.2.1 实测通过；`scripts/free-kc/kcc.py` 在 Orin 与 Thor 重建 `kc-free.bin` `eor3` 为 0。
 
 ### PR 5：裸机 Linux 宿主启动与本地控制台脚本适配
 
 - **目标问题**：`scripts/xnulinux-boot.sh` 与 `scripts/xnu-console.sh` 原先偏重 Mac + VM 场景（硬编码 VM `carve_base`、强制 `vm-net-up.sh`、`xnu-console.sh` 仅支持 `serial-cap.log` + `vm.sh`、未自动签名、依赖 `/lib/modules/$(uname -r)/build` 软链）。
-- **涉及提交**：`fbdb843` 中的 `scripts/xnulinux-boot.sh`、`scripts/xnu-console.sh`，以及 `86e51ec` 中 `scripts/xnulinux-boot.sh` 的 `KDIR` / `kallsyms_addr` 自动探测。
-- **提 PR 前待补**：在 Mac VM（`krunkit`）和裸机 Ubuntu 宿主机上回归验证原有默认参数与 `CONSOLE_MODE=vm` 行为零变化；确认 `xnu-console.sh` 的 `sed -un` 在 macOS BSD `sed` 与 GNU `sed` 下均兼容（注意 macOS BSD `sed` 使用 `-l` 而非 `-u`，`-u` 为 GNU `sed` 选项，需按平台区分！）。
+- **涉及提交**：`fbdb843` 中的 `scripts/xnulinux-boot.sh`、`scripts/xnu-console.sh`，以及 `86e51ec`/`5b80941` 中 `scripts/xnulinux-boot.sh` 的 `KDIR` / `kallsyms_addr` 自动探测。
+- **提 PR 前待补**：在 Mac VM（`krunkit`）和裸机 Ubuntu 宿主机上回归验证原有默认参数与 `CONSOLE_MODE=vm` 行为零变化；确认 `xnu-console.sh` 的 `sed -un` 在 macOS BSD `sed` 与 GNU `sed` 下均兼容。
+
+### PR 6：`fki_contig_alloc_scan()` 大内存连续分配兜底
+
+- **目标问题**：`alloc_contig_pages()` 在 64G/128G 原厂无 `mem=` 内核上按 `+nr_pages` 步进跳过有效范围，导致 >8 GiB 分配返回 `-ENOMEM`。
+- **涉及提交**：`851fb53`
+- **涉及文件**：`fki-ko/fki_arm64.c`
+- **已验证**：Orin 动态分配 `32–40 GiB`、Thor 动态分配 `55–96 GiB` 均一次成功且卸载后完整归还。
+
+### PR 7：EL0 ARMv8.2-SHA3 / ARMv8.3 `FJCVTZS` / ARMv8.5 `FRINTTS` 标量模拟（`0017`）
+
+- **目标问题**：无 `FEAT_SHA3`/`FJCVTZS`/`FRINTTS` 的 ARMv8.2 CPU（Orin Cortex-A78AE）运行 macOS 27.2.1 系统二进制与 WebKit 时在 `handle_uncategorized()` 触发 `SIGILL`。
+- **涉及提交**：`c5716db`、`4fcfc9d`、`31e7d29`
+- **涉及文件**：`xnu-patches/0017-linux64-emulate-sha3.patch`
+- **已验证**：纯 GPR 标量内联屏障保证 `kernel-k27.macho` 含 0 条相关指令；Orin macOS 27.2.1 全桌面与应用全程 0 `SIGILL` 崩溃。
+
+### PR 8：`vm16k=1` 4 KiB DRM 页表直映（`0019`）与 `HC_PIN_MAX=4G` / 大缓冲消息提升
+
+- **目标问题**：`virglrenderer` 4 KiB 零散页原先迫使 `GPU=auto` 退回 `vm16k=0`（4 倍缺页），且 `HC_PIN_MAX=1G` 限制多 GB Vulkan 模型加载。
+- **涉及提交**：`1334ea5`、`3b736a7`、`f1f010c`
+- **涉及文件**：`xnu-patches/0019-linux64-vm16k-drm-4k-map.patch`、`kexts/XnuDrm/XnuDrm.cpp`、`scripts/xnulinux-boot.sh`、`fki-ko/fki_hostcall.c`、`gpu/xnu-drm/xnudrm_proto.h`
+- **已验证**：Orin 与 Thor 在 `vm16k=1`（16 KB 页）下同时运行 Venus 硬件 GPU，`Qwen2.5-7B`（4.36G）与 `14B`（8.4G）零拷贝推理通过。
+
+### PR 9：`TTBR1 L0[511]` >55 GiB 大内存物理 Aperture（`0020`, ABI v7）
+
+- **目标问题**：非 `ARM_LARGE_MEMORY` 下 XNU 限制 `< 56 GiB` 且 `physmap` 受 `LOW_GLOBAL_BASE_ADDRESS` 截断。
+- **涉及提交**：`9a363f5`
+- **涉及文件**：`xnu-patches/0020-linux64-large-memory-physmap.patch`、`xnu-patches/include/linux64_abi.h`、`xnu-ko/xnu_main.c`、`fki-ko/fki_l4h.c`
+- **已验证**：Thor 成功以 `RAM_MB=81920`（80 GiB）与 `RAM_MB=98304`（96 GiB）启动 macOS 27.2.1（3.91 s）并稳定完成桌面与 `llama.cpp` 实测。
+
+### PR 10：Hostcall / 磁盘 / Jumbo 网络 / 显示与本地外设工具优化
+
+- **涉及提交**：`da527ed`、`4845f6e`、`75aa660`、`4aeac09`、`a6d316d`、`69c880c`、`5a1174b`、`3d43947`、`832a2c6`、`12e2536`、`39c2ceb`、`5428701`、`8ad146e`、`7c1f19c`
+- **涉及文件**：`fki-ko/{fki_hostcall.c,fki_common.c}`、`gpu/xnu-drm/xnudrmd_virgl.c`、`gpu/xnu-m2v-remote/`、`kexts/{XnuDisk,XnuDisplay,XnuEthernet}/`、`scripts/{vm-net-up.sh,xnulinux-boot.sh}`、`tools/hosted/{darwin-bench.c,vk-ai-probe.c,xnu-sdl-viewer.c,xnu-evdev-forward.py,xnu-audio/}`
+- **拆分建议**：拆分为“FKI 忙等与缓冲池”、“Jumbo MTU 与 NetworkManager”、“XnuDisplay/XnuEthernet/XnuDisk”、“`tools/hosted/` 外设与基准工具”独立提交。
 
 ## 3. 提 PR 前统一检查清单
 
-1. **分支隔离**：从最新 `upstream/main` 为每个 PR 创建独立分支，仅 `cherry-pick` 对应文件改动，不包含 `docs/jetson-orin-64g-xnulinux-worklog.md`、`docs/upstream-pr-prep.md` 与 `.gitignore`。
+1. **分支隔离**：从最新 `upstream/main` 为每个 PR 创建独立分支，仅 `cherry-pick` 对应文件改动，不包含 `docs/jetson-orin-64g-xnulinux-worklog.md`、`docs/images/{orin,thor}-*.jpg`、`docs/upstream-pr-prep.md` 与 `.gitignore`。
 2. **CI 对齐检查**（对应 `.github/workflows/modules.yml`）：
    - 在 Ubuntu 24.04 arm64 最新 generic 内核头文件下编译通过 `fki-ko` 与 `xnu-ko`（`modinfo -F license` 分别为 `GPL` 与 `Proprietary`）。
    - 全仓源码 SPDX 检查通过（所有 `.c` `.h` `.cpp` `.S` `.sh` `.py` 等前 3 行含 `SPDX-License-Identifier`）。

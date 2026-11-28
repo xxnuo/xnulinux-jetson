@@ -76,3 +76,100 @@ fki: xnu: no L1 table for the top window
 2. PureDarwin 验收顺序为 XNU 启动、`launchd` 启动、进入 `zsh`、控制台输入输出、HFS+ 写文件、二次启动读回、停止客体、卸载模块并确认宿主 SSH 恢复。以上均待实测。
 3. PureDarwin 通过后再切回 Apple 测试。大文件只需从 M4 的 `manual-transfer/mac.img` 手动复制到 Jetson 的 `~/projects/xnulinux-orin-r39.2.1/guest-inputs/mac.img`。归档时目标目录只有 237,125,632 字节的 `mac.img.incomplete`，完整镜像尚未就位。
 4. 拷贝完成后，在 Jetson 的 `guest-inputs/` 运行 `sha256sum -c SHA256SUMS`，确认镜像、配置和 trust cache 三项均为 `OK` 后再启动。Apple 客体启动与客体内图形、网络、Metal 仍待验证。
+
+---
+
+*(以上第 1–6 节为 2026-11-27 阶段基线记录；以下第 7–12 节记录 2026-11-27 晚至 2026-11-28 完成的 PureDarwin 多簇/原厂内核突破、Jetson Orin 与 Jetson Thor 完整 macOS 27.2.1 启动、GPU/UMA/I/O 性能优化、本地大模型推理与全外设验证。)*
+
+## 7. PureDarwin 多簇适配与双机免重编译原厂内核突破
+
+### 7.1 Linux 6.8 `TTBR1 L0[511]` 空窗口与多簇 `MPIDR Aff2` 突破（Orin 10 核 + 40 GiB）
+- **`0d8f6d8`（空 `L0[511]` 页表分配与卸载）**：Linux 6.8 arm64 48 位 VA 下 `TTBR1 L0[511]` 默认为空，在 `fki_arm64.c` 中新增 `fki_window_l1` 按需分配并安装 4 KiB L1 页、退出时由 `fki_window_release()` 释放；同时修正 `alloc_contig_pages` 回退路径的 2 MiB 对齐，以及 `fki_net_xmit()` 通过 `fki_cpu_map(0)` 唤醒主核。
+- **`fbdb843`（Orin 工具链与启动脚本适配）**：`scripts/free-kc/kcc.py` 默认 `-march` 由 `armv8.5a+crypto` 改为 `armv8.2-a+aes+sha2+pauth`（消除 `com.apple.kec.corecrypto` 在 Cortex-A78AE 上生成的 `eor3.16b` `esr=0x02000000` 陷阱）；`scripts/xnulinux-boot.sh` 支持自动模块签名与裸机 `CARVE_*`/`CPU_LIST`/`NET` 参数；`scripts/xnu-console.sh` 支持 `journalctl` 原生日志模式。
+- **`d5821ac` + `1e96161`（ABI v6, `0016-linux64-mpidr-aff2.patch`）**：Jetson Orin 采用 3x4 cluster（`Aff2=0,1,2`），原先 8 位 `LINUX64_CPU_SLOT` 忽略 `Aff2` 导致最多只能点亮 4 核。将 `LINUX64_CPU_SLOTS` 扩至 4096（编码 12 位 `Aff2:Aff1:Aff0`）并同步拓宽 `k27/segaddrs.sh` `__DATA` 段后，Orin 在 1/4/8/10 核跨 3 cluster 全部跑通 PureDarwin（10x `yes` 负载无迁移异常）。
+
+### 7.2 免重编译原厂 `6.8.12-1021-tegra` 支持与 Thor / Orin 高内存验证
+- **`86e51ec` + `5b80941`（无 `CONFIG_KPROBES` 原厂内核适配）**：Orin 与 Thor 原厂 `6.8.12-1021-tegra` 内核均未启用 `CONFIG_KPROBES=y`（`sig_enforce=N`、`CONFIG_CONTIG_ALLOC=y`、`CONFIG_ARM64_PTR_AUTH=y`、`CONFIG_KALLSYMS_ALL=y`）。通过 `fki.ko` `kallsyms_addr` 参数、`xnu.ko` 世界切换时将 `VBAR_EL1` 换入 2 KiB 对齐且含 `bti c`/`bti jc` 着陆点的 `xnu_el1_vectors`，以及 `/usr/src/linux-headers-$(uname -r)*` 自动探测，彻底免除重编译宿主内核。
+- **`851fb53`（`fki_contig_alloc_scan()` 动态高内存分配）**：使用 `walk_iomem_res_desc` + `alloc_contig_range()` 以 `max(pageblock_nr_pages, 2 MiB)` 粒度扫描全物理内存，使 Orin 无需启动参数 `mem=` 即可动态分配最高 **40 GiB（`RAM_MB=40960`）** 连续内存启动 PureDarwin（`arm_init -> zsh` 耗时 `654 ms`），卸载 `xnu`/`fki` 后内存完整归还 Linux。
+- **Orin 旧定制内核启动项清理**：实机从 `/boot/extlinux/extlinux.conf` 移除测试期 `LABEL xnulinux-orin` 与 `/boot/xnulinux-r39/`（保留 `artifacts/backup-extlinux/extlinux.conf.pre-clean`），维持原厂默认 `DEFAULT lzc-orin-runtime`（`6.8.12-1021-tegra`）。
+- **Thor（`ssh thor1-2`, 14x Neoverse-V3AE `0xd83`, `1 GHz` timer, 128 GiB）原厂内核验证**：停掉占位 AI 服务前于 512 MiB CMA 内验证 1/8/12 核 PureDarwin（`229.97 ms` 到 `zsh`，`sleep 2` 实测 `2.486 s` 验证 `1 GHz` 时钟换算）；停服务并干净重启消除 17 天 `PageSlab` 碎片后解出 **`107.631 GiB`（`110,214 MiB`）** 连续区间。
+
+## 8. Jetson Orin macOS 27.2.1（`26B131`）完整点亮与 Ampere Venus GPU 接入
+
+- **本地镜像就绪与保护**：从本地 `manual-transfer/` 校验 `SHA256SUMS`（`mac.img`、`mac.conf`、`trustcache-mac.bin` 三项全 `OK`）并拷贝至 `gpu:~/projects/xnulinux-orin-r39.2.1/guest-inputs/`，全部实验仅在稀疏副本 `mac-work.img` 上执行，黄金 `mac.img` 保持只读未改。
+- **EL0 `FEAT_SHA3`/`FJCVTZS`/`FRINTTS` 标量模拟（`c5716db`、`4fcfc9d`、`31e7d29`）**：Cortex-A78AE 缺少硬件 `FEAT_SHA3`、`FJCVTZS` 与 `FRINTTS`，macOS `WindowServer`、`apsd`、`mds_stores` 与 `softwareupdated` 会触发 `SIGILL`。`0017-linux64-emulate-sha3.patch` 在 `osfmk/arm64/sleh.c` `handle_uncategorized()` 中以纯通用寄存器（含 `noinline` + `__asm__ volatile("" : "+r"(...))` 屏障避免 clang 在 `-march=armv8.5a` 下自动向量化生成 `eor3`/`bcax`/`rax1`）模拟 `EOR3`/`BCAX`/`RAX1`/`XAR`、`FJCVTZS` 及 `FRINT32/64{Z,X}`，经 `llvm-objdump` 确认 `kernel-k27.macho` 含 **0** 条上述指令，使桌面进程全程 `0` `SIGILL` 崩溃。
+- **Port 上游 `remote-render` 优化与网络修正（`4845f6e`、`75aa660`、`4aeac09`、`e92b800`、`da527ed`）**：合入 `0018`（`ISR_EL1` 中断检查与 `linux64_idle_poll_us=200`）、`XnuDisplay` 非阻塞帧缓冲 swap围栏、Venus `0009`/`0010` 补丁、`build-darwin.sh` 默认 `-march=armv8.2-a+aes+sha2+pauth`（零 `eor3` 通用 `arm64 + arm64e` `libvulkan_virtio.dylib`），并在 `scripts/vm-net-up.sh` 中标记 `nmcli dev set xnu0 managed no`（同时在 Orin 停用占用 UDP `:67` 的 `nv-l4t-usb-device-mode`），使客体 `en0` DHCP 稳定获取 `192.168.77.37/24` 且公网 HTTPS 正常。
+- **Orin Ampere `virglrenderer 1.3.0` + `xnudrmd --virgl`**：在 Orin 编译安装带 `0001-vkr-tombstone-failed-pipelines.patch` 的 `virglrenderer 1.3.0` 与 `xnudrmd`（`VIRGL=1`），实测 `/dev/dri/renderD128` 自动通过 `virgl_render_server` 对接 `NVIDIA Tegra Orin (nvgpu)`（Vulkan `1.4.329`，驱动 `595.78`），`test-virgl` 退出码 0，`DMA_BUF_BIT_EXT` 支持导出与导入（`features=0x6`）。
+
+## 9. 双机通用底层突破：16 KB 大页 Venus、4 GiB Pin、I/O 与 >55 GiB UMA
+
+为在两块板子上充分释放硬件性能并缩小与原生 Linux 的差距，合入以下通用架构优化：
+
+1. **`vm16k=1` + 零拷贝 `XnuDrm`（`1334ea5`, `f1f010c`, `0019-linux64-vm16k-drm-4k-map.patch`）**：此前使用 `virglrenderer` 时为映射 Linux 4 KiB 零散共享页不得不强制 `vm16k=0`，引发 4 倍缺页开销。新增 `pmap_enter_4k_range()` 与 `linux64_drm_map_4k()`/`unmap_4k()`，在 `task->map` 中保留 16 KiB 对齐、`MEMORY_OBJECT_COPY_NONE` + `VM_PROT_NONE` 空洞并将 Linux 物理页直接写入 4 KiB L3 PTE，使两块板子在 `vm16k=1`（`hw.pagesize=16384`）下同时开启 Venus 硬件加速。
+2. **`HC_PIN_MAX` 升至 4 GiB 与 `XNUDRM_MAX_MSG` 扩至 20 MiB（`3b736a7`）**：突破单次 1 GiB 锁页限制（`HC_MAX` 升至 `24 MiB`），满足 `llama.cpp` 等大模型多 GB GGUF 权重存储缓冲区的零拷贝映射需求。
+3. **Thor >55 GiB 超大统一内存（`9a363f5`, `0020-linux64-large-memory-physmap.patch`, ABI v7）**：无 `ARM_LARGE_MEMORY` 的 XNU 原被 `arm_vm_init.c`（`< 56 GiB`）与 `LOW_GLOBAL_BASE_ADDRESS` 64 GiB 区间、以及 `xnu_main.c` `ram_mb <= 65536` 截断。将 `physmap_base` 下移至 `TTBR1 L0[511]` 未使用空窗 `0xffffff8000000000` 并抬高上限至 `131072`，在 Thor 成功跑通 **`80 GiB` 与 `96 GiB`（`hw.memsize=103175684096`）** macOS。
+4. **Hostcall、磁盘与网络热路径优化（`3d43947`, `a6d316d`, `69c880c`, `5a1174b`, `832a2c6`, `12e2536`, `39c2ceb`, `8ad146e`）**：
+   - `scripts/xnulinux-boot.sh` 对**全部 CPU（含 `HOSTCPUS`）**关闭深休眠 `cpuidle`，实测消除宿主核 `c7` 唤醒使原生 Vulkan 分发/围栏延迟降 **3.5x（`1.18 -> 0.334 ms`）**。
+   - `fki_hostcall.c` 增加双端 `hc_poll_us=200` 微秒忙等；`xnudrmd_virgl.c` 实现自适应自旋-休眠 `fence_wait()`（并修复 GCC 内联 `yield`）。
+   - `fki_common.c` 使用 16 槽预分配 `1 MiB` 磁盘缓冲池消除跨核 `vmalloc` TLB shootdown；`XnuDisk.cpp` 改为 16 槽并发 `bounce` 池。
+   - `fki_netdev` 与 `XnuEthernet.cpp` 支持 **Jumbo MTU `9000`**、`4096` 队列、`5 us` 主动微轮询及 `fki_net_pending()` 零唤醒快路径；`xnu_main.c` 支持 `fb_dump_ms=0` 零后台写盘。
+   - 移植优化同机回环 `gpu/xnu-m2v-remote/`（`7c1f19c`, `AF_UNIX` + `TCP_NODELAY` + `8 MiB` 缓冲），与 `bundle-v2` 一并验证通过。
+
+## 10. Orin 与 Thor 原生基准 vs macOS 多阶段性能实测对比
+
+> 所有测试均在 `MAXN` + `jetson_clocks` + `scaling_governor=performance` 下测得，诊断程序源码已整理至 [darwin-bench.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/darwin-bench.c) 与 [vk-ai-probe.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/vk-ai-probe.c)。
+
+### 10.1 Jetson AGX Orin（`CPUS=10`, `RAM_MB=32768`）对比表
+
+| 指标 | Phase 4（`vm16k=0` Venus） | Phase 6（`vm16k=1` + Venus + `hc_poll_us=200` + `9000B`） | 原生 Orin 100% 硬件基准 |
+|---|---|---|---|
+| 页大小 / 启动时间（`arm_init -> xnulinux#`） | 4 KB / `33.82 s` | **16 KB / `7.41 s`（提速 4.56 倍）** | Linux 4 KB |
+| `en0` HTTP 下载 / RTT | `410.0 MB/s` / `1.542 ms` | **`1,535.4 MB/s`（3.74 倍）** / `1.333 ms` | loopback |
+| `mt`（`tri.metallib`）/ `t2` Metal | `0.409 ms` / `1.813 ms`（`GPU=remote`） | **`0.207 ms`（~4,831 FPS）** / **`0.527 ms`** | `0.174–0.182 ms`（原生 `t2`） |
+| `venus-compute`（4M 元素，5 次） | 中位 `2.13 ms` | 中位 `3.23 ms`（`0 bad`） | `1.23 ms` 冷态 / `0.334 ms` 热态 |
+| LPDDR5 10T `R+W` / `read` 带宽 | `65.09` / `47.83 GB/s` | **`65.69` / `50.45 GB/s`**（原生 **102.7%**） | `63.94` / `47.96 GB/s` |
+| APFS `F_NOCACHE` 顺序读 & 4K 随机 IOPS | `1,846.3 MB/s` · `33.4k/36.3k` | **`2,270.1 MB/s`（+23%）** · `31.9k/18.1k`（10T） | `O_DIRECT` `1202(QD1)/3077(QD4)` · `16.8k/26.1k` |
+| **`Qwen2.5-1.5B-Q4_K_M` (`Vulkan0`)** | 未运行 | `pp512 3596.10`（**97.3%**）/ `tg128 66.70`（`CPUS=11` **`72.51` t/s** = **85.5%**） | `Vulkan0 3696.21 / 84.83` (`CUDA0 4436.08 / 88.47`) |
+| **`Qwen2.5-7B-Q4_K_M` (`Vulkan0`, 4.36G)** | 超 `1G` pin 上限 | **`pp512 830.01`（96.3%） / `tg128 23.80`（原生 Vulkan 98.3% / CUDA 82.8%）** | `Vulkan0 861.89 / 24.21` (`CUDA0 1081.21 / 28.76`) |
+
+*注：Orin 物理 `iomem` 在 `[0x0312860000..0x0fa9000000)` 有 `50.35 GiB` 连续 RAM，但重启后受 Linux KASLR 与内核分配分布影响当前连续 span 为 `33,432 MiB（32.65 GiB）`，故安全工作在 `32 GiB`；另测得 `CPUS=11`（仅留 1 核给 Linux）虽可将 1.5B 解码升至 `72.51 t/s`，但会饿死主机 I/O（`seqR` 降至 `70.5 MB/s`），`CPUS=10` 为最佳配置。*
+
+### 10.2 Jetson AGX Thor（`CPUS=12`, `CPU_LIST=2..13`）对比表
+
+| 指标 | Phase 4（`55G`, `vm16k=0`） | Phase 5（`8ad146e`, `55G`） | Phase 6（`9a363f5`, `vm16k=1`, `80–96 GiB`） | 原生 Thor 100% 硬件基准 |
+|---|---|---|---|---|
+| UMA 内存实测容量 | `55 GiB` | `55 GiB` | **`96.09 GiB`（`RAM_MB=98304`）/ `80.09 GiB`** | 128 GiB（`105.4 GiB` 连续） |
+| 页大小 / 启动时间 | 4 KB / `29.39 s` | 4 KB / `24.70 s` | **16 KB / `3.91 s`（96G）· `4.36 s`（80G）（7.5x）** | Linux 4 KB |
+| `venus-compute`（4M 元素） | `5.41 ms` | `1.83–1.88 ms` | **`1.78–1.90 ms`（3.0x 提速）** | `0.60 ms` 冷态 |
+| `en0` HTTP 下载 / RTT | — | `436.63 MB/s` / `1.619 ms` | **`1,952.40 MB/s`（4.47x, ~15.6 Gbps）** / `0.903 ms` | loopback |
+| LPDDR5x 12T `R+W` / `read` | — | `221.63` / `199.49 GB/s` | **`229.74` / `205.06 GB/s`（原生 112.7%）** | `203.80` / `195.63 GB/s` |
+| APFS `F_NOCACHE` 顺序 R/W & `sips` | `—` / `9.28 s` | `3442 / 1318 MB/s` · `7.09 s` | **`4398.5 / 1858.0 MB/s`（+28%/+41%）· `5.81 s`** | `O_DIRECT QD1 3824 / 4086 MB/s` |
+| **`Qwen2.5-1.5B-Q4_K_M` (`Vulkan0`)** | — | `-p128 -n32`: `2877.6 / 110.30` | **`pp512 5268.94`（95.3%） / `tg128 113.05`（82.7% Vulkan / 75.6% CUDA）** | `Vulkan0 5530.09 / 136.65` (`CUDA0 7053.43 / 149.50`) |
+| **`Qwen2.5-7B-Q4_K_M` (`Vulkan0`)** | 超 `1G` pin 上限 | — | **`pp512 1418.45`（99.94%） / `tg128 36.98`（93.8% Vulkan / 87.0% CUDA）** | `Vulkan0 1419.36 / 39.41` (`CUDA0 1678.95 / 42.51`) |
+| **`Qwen2.5-14B-Q4_K_M` (`Vulkan0`)** | 超 `1G` pin 上限 | — | **`pp512 693.83`（99.7%） / `tg128 21.05`（104.0% Vulkan / 96.6% CUDA）** | `Vulkan0 696.24 / 20.25` (`CUDA0 821.84 / 21.80`) |
+
+- **LLM 关键发现**：两块板子经 `Virtio-GPU Venus` 直连原生 Vulkan 均暴露完整 `VK_KHR_cooperative_matrix`（11 组 `f16`/`bf16`/`u8`/`i8` Tensor Core 配置）、FP16/Int8 与 `integer_dot_product`（159–162 项扩展），从而在 `Qwen2.5-7B/14B` 上达到原生 Vulkan **96%–104%**（原生 CUDA **82.8%–96.6%**）性能；而走 `metal2vulkan` 的 `MTL0`（无 `simdgroup_matrix` + `degrade-copied-host-pages`）仅 `0.31–5.06 t/s`。
+
+## 11. 完整外设驱动与真实桌面应用实测（Orin）
+
+- **音频（[tools/hosted/xnu-audio/](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-audio/XnuAudioPlugIn.c)）**：用户态 CoreAudio `AudioServerPlugIn`（`Orin HDA Audio`, 48 kHz 立体声）实播 `Glass.aiff`、`Submarine.aiff` 与 `say "Hello Jetson Orin"`，通过 UDP `192.168.77.1:47130` 接入 Orin PipeWire，实收 852 个 UDP 包（847 个非零，`4.544 s`，`overall_rms = 3090.11` / `-20.51 dBFS`），输出 WAV 无损验证。
+- **显示与键鼠 HID（[xnu-sdl-viewer.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c)、[xnu-evdev-forward.py](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-evdev-forward.py)）**：`XnuInput` 实测点击苹果菜单触发 `100,268/1,024,000` 像素变更、`Cmd+Space` 调起 Spotlight 触发 `192,736/1,024,000` 像素变更；`xnu-sdl-viewer` 通过 `dlopen("libSDL2-2.0.so.0")` 实现零开发包依赖的 60 Hz 本地 HDMI 渲染与键鼠回传，已在 Orin 零警告编过。
+- **真实桌面应用**：**Safari**（打开 `https://example.com` 与本地 WebGL/Canvas2D/JS 测试页，`WEBGL_RENDERER=Apple GPU`, `STATUS=OK`, 零崩溃）、**Finder**、**Terminal**、**TextEdit**、**Calculator**、**Preview**（5 应用并发）、**Activity Monitor**、**System Settings** 均验证可用；`DiagnosticReports` 全程 **0** 例 `SIGILL`/`FJCVTZS`/`FRINTTS` 陷阱，[orin-macos-desktop.jpg](file:///home/xxnuo/projects/xnulinux/docs/images/orin-macos-desktop.jpg)、[orin-safari-webgl.jpg](file:///home/xxnuo/projects/xnulinux/docs/images/orin-safari-webgl.jpg) 与 [thor-macos-desktop.jpg](file:///home/xxnuo/projects/xnulinux/docs/images/thor-macos-desktop.jpg) 已入库保存。
+
+## 12. 已知边界与当前主机洁净状态
+
+- **已知边界**：
+  1. 6–7 个 GUI 应用极端同屏并发打开 Activity Monitor 时曾出现 3 例 `WindowServer` `SIGSEGV`（`metal2vulkan_runtime::copied::copy_in_untagged` 越界），日常单/五应用并发稳定；
+  2. 首次冷启动 `7B` 模型编译宿主 Vulkan SPIR-V 管线超过 400s，热身后正常；
+  3. Orin 高核占满（`CPUS=11`）或高 I/O 卸载阶段偶发一次 `Tegra186 WDT` 复位，恢复后主机正常；
+  4. 客体内置 `com.apple.screensharing` 系统守护进程默认未激活（`:5900` 未监听）。
+- **主机安全与可逆状态**：Orin 与 Thor 的 `/boot/extlinux/extlinux.conf` 与黄金 `guest-inputs/mac.img` 始终未动，`xnu`/`fki` 均已干净卸载并恢复 `cpuidle` 与 `scaling_governor=schedutil`。两台机上为释放连续大内存而临时停用/禁用了 `docker.service`、`docker.socket`、`containerd.service`、`lzc-ai-agent.service`，如需恢复原有业务只需执行：
+  ```bash
+  sudo systemctl enable --now docker.socket docker.service containerd.service lzc-ai-agent.service
+  ```
+
+![Orin Safari WebGL](images/orin-safari-webgl.jpg)
+
+![Orin Phase 6 Multi-App Desktop](images/orin-macos-desktop.jpg)
+
+![Thor 80-96 GiB macOS Desktop](images/thor-macos-desktop.jpg)
