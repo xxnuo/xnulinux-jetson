@@ -263,3 +263,36 @@ fki: xnu: no L1 table for the top window
   - **Thor (`https://192.168.1.198:8080/`)**：因 `pixelflux 2.2.3` 在 T264 上 Tegra V4L2 探测失败（`os error 22`），脚本探测后自动回退单线程 `x264`（`USE_CPU=true`），推流 CPU **`13.1%`**（空闲 `3.4%`），4.02s 实测 `2.90 Mbps`。
 - **HTTPS 与清晰度修正**：自动生成含本机 IP SAN 的自签名证书并开启 `--enable-https=true` 解决浏览器 WebCodecs 安全上下文报错（双端 `curl -skI` 返回 `HTTP/1.1 200 OK`）；千兆内网调优为 `BITRATE=25000,2000-100000`、`VIDEO_MAX_QP=24`、`VIDEO_MIN_QP=10`、`VIDEO_CRF=16,5-40`、`VIDEO_FULLCOLOR=true`、`CONGESTION_CONTROL=false`。
 - **方案 A vs 方案 B 评估结论**：Orin 在 1080p60 下方案 A 已走 Tegra V4L2 硬编，CPU 与延迟开销（~1 帧、`8.4%` CPU）很小；若后续需在 Thor 消除软编瓶颈或推送 `2560x1600@60` HiDPI，再实施直读 `/dev/xnu-fb` → GStreamer `nvv4l2h264enc` 的方案 B。
+
+---
+
+## 15. `upstream/main`（`b180a6a`）合并审视、兼容性修复与双机零回退实机验证（2026-11-28）
+
+跟进合并上游 `e083534..b180a6a`（21 个提交）后，对全部重叠/冲突模块与测试进行逐文件审计，发现并修复以下 5 项兼容性与测试回归，随后完成本地全量单测与 Jetson Orin / Thor 双机实机重载回归验证：
+
+### 15.1 合并审计与关键修复（提交 `5b77687`）
+- **关键阻断修复 — Tegra 原厂内核 VHE EL2 加载拒绝（[fki_arm64.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_arm64.c)）**：
+  - 上游 `172c62e` 在 `fki_arch_init()` 对 `is_kernel_in_hyp_mode()` 无条件返回 `-ENODEV`；而 Orin 与 Thor 原厂 `6.8.12-1021-tegra` 均运行在 VHE EL2（`*_EL1` 自动别名为 `*_EL2`），会导致 `insmod fki.ko` 直接失败。
+  - 新增 `allow_vhe` 模块参数（默认 `1`）：VHE 模式下输出 `fki: Linux runs at EL2 (VHE); allowing VHE EL1-alias execution (set allow_vhe=0 to refuse)` 并允许加载；`allow_vhe=0` 保留上游严格拒绝行为。FEAT_PAuth 检查在两机均满足，予以保留。
+- **128.5 GiB 大内存上限恢复与用户态单测编译修复（[xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c)、[test.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/test/test.c)、[module.h](file:///home/xxnuo/projects/xnulinux/xnu-ko/test/linux/module.h)）**：
+  - 在 `run_m2b()` 与 `run_m2b_el0()` 分配内存前恢复 `want >= XNU_MEM_MAX`（128.5 GiB）预检，避免超出 `0023` physmap 上限时先触发大块连续分配才失败；
+  - 用 `#ifdef __KERNEL__` 隔离 `/dev/xnu-fb` 内核字符设备与 waitqueue 代码，补全直接 I/O 与 `fki_window_release`/`fki_net_pending` 用户态桩，并将内存上限测试用例对齐到 64–128.5 GiB。
+- **控制台与启动脚本测试兼容性修正（[xnu-console.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnu-console.sh)、[xnulinux-boot.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnulinux-boot.sh)、[xnulinux-boot.test.sh](file:///home/xxnuo/projects/xnulinux/tests/scripts/xnulinux-boot.test.sh)）**：
+  - [xnu-console.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnu-console.sh) 在未加载 `/sys/module/xnu` 且存在 `../vm.ip` 时自动选用 `MODE=vm`，Jetson 宿主机仍走 `MODE=local`；
+  - [xnulinux-boot.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnulinux-boot.sh) 仅在启用 GPU 或设置 `CPUIDLE_DISABLE_ALL=1` 时关闭全核深睡眠（保留 Orin 3.5x GPU 围栏加速），无 GPU 时仅关 XNU 独占核深睡眠；错误退出路径先恢复宿主 CPU 亲和性再停 `xnudrmd`；并对齐无 `mem=` 内核参数时默认 `carve_base=0 carve_mb=0` 的脚本单测断言。
+
+### 15.2 全量验证结果
+- **本地单测（100% 通过）**：
+  - `xnu-ko/test/run.sh`（GCC ASAN+UBSAN）：**62/62** 全部通过（`xnu.ko loader: pass`）；
+  - `tests/scripts/run.sh`：**10/10** 脚本套件全通过（`gpu-build-scripts` 13/13、`host-services-remove` 16/16、`krun-agent` 10/10、`mk-macvm-disk` 2/2、`relative-paths` 8/8、`vm-host-helpers` 16/16、`vm-net-up` 11/11、`vm-xnu-rebuild` 11/11、`xnu-console` 6/6、`xnulinux-boot` 29/29）；
+  - Python 单测：`tests/apple-kc`（11 项，缺 `lzfse` 跳过 1 项，10 项通过）、`tests/free-kc` **5/5**、`tests/kclink` **145/145**、`tests/tools` **15/15**。
+- **双机实机重载与零回退验证（`5b77687`）**：
+  - `tests/xnu-patches/hostcall-fp.sh`（`-O1`/`-O2`/`-Os`）：Orin 与 Thor 均 **0/3 失败**，全数通过；
+  - **Jetson AGX Orin 64G (`gpu`, `LazyCat AI Pod X3`, `CPUS=9`, `RAM_MB=32768`, `1920x1080`)**：
+    - VHE EL2 正常加载 `fki.ko`，日志确认 `O_DIRECT zero-copy I/O active`、`/dev/xnu-fb registered`、`xnudrmd`/`xnu-display`/`xnu-selkies` 均 `active`；
+    - 宿主性能与一致性：`xnu-sdl-viewer` CPU **`10.4%–10.8%`**，`XnuDisplay` 平均等帧像素耗时 **`3.0–3.6 ms`**（0 丢帧），`memcheck 2 10` 通过（**`2 GB, 42 rounds, 0 words changed`**），Selkies `https://192.168.1.107:8080/` 返回 `HTTP/1.1 200 OK`；
+    - 客体内实测：`Model Name: LazyCat AI Pod X3`、`32.09 GB`、`hw.ncpu: 9`、`Virtio-GPU Venus (NVIDIA Tegra...)` + `Metal: Supported`、`Xnu*` 驱动全数挂接，`ping 192.168.77.1` 耗时 `7.729 ms`（0% 丢包）。
+  - **Jetson AGX Thor 128G (`thor1-2`, `LazyCat AI Pod X5 T5000`, `CPUS=12`, `RAM_MB=65536`, `1920x1080`)**：
+    - VHE EL2 正常加载 `fki.ko`，日志确认 `O_DIRECT zero-copy I/O active`、`/dev/xnu-fb registered`、`xnudrmd`/`xnu-display`/`xnu-selkies` 均 `active`；
+    - 宿主性能与一致性：`xnu-sdl-viewer` CPU **`6.1%–7.0%`**，`XnuDisplay` 平均等帧像素耗时 **`1.86–1.98 ms`**（0 丢帧），`memcheck 2 10` 通过（**`2 GB, 64 rounds, 0 words changed`**），Selkies `https://192.168.1.198:8080/` 返回 `HTTP/1.1 200 OK`；
+    - 客体内实测：`64.09 GB`、`hw.ncpu: 12`、`Virtio-GPU Venus (NVIDIA Thor)` + `Metal 2`、`Xnu*` 驱动全数挂接，`ping 192.168.77.1` 耗时 `7.715 ms`（0% 丢包）。
