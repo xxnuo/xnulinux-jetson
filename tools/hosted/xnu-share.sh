@@ -8,19 +8,27 @@ BIND="192.168.77.1"
 PORT="8088"
 READ_ONLY="0"
 USE_WSGIDAV="1"
+WAIT_NET=""
+QUIET="0"
+PRINT_MOUNT_CMD="0"
 SHARE_DIR=""
 
 usage() {
   cat <<'EOF'
 Usage: xnu-share.sh [OPTIONS] [DIR]
-  --bind ADDR      Bind address (default: 192.168.77.1)
-  --port PORT      TCP port (default: 8088)
-  --ro             Serve read-only (default: read-write)
-  --rw             Serve read-write
-  --no-wsgidav     Use built-in Python HTTP/WebDAV server even if wsgidav is installed
-  -h, --help       Show this help
+  --bind ADDR        Bind address (default: 192.168.77.1)
+  --port PORT        TCP port (default: 8088)
+  --ro               Serve read-only (default: read-write)
+  --rw               Serve read-write
+  --no-wsgidav       Use built-in Python HTTP/WebDAV server even if wsgidav is installed
+  --wait-net [SECS]  Wait up to SECS seconds for BIND address to appear (default: 15 for 192.168.77.1)
+  --print-mount-cmd  Print macOS CLI mount command and exit 0
+  -q, --quiet        Suppress per-request access logs
+  -h, --help         Show this help
 
-Mount from hosted macOS Finder: Cmd+K -> http://192.168.77.1:8088
+Mount from hosted macOS:
+  Finder -> Cmd+K -> http://192.168.77.1:8088
+  CLI    -> mkdir -p ~/HostShare && mount_webdav http://192.168.77.1:8088 ~/HostShare
 EOF
 }
 
@@ -48,6 +56,23 @@ while [ $# -gt 0 ]; do
       USE_WSGIDAV="0"
       shift
       ;;
+    --wait-net)
+      if [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; then
+        WAIT_NET="$2"
+        shift 2
+      else
+        WAIT_NET="15"
+        shift
+      fi
+      ;;
+    --print-mount-cmd)
+      PRINT_MOUNT_CMD="1"
+      shift
+      ;;
+    -q|--quiet)
+      QUIET="1"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -65,14 +90,32 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$PRINT_MOUNT_CMD" = "1" ]; then
+  echo "mkdir -p ~/HostShare && mount_webdav http://$BIND:$PORT ~/HostShare"
+  exit 0
+fi
+
 SHARE_DIR="${SHARE_DIR:-$PWD}"
 [ -d "$SHARE_DIR" ] || { echo "directory does not exist: $SHARE_DIR" >&2; exit 1; }
 SHARE_DIR="$(cd "$SHARE_DIR" && pwd -P)"
+
+if [ -z "$WAIT_NET" ] && [ "$BIND" = "192.168.77.1" ]; then
+  WAIT_NET="15"
+fi
+if [ -n "$WAIT_NET" ] && [ "$WAIT_NET" -gt 0 ] && [ "$BIND" != "0.0.0.0" ] && [ "$BIND" != "127.0.0.1" ] && [ "$BIND" != "::" ]; then
+  if command -v ip >/dev/null 2>&1; then
+    for _ in $(seq 1 "$((WAIT_NET * 5))"); do
+      ip -o addr show 2>/dev/null | grep -Fq " $BIND/" && break
+      sleep 0.2
+    done
+  fi
+fi
 
 MODE_STR="read-write"
 [ "$READ_ONLY" = "1" ] && MODE_STR="read-only"
 echo "xnu-share: sharing $SHARE_DIR ($MODE_STR) at http://$BIND:$PORT/"
 echo "xnu-share: macOS Finder -> Cmd+K -> http://$BIND:$PORT"
+echo "xnu-share: macOS CLI    -> mkdir -p ~/HostShare && mount_webdav http://$BIND:$PORT ~/HostShare"
 
 if [ "$USE_WSGIDAV" = "1" ] && command -v wsgidav >/dev/null 2>&1; then
   EXTRA_ARGS=(--host="$BIND" --port="$PORT" --root="$SHARE_DIR" --auth=anonymous)
@@ -80,7 +123,7 @@ if [ "$USE_WSGIDAV" = "1" ] && command -v wsgidav >/dev/null 2>&1; then
   exec wsgidav "${EXTRA_ARGS[@]}"
 fi
 
-exec python3 - "$BIND" "$PORT" "$SHARE_DIR" "$READ_ONLY" <<'PYEOF'
+exec python3 - "$BIND" "$PORT" "$SHARE_DIR" "$READ_ONLY" "$QUIET" <<'PYEOF'
 import email.utils
 import html
 import http.server
@@ -88,8 +131,12 @@ import mimetypes
 import os
 import posixpath
 import shutil
+import socket
 import socketserver
 import sys
+import tempfile
+import threading
+import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -99,8 +146,11 @@ BIND = sys.argv[1]
 PORT = int(sys.argv[2])
 ROOT = os.path.realpath(sys.argv[3])
 READ_ONLY = sys.argv[4] == '1'
+QUIET = sys.argv[5] == '1'
 COPY_BUFSIZE = 1024 * 1024
+LOCK_TTL_S = 3600
 LOCKS = {}
+LOCKS_GUARD = threading.Lock()
 
 
 def resolve_path(url_path):
@@ -124,6 +174,10 @@ def fmt_iso8601(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def etag_for(st):
+    return f'"{st.st_ino:x}-{int(st.st_mtime_ns):x}-{st.st_size:x}"'
+
+
 def href_for(rel_url, is_dir):
     quoted = urllib.parse.quote(rel_url, safe='/')
     if not quoted.startswith('/'):
@@ -131,6 +185,12 @@ def href_for(rel_url, is_dir):
     if is_dir and not quoted.endswith('/'):
         quoted += '/'
     return quoted
+
+
+def prune_locks_locked(now):
+    expired = [tok for tok, (_path, exp) in LOCKS.items() if exp <= now]
+    for tok in expired:
+        LOCKS.pop(tok, None)
 
 
 def prop_response(url_href, full_path):
@@ -149,7 +209,7 @@ def prop_response(url_href, full_path):
         ET.SubElement(prop, '{DAV:}getcontenttype').text = ctype or 'application/octet-stream'
     ET.SubElement(prop, '{DAV:}getlastmodified').text = fmt_rfc1123(st.st_mtime)
     ET.SubElement(prop, '{DAV:}creationdate').text = fmt_iso8601(st.st_ctime)
-    ET.SubElement(prop, '{DAV:}getetag').text = f'"{st.st_ino:x}-{int(st.st_mtime_ns):x}-{st.st_size:x}"'
+    ET.SubElement(prop, '{DAV:}getetag').text = etag_for(st)
     ET.SubElement(prop, '{DAV:}displayname').text = os.path.basename(full_path) or '/'
     if not READ_ONLY:
         slock = ET.SubElement(prop, '{DAV:}supportedlock')
@@ -165,8 +225,24 @@ def prop_response(url_href, full_path):
 class WebDAVHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, COPY_BUFSIZE)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, COPY_BUFSIZE)
+        except OSError:
+            pass
+
     def log_message(self, fmt, *args):
-        sys.stderr.write(f'xnu-share: {self.address_string()} {fmt % args}\n')
+        if not QUIET:
+            sys.stderr.write(f'xnu-share: {self.address_string()} {fmt % args}\n')
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _drain_body(self):
         te = self.headers.get('Transfer-Encoding', '').lower()
@@ -288,7 +364,10 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
             self._send_empty(403)
             return
         token = f'opaquelocktoken:{uuid.uuid4()}'
-        LOCKS[token] = full
+        now = time.monotonic()
+        with LOCKS_GUARD:
+            prune_locks_locked(now)
+            LOCKS[token] = (full, now + LOCK_TTL_S)
         ET.register_namespace('D', 'DAV:')
         prop = ET.Element('{DAV:}prop')
         ld = ET.SubElement(prop, '{DAV:}lockdiscovery')
@@ -298,7 +377,7 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
         ls = ET.SubElement(al, '{DAV:}lockscope')
         ET.SubElement(ls, '{DAV:}exclusive')
         ET.SubElement(al, '{DAV:}depth').text = 'infinity'
-        ET.SubElement(al, '{DAV:}timeout').text = 'Second-3600'
+        ET.SubElement(al, '{DAV:}timeout').text = f'Second-{LOCK_TTL_S}'
         lk = ET.SubElement(al, '{DAV:}locktoken')
         ET.SubElement(lk, '{DAV:}href').text = token
         xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(prop, encoding='utf-8')
@@ -310,7 +389,8 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
             self._send_empty(403)
             return
         tok = self.headers.get('Lock-Token', '').strip('<> ')
-        LOCKS.pop(tok, None)
+        with LOCKS_GUARD:
+            LOCKS.pop(tok, None)
         self._send_empty(204)
 
     def _serve_get_or_head(self, send_body):
@@ -330,7 +410,10 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
                 is_dir = os.path.isdir(p)
                 disp = html.escape(name + ('/' if is_dir else ''))
                 href = urllib.parse.quote(name) + ('/' if is_dir else '')
-                size_s = '-' if is_dir else str(os.path.getsize(p))
+                try:
+                    size_s = '-' if is_dir else str(os.path.getsize(p))
+                except OSError:
+                    size_s = '?'
                 items.append(f'<tr><td><a href="{href}">{disp}</a></td><td>{size_s}</td></tr>')
             page = (
                 '<!doctype html><html><meta charset="utf-8">'
@@ -340,7 +423,8 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
             self._send_bytes(200, page if send_body else b'', 'text/html; charset=utf-8')
             return
 
-        size = os.path.getsize(full)
+        st = os.stat(full)
+        size = st.st_size
         ctype, _ = mimetypes.guess_type(full)
         ctype = ctype or 'application/octet-stream'
         rng = self.headers.get('Range')
@@ -368,7 +452,8 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(length))
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Last-Modified', fmt_rfc1123(os.path.getmtime(full)))
+        self.send_header('Last-Modified', fmt_rfc1123(st.st_mtime))
+        self.send_header('ETag', etag_for(st))
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
         self.end_headers()
@@ -407,33 +492,49 @@ class WebDAVHandler(http.server.BaseHTTPRequestHandler):
             return
         existed = os.path.exists(full)
         te = self.headers.get('Transfer-Encoding', '').lower()
-        with open(full, 'wb') as f:
-            if 'chunked' in te:
-                while True:
-                    line = self.rfile.readline()
-                    if not line:
-                        break
-                    size = int(line.split(b';', 1)[0].strip(), 16)
-                    if size == 0:
-                        while self.rfile.readline() not in (b'\r\n', b'\n', b''):
-                            pass
-                        break
-                    rem = size
+        fd, tmp_path = tempfile.mkstemp(prefix='.xnu-share.', dir=parent)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                if 'chunked' in te:
+                    while True:
+                        line = self.rfile.readline()
+                        if not line:
+                            raise EOFError('truncated chunked PUT')
+                        size = int(line.split(b';', 1)[0].strip(), 16)
+                        if size == 0:
+                            while self.rfile.readline() not in (b'\r\n', b'\n', b''):
+                                pass
+                            break
+                        rem = size
+                        while rem > 0:
+                            chunk = self.rfile.read(min(rem, COPY_BUFSIZE))
+                            if not chunk:
+                                raise EOFError('truncated chunk body')
+                            f.write(chunk)
+                            rem -= len(chunk)
+                        self.rfile.read(2)
+                else:
+                    rem = int(self.headers.get('Content-Length', '0') or '0')
                     while rem > 0:
                         chunk = self.rfile.read(min(rem, COPY_BUFSIZE))
                         if not chunk:
-                            break
+                            raise EOFError('truncated PUT body')
                         f.write(chunk)
                         rem -= len(chunk)
-                    self.rfile.read(2)
-            else:
-                rem = int(self.headers.get('Content-Length', '0') or '0')
-                while rem > 0:
-                    chunk = self.rfile.read(min(rem, COPY_BUFSIZE))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    rem -= len(chunk)
+            if existed:
+                try:
+                    os.chmod(tmp_path, os.stat(full).st_mode & 0o777)
+                except OSError:
+                    pass
+            os.replace(tmp_path, full)
+            tmp_path = None
+        except Exception:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
         self._send_empty(204 if existed else 201)
 
     def do_MKCOL(self):

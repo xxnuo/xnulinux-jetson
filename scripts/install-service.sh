@@ -4,10 +4,31 @@
 # macOS as a system service. It starts at boot, is stopped cleanly (its disk synced) when the VM shuts down, and is
 # started again after a panic or a run that ended by itself; each run's kernel log is in /var/log/xnulinux/.
 #   sudo systemctl status xnulinux     journalctl -u xnulinux     settings: /etc/xnulinux.conf (then: systemctl restart xnulinux)
-#   scripts/install-service.sh remove    stop the hosted system (its disk synced first) and take the service away again
+#   scripts/install-service.sh --with-stack   also install persistent daily-driver stack unit (display/selkies/audio/tune-host/clip/share)
+#   scripts/install-service.sh remove         stop the hosted system (its disk synced first) and take the service away again
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
-if [ "${1:-}" = remove ]; then
+WITH_STACK=${INSTALL_STACK:-0}
+ACTION=install
+while [ $# -gt 0 ]; do
+  case "$1" in
+    remove) ACTION=remove ;;
+    --with-stack) WITH_STACK=1 ;;
+    -h|--help)
+      echo "Usage: $(basename "$0") [--with-stack | remove]"
+      exit 0
+      ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [ "$ACTION" = remove ]; then
+  for u in xnu-stack.service xnu-tune-host.service xnu-clip-sync.service xnu-share.service; do
+    if [ -f "/etc/systemd/system/$u" ]; then
+      sudo systemctl disable --now "$u" 2>/dev/null || true
+      sudo rm -f "/etc/systemd/system/$u"
+    fi
+  done
   # stopped through the unit while there is one (its ExecStop is xnulinux-boot.sh stop); a system started by hand the same way
   if [ -f /etc/systemd/system/xnulinux.service ]; then sudo systemctl disable --now xnulinux.service; fi
   [ ! -d /sys/module/xnu ] || (cd "$P" && scripts/xnulinux-boot.sh stop)
@@ -36,6 +57,17 @@ RAM_MB=${RAM_MB:-7900}	# its memory, within fki's carve-out
 #DISK=/var/tmp/mac.img
 GPU=${GPU:-auto}	# auto: the host GPU when the VM has a render node; off: CPU rendering only; remote: another machine's (GPU_REMOTE)
 #GPU_REMOTE=10.0.0.2:7001	# with GPU=remote: the machine that runs xm2v-server (gpu/xnu-m2v-remote)
+#FB_WIDTH=1920
+#FB_HEIGHT=1080
+#JETSON_CLOCKS=auto		# apply jetson_clocks on Jetson hosts (thermal-safe, restored on stop)
+#GUEST_IP=192.168.77.2		# static DHCP IP pinned to XNU_MAC from /var/tmp/xnu-identity.conf
+#XNU_SSH_PORT=2222		# forward host TCP port 2222 -> GUEST_IP:22 for direct dev SSH / VS Code Remote
+#XNU_PORT_FORWARDS="3000:3000"	# optional extra host:guest[/proto] port forwards
+#DISPLAY_ENABLE=1		# xnu-stack.sh: launch xnu-display.sh fullscreen viewer
+#SELKIES_ENABLE=1		# xnu-stack.sh: launch xnu-selkies.sh HTTPS + audio bridge
+#TUNE_HOST=1			# xnu-stack.sh: run xnu-tune-host.sh --daemon
+#CLIP_SYNC=0			# xnu-stack.sh: run xnu-clip-sync.py --host
+#SHARE_DIR=			# xnu-stack.sh: host directory exported over WebDAV (http://192.168.77.1:8088)
 #XNU_ARGS="model=VirtualMac2,1"
 #BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"
 CONF
@@ -45,7 +77,7 @@ CONF
 sudo tee /etc/systemd/system/xnulinux.service >/dev/null <<UNIT
 [Unit]
 Description=xnulinux: the hosted macOS
-After=xnulinux-fki.service network-online.target
+After=xnulinux-fki.service network-online.target nvpmodel.service
 Wants=xnulinux-fki.service network-online.target
 StartLimitIntervalSec=600
 StartLimitBurst=5
@@ -64,6 +96,31 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 UNIT
-sudo systemctl daemon-reload
-sudo systemctl enable xnulinux.service
-echo "installed: sudo systemctl start xnulinux (and at every boot); settings in /etc/xnulinux.conf"
+if [ "$WITH_STACK" = 1 ]; then
+  sudo tee /etc/systemd/system/xnu-stack.service >/dev/null <<UNIT
+[Unit]
+Description=xnulinux daily-driver stack (display, Selkies, audio, tuning, clipboard, share)
+After=xnulinux.service
+BindsTo=xnulinux.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$U
+WorkingDirectory=$P
+ExecStart=$P/scripts/xnu-stack.sh start --no-boot
+ExecStop=$P/scripts/xnu-stack.sh stop --no-boot
+TimeoutStartSec=120
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  sudo systemctl daemon-reload
+  sudo systemctl enable xnulinux.service xnu-stack.service
+  echo "installed: sudo systemctl start xnulinux xnu-stack (and at every boot); settings in /etc/xnulinux.conf"
+else
+  sudo systemctl daemon-reload
+  sudo systemctl enable xnulinux.service
+  echo "installed: sudo systemctl start xnulinux (and at every boot); settings in /etc/xnulinux.conf"
+fi

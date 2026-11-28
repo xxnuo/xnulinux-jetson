@@ -27,15 +27,55 @@ sudo iptables -C FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT 
   sudo iptables -I FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT
 # The way out can have a smaller MTU than en0's 1500 (Google Cloud: 1460). Without this the hosted system announces an MSS
 # of 1460, the far end's full-size segments do not fit, and a TLS handshake with a large reply (github.com, npm) never ends.
-sudo iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null ||
-  sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+# Some kernels (e.g. stock Jetson Tegra without CONFIG_NETFILTER_XT_TARGET_TCPMSS) lack xt_TCPMSS: skip quietly there.
+if ! sudo iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
+  sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+fi
 # An uplink with hardware GRO (gVNIC on Google Cloud) hands Linux packets it has marked for segmentation. xnu0 takes one
 # frame at a time, so Linux segments them again on the way to it, and for some of them __skb_gso_segment returns -EINVAL:
 # validate_xmit_skb drops the packet (xnu0's tx_dropped) and every retransmission of it, and a download into the hosted
 # system stalls after its first packets. With hardware GRO off on the uplink they arrive as they were sent.
-if command -v ethtool >/dev/null && ethtool -k "$up" 2>/dev/null | grep -q '^rx-gro-hw: on'; then
+if [ -n "$up" ] && command -v ethtool >/dev/null && ethtool -k "$up" 2>/dev/null | grep -q '^rx-gro-hw: on'; then
   sudo ethtool -K "$up" rx-gro-hw off && echo "vm-net-up: hardware GRO off on $up (its packets cannot be forwarded to xnu0)"
 fi
+GUEST_IP=${GUEST_IP:-192.168.77.2}
+IDENTITY_FILE=${IDENTITY_FILE:-/var/tmp/xnu-identity.conf}
+XNU_MAC=${XNU_MAC:-}
+if [ -z "$XNU_MAC" ] && [ -r "$IDENTITY_FILE" ]; then
+  XNU_MAC=$(sed -n "s/^XNU_MAC=[\"']*\([0-9a-fA-F:]*\)[\"']*$/\1/p" "$IDENTITY_FILE" | head -n1)
+fi
+if [ -n "$XNU_MAC" ] && ! [[ "$XNU_MAC" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]]; then
+  XNU_MAC=""
+fi
+# Optional host-to-guest SSH and dev port forwarding (e.g. XNU_SSH_PORT=2222, XNU_PORT_FORWARDS="2222:22,3000:3000")
+FWD_SPECS=()
+if [[ "${XNU_SSH_PORT:-}" =~ ^[0-9]+$ ]] && [ "$XNU_SSH_PORT" -ge 1 ] && [ "$XNU_SSH_PORT" -le 65535 ]; then
+  FWD_SPECS+=("${XNU_SSH_PORT}:22/tcp")
+fi
+if [ -n "${XNU_PORT_FORWARDS:-}" ]; then
+  for spec in ${XNU_PORT_FORWARDS//,/ }; do
+    [ -n "$spec" ] && FWD_SPECS+=("$spec")
+  done
+fi
+FWD_APPLIED=()
+for spec in "${FWD_SPECS[@]}"; do
+  proto="tcp"
+  ports="$spec"
+  case "$spec" in
+    */tcp) proto="tcp"; ports="${spec%/tcp}" ;;
+    */udp) proto="udp"; ports="${spec%/udp}" ;;
+  esac
+  hport="${ports%%:*}"
+  gport="${ports#*:}"
+  if [[ "$hport" =~ ^[0-9]+$ ]] && [[ "$gport" =~ ^[0-9]+$ ]] &&
+     [ "$hport" -ge 1 ] && [ "$hport" -le 65535 ] && [ "$gport" -ge 1 ] && [ "$gport" -le 65535 ]; then
+    sudo iptables -t nat -C PREROUTING ! -i xnu0 -p "$proto" --dport "$hport" -j DNAT --to-destination "${GUEST_IP}:${gport}" 2>/dev/null ||
+      sudo iptables -t nat -A PREROUTING ! -i xnu0 -p "$proto" --dport "$hport" -j DNAT --to-destination "${GUEST_IP}:${gport}"
+    sudo iptables -C FORWARD -o xnu0 -d "$GUEST_IP" -p "$proto" --dport "$gport" -j ACCEPT 2>/dev/null ||
+      sudo iptables -I FORWARD -o xnu0 -d "$GUEST_IP" -p "$proto" --dport "$gport" -j ACCEPT
+    FWD_APPLIED+=("${hport}->${gport}/${proto}")
+  fi
+done
 command -v dnsmasq >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q dnsmasq-base >/dev/null 2>&1
 D=no
 if command -v dnsmasq >/dev/null; then
@@ -49,9 +89,29 @@ if command -v dnsmasq >/dev/null; then
     left=; for p in $OLD; do ! sudo kill -0 "$p" 2>/dev/null || left=1; done
     [ -n "$left" ] || break; sleep 0.1
   done
-  if sudo dnsmasq --interface=xnu0 --bind-interfaces --except-interface=lo --dhcp-range=192.168.77.2,192.168.77.50,12h \
-    --dhcp-option=3,192.168.77.1 --dhcp-option=6,192.168.77.1 --pid-file=/run/dnsmasq-xnu0.pid
+  DNSMASQ_ARGS=(
+    --interface=xnu0 --bind-interfaces --except-interface=lo
+    --dhcp-option=3,192.168.77.1 --dhcp-option=6,192.168.77.1
+    --pid-file=/run/dnsmasq-xnu0.pid
+  )
+  if [ -n "$XNU_MAC" ]; then
+    # Pin hosted macOS MAC to deterministic GUEST_IP and reserve .2-.9 outside dynamic range.
+    DNSMASQ_ARGS+=(
+      --dhcp-range=192.168.77.10,192.168.77.50,12h
+      --dhcp-host="${XNU_MAC},${GUEST_IP},macos,12h"
+      --host-record="macos.xnu.local,${GUEST_IP}"
+    )
+  else
+    DNSMASQ_ARGS+=(--dhcp-range=192.168.77.2,192.168.77.50,12h)
+  fi
+  if sudo dnsmasq "${DNSMASQ_ARGS[@]}"
   then D=yes; else D="DID NOT START (the hosted system gets no address and no DNS)"; fi
 fi
 [ -n "$up" ] && N="via $up" || N="none (this host has no default route)"
 echo "vm-net-up: xnu0 192.168.77.1/24 up, NAT $N, dnsmasq: $D"
+if [ -n "$XNU_MAC" ]; then
+  echo "vm-net-up: static lease $XNU_MAC -> $GUEST_IP (macos.xnu.local)"
+fi
+if [ "${#FWD_APPLIED[@]}" -gt 0 ]; then
+  echo "vm-net-up: port-forward -> $GUEST_IP (${FWD_APPLIED[*]})"
+fi

@@ -170,7 +170,9 @@ detect_cpus() {
     return 0
   fi
   if [ -d /sys/module/xnu ]; then
-    printf '%s\n' "0,1"
+    local cpus=""
+    cpus=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
+    printf '%s\n' "${cpus:-0,1}"
     return 0
   fi
   return 0

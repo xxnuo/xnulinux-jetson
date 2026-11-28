@@ -6,11 +6,14 @@ set -euo pipefail
 
 HC_POLL_PATH=/sys/module/fki/parameters/hc_poll_us
 FB_DUMP_MS_PATH=/sys/module/xnu/parameters/fb_dump_ms
+JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-/var/tmp/xnu-jetson-clocks.conf}
 
 DEFAULT_POLL_US=${DEFAULT_POLL_US:-200}
 ACTIVE_POLL_US=${ACTIVE_POLL_US:-100}
 IDLE_POLL_US=${IDLE_POLL_US:-25}
 THERM_HIGH_MC=${THERM_HIGH_MC:-78000}
+THERM_RECOVER_MC=${THERM_RECOVER_MC:-72000}
+MANAGE_JETSON_CLOCKS=${MANAGE_JETSON_CLOCKS:-auto}
 POLL_INTERVAL=${POLL_INTERVAL:-1}
 ACTIVE_CPU_PCT=${ACTIVE_CPU_PCT:-5}
 ACTIVITY_SAMPLE_S=${ACTIVITY_SAMPLE_S:-0.2}
@@ -22,22 +25,25 @@ Usage: xnu-tune-host.sh [--once | --status | --daemon | --restore | --help] [--a
 
 Modes:
   --once      Evaluate thermal & activity once, tune hc_poll_us, and exit 0 (default)
-  --status    Report thermal, module, and governor state without modifying parameters
+  --status    Report thermal, module, clock, and governor state without modifying parameters
   --daemon    Poll every POLL_INTERVAL seconds; restore default on SIGINT/SIGTERM
-  --restore   Restore hc_poll_us to DEFAULT_POLL_US (200) and exit 0
+  --restore   Restore hc_poll_us to DEFAULT_POLL_US (200) and saved jetson_clocks, then exit 0
   --help      Show this help message
 
 Options:
   --active    Treat guest/DRM activity as active (for testing or forced low-latency)
 
 Environment:
-  THERM_HIGH_MC     Thermal backoff threshold in millidegrees C (default: 78000)
-  ACTIVE_POLL_US    hc_poll_us when XNU + DRM/hostcall active (default: 100)
-  IDLE_POLL_US      hc_poll_us when idle (default: 25)
-  DEFAULT_POLL_US   hc_poll_us on --restore / daemon exit (default: 200)
-  POLL_INTERVAL     Daemon loop interval in seconds (default: 1)
-  ACTIVE_CPU_PCT    xnudrmd/relay CPU% threshold for active state (default: 5)
-  RESTORE_ON_EXIT   1 to restore DEFAULT_POLL_US on daemon exit (default: 1)
+  THERM_HIGH_MC        Thermal backoff threshold in millidegrees C (default: 78000)
+  THERM_RECOVER_MC     Thermal hysteresis recovery threshold in mC (default: 72000)
+  MANAGE_JETSON_CLOCKS auto|1|0 thermal-safe jetson_clocks management (default: auto)
+  JETSON_CLOCKS_STATE  Saved baseline clocks path (default: /var/tmp/xnu-jetson-clocks.conf)
+  ACTIVE_POLL_US       hc_poll_us when XNU + DRM/hostcall active (default: 100)
+  IDLE_POLL_US         hc_poll_us when idle (default: 25)
+  DEFAULT_POLL_US      hc_poll_us on --restore / daemon exit (default: 200)
+  POLL_INTERVAL        Daemon loop interval in seconds (default: 1)
+  ACTIVE_CPU_PCT       xnudrmd/relay CPU% threshold for active state (default: 5)
+  RESTORE_ON_EXIT      1 to restore DEFAULT_POLL_US on daemon exit (default: 1)
 EOF
 }
 
@@ -121,13 +127,63 @@ write_param() {
   fi
 }
 
+CLOCKS_BACKED_OFF=0
+
+read_cpu_governor() {
+  if [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    tr -d '\n' < /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo na
+  else
+    echo na
+  fi
+}
+
+jetson_clocks_enabled() {
+  [ "$MANAGE_JETSON_CLOCKS" != 0 ] && [ "$MANAGE_JETSON_CLOCKS" != off ] && command -v jetson_clocks >/dev/null 2>&1
+}
+
+jetson_clocks_status() {
+  if ! command -v jetson_clocks >/dev/null 2>&1; then
+    echo na
+    return
+  fi
+  if [ "$CLOCKS_BACKED_OFF" = 1 ]; then
+    echo backed_off
+  elif [ -s "$JETSON_CLOCKS_STATE" ]; then
+    echo locked
+  else
+    echo dynamic
+  fi
+}
+
+jetson_clocks_backoff() {
+  jetson_clocks_enabled || return 0
+  if [ -s "$JETSON_CLOCKS_STATE" ]; then
+    sudo jetson_clocks --restore "$JETSON_CLOCKS_STATE" >/dev/null 2>&1 || true
+    CLOCKS_BACKED_OFF=1
+  fi
+}
+
+jetson_clocks_recover() {
+  jetson_clocks_enabled || return 0
+  if [ "$CLOCKS_BACKED_OFF" = 1 ]; then
+    [ -s "$JETSON_CLOCKS_STATE" ] || sudo jetson_clocks --store "$JETSON_CLOCKS_STATE" >/dev/null 2>&1 || true
+    if sudo jetson_clocks >/dev/null 2>&1; then
+      CLOCKS_BACKED_OFF=0
+    fi
+  fi
+}
+
 restore_defaults() {
   local fki_loaded=0
   [ -e "$HC_POLL_PATH" ] && fki_loaded=1
   if [ "$fki_loaded" = 1 ]; then
     write_param "$HC_POLL_PATH" "$DEFAULT_POLL_US"
   fi
-  echo "fki_loaded=$fki_loaded state=restored hc_poll_us=${DEFAULT_POLL_US}"
+  if jetson_clocks_enabled && [ -s "$JETSON_CLOCKS_STATE" ]; then
+    sudo jetson_clocks --restore "$JETSON_CLOCKS_STATE" >/dev/null 2>&1 || true
+    CLOCKS_BACKED_OFF=0
+  fi
+  echo "fki_loaded=$fki_loaded state=restored hc_poll_us=${DEFAULT_POLL_US} jetson_clocks=$(jetson_clocks_status)"
 }
 
 PREV_TICKS=""
@@ -155,7 +211,7 @@ compute_cpu_pct() {
 
 evaluate_and_apply() {
   local apply=$1
-  local fki_loaded=0 xnu_loaded=0 max_temp_mc cpu_pct target_poll state cur_poll=na fb_dump_ms=na
+  local fki_loaded=0 xnu_loaded=0 max_temp_mc cpu_pct target_poll state cur_poll=na fb_dump_ms=na cpu_gov jc_state
 
   [ -e "$HC_POLL_PATH" ] && fki_loaded=1
   [ -d /sys/module/xnu ] && xnu_loaded=1
@@ -165,12 +221,15 @@ evaluate_and_apply() {
   if [ "$max_temp_mc" -ge "$THERM_HIGH_MC" ]; then
     target_poll=0
     state=thermal_backoff
+    [ "$apply" = 1 ] && jetson_clocks_backoff
   elif [ "$xnu_loaded" = 1 ] && { [ "$FORCE_ACTIVE" = 1 ] || [ "$cpu_pct" -ge "$ACTIVE_CPU_PCT" ]; }; then
     target_poll=$ACTIVE_POLL_US
     state=active
+    [ "$apply" = 1 ] && [ "$max_temp_mc" -le "$THERM_RECOVER_MC" ] && jetson_clocks_recover
   else
     target_poll=$IDLE_POLL_US
     state=idle
+    [ "$apply" = 1 ] && [ "$xnu_loaded" = 1 ] && [ "$max_temp_mc" -le "$THERM_RECOVER_MC" ] && jetson_clocks_recover
   fi
 
   if [ "$apply" = 1 ] && [ "$fki_loaded" = 1 ]; then
@@ -179,8 +238,10 @@ evaluate_and_apply() {
 
   [ "$fki_loaded" = 1 ] && cur_poll=$(tr -d '\n' < "$HC_POLL_PATH" 2>/dev/null || echo na)
   [ -r "$FB_DUMP_MS_PATH" ] && fb_dump_ms=$(tr -d '\n' < "$FB_DUMP_MS_PATH" 2>/dev/null || echo na)
+  cpu_gov=$(read_cpu_governor)
+  jc_state=$(jetson_clocks_status)
 
-  echo "fki_loaded=$fki_loaded xnu_loaded=$xnu_loaded state=$state max_temp_mc=$max_temp_mc drm_cpu_pct=$cpu_pct target_hc_poll_us=$target_poll hc_poll_us=$cur_poll fb_dump_ms=$fb_dump_ms"
+  echo "fki_loaded=$fki_loaded xnu_loaded=$xnu_loaded state=$state max_temp_mc=$max_temp_mc drm_cpu_pct=$cpu_pct target_hc_poll_us=$target_poll hc_poll_us=$cur_poll fb_dump_ms=$fb_dump_ms cpu_gov=$cpu_gov jetson_clocks=$jc_state"
 }
 
 case "$MODE" in

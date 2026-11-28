@@ -28,6 +28,39 @@ INSMOD_LOG=${INSMOD_LOG:-/var/tmp/xnu-insmod.log}
 LOG_DIR=${LOG_DIR:-/var/log/xnulinux}
 WQ_CPUMASK=/sys/devices/virtual/workqueue/cpumask
 WQ_ORIG=/var/tmp/xnu-wq-cpumask.orig
+JETSON_CLOCKS=${JETSON_CLOCKS:-auto}
+JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-/var/tmp/xnu-jetson-clocks.conf}
+THERM_HIGH_MC=${THERM_HIGH_MC:-78000}
+read_max_temp_mc() {
+  local f val max=0
+  for f in /sys/devices/virtual/thermal/thermal_zone*/temp; do
+    [ -r "$f" ] || continue
+    val=$(cat "$f" 2>/dev/null || true)
+    case "$val" in ''|*[!0-9-]*) continue ;; esac
+    [ "$val" -gt "$max" ] 2>/dev/null && max=$val
+  done
+  echo "$max"
+}
+apply_jetson_clocks() {
+  [ "$JETSON_CLOCKS" != 0 ] && [ "$JETSON_CLOCKS" != off ] || return 0
+  command -v jetson_clocks >/dev/null 2>&1 || return 0
+  local t
+  t=$(read_max_temp_mc)
+  if [ "$t" -ge "$THERM_HIGH_MC" ] 2>/dev/null; then
+    echo "jetson_clocks: skipped for thermal safety (${t} mC >= ${THERM_HIGH_MC} mC)"
+    return 0
+  fi
+  [ -s "$JETSON_CLOCKS_STATE" ] || sudo jetson_clocks --store "$JETSON_CLOCKS_STATE" >/dev/null 2>&1 || true
+  if sudo jetson_clocks >/dev/null 2>&1; then
+    echo "jetson_clocks: static max clocks applied (saved: $JETSON_CLOCKS_STATE)"
+  fi
+}
+restore_jetson_clocks() {
+  if [ -s "$JETSON_CLOCKS_STATE" ] && command -v jetson_clocks >/dev/null 2>&1; then
+    sudo jetson_clocks --restore "$JETSON_CLOCKS_STATE" >/dev/null 2>&1 || true
+    sudo rm -f "$JETSON_CLOCKS_STATE" 2>/dev/null || rm -f "$JETSON_CLOCKS_STATE" 2>/dev/null || true
+  fi
+}
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
   local f v; [ -s /run/xnu-irq-affinity ] || return 0
   while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
@@ -35,6 +68,7 @@ irqs_back() {	# Linux's device interrupts back on the CPUs they had before the s
 }
 restore_host_cpus() {
   local f all_mask
+  restore_jetson_clocks
   for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
     [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true
   done	# XNU's CPUs are Linux's again
@@ -61,14 +95,32 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
     restore_host_cpus
     echo "no hosted system is running"; exit 0
   fi
-  printf 'sync\n' >> "${CONSOLE_IN:-/var/tmp/console-in}"; sleep 3
-  echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
-  # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
-  for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
+  # Flush guest APFS dirty buffers before halting XNU; optional graceful halt when STOP_GRACEFUL_HALT=1.
+  printf 'sync; sync\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null || true
+  sleep "${STOP_SYNC_WAIT:-3}"
+  if [ "${STOP_GRACEFUL_HALT:-0}" = 1 ]; then
+    printf 'halt\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null || true
+    for _ in $(seq 1 "${STOP_HALT_WAIT:-15}"); do
+      pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
+      sleep 1
+    done
+  fi
+  if pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; then
+    echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
+    # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
+    for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
+  fi
+  # Stop active companion services that may hold /dev/xnu-fb open so rmmod xnu never fails on host reboot.
+  for _u in xnu-selkies xnu-display xnu-clip-sync xnu-share xnu-tune-host; do
+    if [ "$(systemctl is-active "$_u" 2>/dev/null || true)" = "active" ]; then
+      sudo systemctl stop "$_u" 2>/dev/null || true
+    fi
+  done
   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
   restore_host_cpus
+  sync
   echo "hosted system stopped"
   exit
 fi
@@ -166,8 +218,6 @@ fi
 if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
   echo "fki: dynamic alloc_contig/CMA mode (carve_mb=0)"
 fi
-[ "$NET" = off ] || bash scripts/vm-net-up.sh
-
 # the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the persistent keystore & identity
 : > "$CONSOLE_IN"; : > "$INPUT_IN"; [ -z "$FB_DUMP" ] || : > "$FB_DUMP"
 PERSIST_KEYSTORE=${PERSIST_KEYSTORE:-1}
@@ -208,6 +258,15 @@ fi
 [ -n "$_OV_MODEL_NUMBER" ] && XNU_MODEL_NUMBER=$_OV_MODEL_NUMBER
 [ -n "$_OV_REGION_INFO" ] && XNU_REGION_INFO=$_OV_REGION_INFO
 echo "identity: model=${XNU_MODEL:-VirtualMac2,1} serial=${XNU_SERIAL:-} ecid=${XNU_ECID:-} mac=${XNU_MAC:-} ($IDENTITY_FILE)"
+# Bring up xnu0 after identity is ready so vm-net-up.sh pins XNU_MAC to a deterministic static DHCP lease.
+if [ "$NET" != off ]; then
+  XNU_MAC="${XNU_MAC:-}" IDENTITY_FILE="$IDENTITY_FILE" \
+    GUEST_IP="${GUEST_IP:-192.168.77.2}" \
+    XNU_SSH_PORT="${XNU_SSH_PORT:-}" \
+    XNU_PORT_FORWARDS="${XNU_PORT_FORWARDS:-}" \
+    bash scripts/vm-net-up.sh
+fi
+apply_jetson_clocks
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
 # for up to three minutes.

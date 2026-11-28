@@ -37,9 +37,10 @@ enum {
 #define XNU_AUDIO_CHANNELS      2u
 #define XNU_AUDIO_RING_FRAMES   16384u /* >= 10923 per AudioServerPlugIn.h */
 #define XNU_AUDIO_MIN_FRAMES    240u   /* 5 ms @ 48 kHz (960 bytes = 1 UDP packet) */
-#define XNU_AUDIO_MAX_FRAMES    480u   /* 10 ms @ 48 kHz */
+#define XNU_AUDIO_MAX_FRAMES    960u   /* 20 ms @ 48 kHz */
 #define XNU_AUDIO_DEFAULT_FRAMES 240u
 #define XNU_AUDIO_UDP_MAX_BYTES 1400u  /* 350 stereo s16le frames; avoids IP fragmentation */
+#define XNU_AUDIO_SILENCE_TAIL_CYCLES 4u /* ~20 ms zero-PCM tail before gating off UDP */
 
 static const AudioStreamBasicDescription kStreamFormat = {
 	.mSampleRate       = XNU_AUDIO_SAMPLE_RATE,
@@ -63,6 +64,7 @@ static struct {
 	Float64 host_ticks_per_frame;
 	int udp_fd;
 	struct sockaddr_in dst;
+	uint32_t silence_tail;
 } g_state = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.ref_count = 1,
@@ -120,7 +122,16 @@ static void init_udp_target(void)
 
 static Boolean has_non_silent_pcm(const uint8_t *buf, size_t len)
 {
-	for (size_t i = 0; i < len; i++) {
+	size_t i = 0;
+	if (((uintptr_t)buf & (sizeof(uint64_t) - 1)) == 0) {
+		for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+			uint64_t w;
+			memcpy(&w, buf + i, sizeof(w));
+			if (w != 0)
+				return true;
+		}
+	}
+	for (; i < len; i++) {
 		if (buf[i] != 0)
 			return true;
 	}
@@ -754,8 +765,10 @@ static OSStatus STDMETHODCALLTYPE xnu_StartIO(AudioServerPlugInDriverRef inDrive
 	if (inDeviceObjectID != kObjectID_Device)
 		return kAudioHardwareBadDeviceError;
 	pthread_mutex_lock(&g_state.lock);
-	if (g_state.io_clients == 0)
+	if (g_state.io_clients == 0) {
 		g_state.anchor_host_time = mach_absolute_time();
+		g_state.silence_tail = 0;
+	}
 	g_state.io_clients++;
 	if (g_state.udp_fd < 0)
 		init_udp_target();
@@ -844,8 +857,13 @@ static OSStatus STDMETHODCALLTYPE xnu_DoIOOperation(AudioServerPlugInDriverRef i
 
 	const uint8_t *pcm = (const uint8_t *)ioMainBuffer;
 	size_t total = (size_t)inIOBufferFrameSize * kStreamFormat.mBytesPerFrame;
-	if (!has_non_silent_pcm(pcm, total))
+	if (has_non_silent_pcm(pcm, total)) {
+		g_state.silence_tail = XNU_AUDIO_SILENCE_TAIL_CYCLES;
+	} else if (g_state.silence_tail > 0) {
+		g_state.silence_tail--;
+	} else {
 		return kAudioHardwareNoError;
+	}
 
 	size_t off = 0;
 	while (off < total) {
