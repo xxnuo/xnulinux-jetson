@@ -858,7 +858,7 @@ int fki_file_discard(void *file, fki_u64 off, unsigned long len)
 {
 	struct fki_file_discard_args a = { file, off, len, -EIO };
 
-	if (!file || (write && !(((struct file *)file)->f_mode & FMODE_WRITE)))
+	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
 		return -EBADF;
 	if (!len)
 		return 0;
