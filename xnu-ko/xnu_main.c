@@ -39,15 +39,23 @@ static int quiet_console = 1;	/* drop the known high-volume console and kprintf 
 module_param(quiet_console, int, 0444);
 static int quiet_line(const char *l, unsigned n)
 {
-	static const char *const pfx[] = { "com.apple.xpc.launchd|", "kmutil: AppleImage4", "cryptexd: AppleImage4", "ACMTRM", "ACM:",
-		"AppleCredentialManagerUserClient", "hfs: set hardlink bit", "Couldn't alloc class", "  dynamic: platformVersion" };
+	static const char *const pfx[] = {
+		"com.apple.xpc.launchd|", "kmutil: AppleImage4", "cryptexd: AppleImage4", "ACMTRM", "ACM:",
+		"AppleCredentialManagerUserClient", "AppleCredentialManager:", "hfs: set hardlink bit",
+		"Couldn't alloc class", "  dynamic: platformVersion",
+		"is_arv_enabled:", "purge_files_with_ino:", "purgeable_file_is_busy:", "apfs_log_purge_stats:",
+		"apfs_is_valid_class:", "apfs_keybag_init:", "nx_volume_group_update:", "tx_flush:",
+		"print_unknown_ioctl:", "set_dir_stats:", "shared_region: ",
+		"IOUC AppleKeyStoreUserClient", "AMFI: [non-fatal]",
+		"_process_matches_constraint: error: Requirement not satisfied",
+	};
 	for (unsigned i = 0; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
 		unsigned k = 0;
 		while (pfx[i][k] && k < n && l[k] == pfx[i][k]) k++;
 		if (!pfx[i][k]) return 1;
 	}
 	for (unsigned k = 0; k + 18 <= n; k++)	/* "... triggered unnest of range ..." */
-		if (!x_strncmp(l + k, "triggered unnest", 16)) return 1;
+		if (l[k] == 't' && !x_strncmp(l + k, "triggered unnest", 16)) return 1;
 	return 0;
 }
 /*
@@ -200,7 +208,37 @@ static char *disk;
 module_param(disk, charp, 0444);
 static int disk_dio = 1;
 module_param(disk_dio, int, 0644);
+static int disk_discard = 1;
+module_param(disk_discard, int, 0644);
+static int disk_discard_min_kb = 64;
+module_param(disk_discard_min_kb, int, 0644);
+static unsigned long disk_dio_hits, disk_dio_fallbacks, disk_sg_hits;
+module_param(disk_dio_hits, ulong, 0444);
+module_param(disk_dio_fallbacks, ulong, 0444);
+module_param(disk_sg_hits, ulong, 0444);
 static void *dk_file, *dk_dio_file; static fki_u64 dk_size;
+static volatile unsigned int *xnu_net_rx_queued, *xnu_net_rx_irq, *xnu_net_waiter_armed;
+
+static void xnu_net_rx_notify(void)
+{
+	if (xnu_net_rx_queued)
+		WRITE_ONCE(*xnu_net_rx_queued, 1);
+	if (xnu_net_rx_irq) {
+		WRITE_ONCE(*xnu_net_rx_irq, 1);
+		if (!xnu_net_waiter_armed || READ_ONCE(*xnu_net_waiter_armed))
+			fki_kick_cpu(0);
+	}
+}
+
+static inline void xnu_net_sync_queued(void)
+{
+	if (xnu_net_rx_queued && fki_net_pending() == 0) {
+		WRITE_ONCE(*xnu_net_rx_queued, 0);
+		__asm__ volatile("dmb ish" : : : "memory");
+		if (fki_net_pending() > 0)
+			WRITE_ONCE(*xnu_net_rx_queued, 1);
+	}
+}
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
@@ -807,21 +845,28 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 	return (stripped & ~(3ULL << 61)) | (1ULL << 61);
 }
 
-#define XNU_DISK_DIO_BATCH 64
+#define XNU_DISK_DIO_BATCH 256
+static void *disk_dio_pages[XNU_MAX_CPUS][XNU_DISK_DIO_BATCH];
 
 static noinline long disk_rw_direct(struct linux64_rw_req *q)
 {
-	void *linux_pages[XNU_DISK_DIO_BATCH];
+	void *stack_pages[64];
+	int cpu = linux_cpu_of_slot[this_slot()];
+	void **linux_pages = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? disk_dio_pages[cpu] : stack_pages;
+	unsigned int max_batch = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? XNU_DISK_DIO_BATCH : 64;
 	unsigned long total = (unsigned long)q->len;
 	unsigned long done = 0;
+	void *dio = READ_ONCE(disk_dio) ? dk_dio_file : NULL;
 
 	if (!q->buf || !total || (((unsigned long)q->buf | total | q->off) & 4095ULL) ||
-	    !img.region.va || img.region.size < 4096ULL)
+	    !img.region.va || img.region.size < 4096ULL) {
+		disk_dio_fallbacks++;
 		return fki_file_rw(dk_file, (int)q->write, q->buf, total, q->off);
+	}
 
 	while (done < total) {
 		unsigned long rem_pages = (total - done) >> 12;
-		unsigned int nr_pages = rem_pages < XNU_DISK_DIO_BATCH ? (unsigned int)rem_pages : XNU_DISK_DIO_BATCH;
+		unsigned int nr_pages = rem_pages < max_batch ? (unsigned int)rem_pages : max_batch;
 		unsigned long chunk = (unsigned long)nr_pages << 12;
 		unsigned int i;
 		long r;
@@ -843,11 +888,12 @@ static noinline long disk_rw_direct(struct linux64_rw_req *q)
 				goto fallback;
 			linux_pages[i] = (char *)img.region.va + (pa - img.region.pa);
 		}
-		r = fki_file_rw_direct_pages(dk_file, dk_dio_file, (int)q->write,
+		r = fki_file_rw_direct_pages(dk_file, dio, (int)q->write,
 					     (char *)q->buf + done, linux_pages,
 					     nr_pages, chunk, q->off + done);
 		if (r < 0)
 			return done ? (long)done : r;
+		disk_dio_hits++;
 		done += (unsigned long)r;
 		if ((unsigned long)r < chunk)
 			break;
@@ -855,6 +901,7 @@ static noinline long disk_rw_direct(struct linux64_rw_req *q)
 	return (long)done;
 
 fallback:
+	disk_dio_fallbacks++;
 	{
 		long fb = fki_file_rw(dk_file, (int)q->write,
 				      (char *)q->buf + done, total - done, q->off + done);
@@ -862,6 +909,79 @@ fallback:
 			return done ? (long)done : fb;
 		return (long)(done + (unsigned long)fb);
 	}
+}
+
+static noinline long disk_rw_sg(struct linux64_disk_sg_req *q)
+{
+	void *stack_pages[64];
+	int cpu = linux_cpu_of_slot[this_slot()];
+	void **linux_pages = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? disk_dio_pages[cpu] : stack_pages;
+	unsigned int max_batch = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? XNU_DISK_DIO_BATCH : 64;
+	void *dio = READ_ONCE(disk_dio) ? dk_dio_file : NULL;
+	unsigned long total = (unsigned long)q->len;
+	unsigned long done = 0;
+	unsigned int ei = 0;
+	u64_t eoff = 0;
+
+	if (!dk_file)
+		return -6;
+	if (el0_mode || mode != 3 || !q->ents || !q->nents || !total ||
+	    ((total | q->off) & 4095ULL) || !img.region.va || img.region.size < 4096ULL)
+		return -38;	/* -ENOSYS / caller falls back to bounce */
+
+	/* Pre-validate every SG extent before issuing any I/O */
+	{
+		u64_t sum = 0;
+		for (unsigned int i = 0; i < q->nents; i++) {
+			u64_t pa = q->ents[i].pa, slen = q->ents[i].len;
+			if (!slen || ((pa | slen) & 4095ULL))
+				return -22;
+			if (pa < img.region.pa || pa - img.region.pa >= img.region.size ||
+			    slen > img.region.size - (pa - img.region.pa))
+				return -22;
+			if (sum + slen < sum)
+				return -22;
+			sum += slen;
+		}
+		if (sum < total)
+			return -22;
+	}
+
+	while (done < total) {
+		unsigned int nr_pages = 0;
+		unsigned long chunk = 0;
+		long r;
+
+		while (done + chunk < total && nr_pages < max_batch && ei < q->nents) {
+			u64_t pa = q->ents[ei].pa + eoff;
+			u64_t rem = q->ents[ei].len - eoff;
+			u64_t take = rem;
+			if (done + chunk + take > total)
+				take = total - (done + chunk);
+			while (take >= 4096ULL && nr_pages < max_batch) {
+				linux_pages[nr_pages++] = (char *)img.region.va + (pa - img.region.pa);
+				pa += 4096ULL;
+				eoff += 4096ULL;
+				chunk += 4096ULL;
+				take -= 4096ULL;
+			}
+			if (eoff >= q->ents[ei].len) {
+				ei++;
+				eoff = 0;
+			}
+		}
+		if (!nr_pages)
+			break;
+		r = fki_file_rw_direct_pages(dk_file, dio, (int)q->write, NULL,
+					     linux_pages, nr_pages, chunk, q->off + done);
+		if (r < 0)
+			return done ? (long)done : r;
+		disk_sg_hits++;
+		done += (unsigned long)r;
+		if ((unsigned long)r < chunk)
+			break;
+	}
+	return (long)done;
 }
 
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2)
@@ -1054,7 +1174,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
-		if (ci_file) {
+		if (ci_file && q->len > 0 && fki_file_has_data(ci_file, ci_off)) {
 			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
 			if (n > 0) { ci_off += n; q->result = n; }
 		}
@@ -1064,19 +1184,24 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
-		if (in_file && q->len >= 8) {
+		if (in_file && q->len >= 8 && fki_file_has_data(in_file, in_off + 7)) {
 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
 			if (n > 0) { n &= ~7L; in_off += n; q->result = n; }
 		}
 		return 0;
 	}
-	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
+	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_NET_RECV_BATCH) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		if (call == LINUX64_CALL_NET_SEND)
+		if (call == LINUX64_CALL_NET_SEND) {
 			q->result = fki_net_send(q->buf, (unsigned long)q->len);
-		else
+		} else if (call == LINUX64_CALL_NET_RECV_BATCH) {
+			q->result = fki_net_pending() > 0 ? fki_net_recv_batch(q->buf, (unsigned long)q->len) : 0;
+			xnu_net_sync_queued();
+		} else {
 			q->result = fki_net_pending() > 0 ? fki_net_recv(q->buf, (unsigned long)q->len) : 0;
+			xnu_net_sync_queued();
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_WALLCLOCK) {		/* the host's wall clock for XNU's calendar: a1 -> u64[2] {seconds, nanoseconds} UTC */
@@ -1101,7 +1226,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (q) {
 			if (!dk_file)
 				q->result = -6;
-			else if (!el0_mode && mode == 3 && READ_ONCE(disk_dio) && dk_dio_file)
+			else if (!el0_mode && mode == 3 && (READ_ONCE(disk_dio) ? dk_dio_file != NULL : 1))
 				q->result = disk_rw_direct(q);
 			else
 				q->result = fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
@@ -1109,6 +1234,35 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (q && q->result > 0) {
 			int c = linux_cpu_of_slot[this_slot()];
 			if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += (unsigned long)q->result;
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_RW_SG) {		/* zero-copy physical scatter-gather disk I/O */
+		struct linux64_disk_sg_req *q = (struct linux64_disk_sg_req *)a1;
+		if (q) {
+			q->result = disk_rw_sg(q);
+			if (q->result > 0) {
+				int c = linux_cpu_of_slot[this_slot()];
+				if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += (unsigned long)q->result;
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_DISCARD) {	/* TRIM / UNMAP on the block disk */
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (q) {
+			if (!dk_file) {
+				q->result = -6;
+			} else if (!READ_ONCE(disk_discard)) {
+				q->result = 0;
+			} else {
+				int min_kb = READ_ONCE(disk_discard_min_kb);
+				u64_t min_bytes = min_kb > 0 ? ((u64_t)min_kb << 10) : 0ULL;
+				if (q->len < min_bytes || q->off >= dk_size || q->len > dk_size - q->off)
+					q->result = 0;
+				else
+					q->result = fki_file_discard(dk_file, q->off, (unsigned long)q->len);
+			}
 		}
 		return 0;
 	}
@@ -1161,13 +1315,27 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 	if (call == LINUX64_CALL_KPRINTF) {		/* XNU kprintf */
-		char m[260]; const char *f = (const char *)a1; unsigned i = 0, j = 0;
-		m[j++] = 'x'; m[j++] = 'n'; m[j++] = 'u'; m[j++] = ']'; m[j++] = ' ';
-		while (f && f[i] && j < sizeof(m) - 1) { if (f[i] != '\n') m[j++] = f[i]; i++; }
-		m[j] = 0;
-		/* the per-entry startup trace is thousands of lines: count it, do not print it */
-		if (!(f && !x_strncmp(f, "kernel_startup_initialize_upto[", 31)) && !(quiet_console && quiet_line(m + 5, j - 5)))
-			logs(m);
+		const char *f = (const char *)a1;
+		if (f && !x_strncmp(f, "kernel_startup_initialize_upto[", 31)) {
+			if (kmax && ++kcount >= kmax) { logs("xnu: kprintf budget reached"); return 1; }
+			return 0;
+		}
+		if (f && quiet_console) {
+			unsigned flen = 0;
+			while (f[flen] && f[flen] != '\n' && flen < 254) flen++;
+			if (quiet_line(f, flen)) {
+				if (kmax && ++kcount >= kmax) { logs("xnu: kprintf budget reached"); return 1; }
+				return 0;
+			}
+		}
+		{
+			char m[260]; unsigned i = 0, j = 0;
+			m[j++] = 'x'; m[j++] = 'n'; m[j++] = 'u'; m[j++] = ']'; m[j++] = ' ';
+			while (f && f[i] && j < sizeof(m) - 1) { if (f[i] != '\n') m[j++] = f[i]; i++; }
+			m[j] = 0;
+			if (!(quiet_console && quiet_line(m + 5, j - 5)))
+				logs(m);
+		}
 		if (kmax && ++kcount >= kmax) { logs("xnu: kprintf budget reached"); return 1; }
 		return 0;
 	}
@@ -2683,6 +2851,23 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			a_stat = 0;
 		}
 		xnu_el0_stat = (const unsigned long *)a_stat;
+
+		xnu_net_rx_queued = 0;
+		xnu_net_rx_irq = 0;
+		xnu_net_waiter_armed = 0;
+		if (!el0_mode && mode == 3) {
+			u64_t a_nq = macho_sym(&img, "_linux64_net_rx_queued");
+			u64_t a_ni = macho_sym(&img, "_linux64_net_rx_irq");
+			u64_t a_na = macho_sym(&img, "_linux64_net_waiter_armed");
+			if (a_nq && !(a_nq & 3) && va_in_loaded_segs_prot(&img, a_nq, 4, 3))
+				xnu_net_rx_queued = (volatile unsigned int *)a_nq;
+			if (a_ni && !(a_ni & 3) && va_in_loaded_segs_prot(&img, a_ni, 4, 3))
+				xnu_net_rx_irq = (volatile unsigned int *)a_ni;
+			if (a_na && !(a_na & 3) && va_in_loaded_segs_prot(&img, a_na, 4, 3))
+				xnu_net_waiter_armed = (volatile unsigned int *)a_na;
+			if (xnu_net_rx_queued || xnu_net_rx_irq)
+				logs("xnu: event-driven network RX wakeup enabled");
+		}
 	}
 	{	/* the helpers run where XNU does not: a CPU running XNU lets Linux in only at XNU's calls into the host */
 		int host_cpu = cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1;
@@ -2753,9 +2938,15 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
+	if (xnu_net_rx_queued || xnu_net_rx_irq)
+		fki_net_set_rx_notify(xnu_net_rx_notify);
 	in_xnu = 1;
 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
 	in_xnu = 0;
+	fki_net_set_rx_notify(0);
+	xnu_net_rx_queued = 0;
+	xnu_net_rx_irq = 0;
+	xnu_net_waiter_armed = 0;
 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
 	stop_commit();
 	for (int c = 1; c < cpus; c++) {
@@ -2903,6 +3094,10 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
+	fki_net_set_rx_notify(0);
+	xnu_net_rx_queued = 0;
+	xnu_net_rx_irq = 0;
+	xnu_net_waiter_armed = 0;
 	xnu_fb_deregister();
 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
 		if (cpu_hot[i].utcb) {

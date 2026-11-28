@@ -113,18 +113,32 @@ void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
 void *fki_file_open_direct(const char *path, int writable, fki_u64 *size) { return 0; }
-long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { return -9; }
+static int host_has_data;
+static int host_rw_calls;
+static int host_discard_calls;
+static fki_u64 host_discard_off;
+static unsigned long host_discard_len;
+long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { host_rw_calls++; return -9; }
 long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
 			      void * const *linux_pages, unsigned int nr_pages,
 			      unsigned long len, fki_u64 off) { return -9; }
-int fki_file_discard(void *file, fki_u64 off, unsigned long len) { return -95; }
+int fki_file_discard(void *file, fki_u64 off, unsigned long len)
+{
+	host_discard_calls++;
+	host_discard_off = off;
+	host_discard_len = len;
+	return 0;
+}
+int fki_file_has_data(void *file, fki_u64 off) { return host_has_data; }
 int fki_cpu_map(unsigned long va, fki_u64 pa) { return -95; }
 void fki_cpu_unmap(unsigned long va) {}
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
+long fki_net_recv_batch(void *buf, unsigned long len) { return 0; }
 long fki_net_pending(void) { return 0; }
+void fki_net_set_rx_notify(void (*fn)(void)) {}
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
 int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
 void fki_contig_free(struct fki_region *r) {}
@@ -1208,6 +1222,54 @@ static int c_reader(void)
 	return bad;
 }
 
+static int c_quiet_and_fastpaths(void)
+{
+	const char *spam[] = {
+		"is_arv_enabled:3538: ================ ARV enabled ================",
+		"purge_files_with_ino:8416: disk3s5 request flags: 0x31",
+		"apfs_keybag_init:2877: failed to initialize volume keybag",
+		"IOUC AppleKeyStoreUserClient failed MACF in process pid 507",
+		"AMFI: [non-fatal] unable to accelerate context",
+		"_process_matches_constraint: error: Requirement not satisfied",
+	};
+	const char *keep[] = {
+		"XnuEthernet: en0 through the host's xnu0",
+		"AMFI: code signature invalid for /bin/bad",
+		"panic(cpu 0): test panic",
+		"xnulinux# ",
+	};
+	for (unsigned i = 0; i < sizeof(spam) / sizeof(spam[0]); i++)
+		if (!quiet_line(spam[i], (unsigned)strlen(spam[i]))) return 1;
+	for (unsigned i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
+		if (quiet_line(keep[i], (unsigned)strlen(keep[i]))) return 1;
+
+	/* INPUT_READ skips fki_file_rw when fki_file_has_data() is 0 */
+	unsigned char ev[16] = { 0 };
+	struct linux64_buf_req bq = { .buf = ev, .len = sizeof(ev), .result = -1 };
+	in_file = &host_files; in_off = 0; host_has_data = 0; host_rw_calls = 0;
+	if (xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&bq, 0) != 0) return 2;
+	if (bq.result != 0 || host_rw_calls != 0) return 3;
+
+	/* DISK_DISCARD honors disk_discard_min_kb and forwards large extents to fki_file_discard */
+	dk_file = &host_files; dk_size = 1ULL << 30;
+	host_discard_calls = 0;
+	struct linux64_rw_req dq_small = { .off = 4096, .len = 4096, .result = -1 };
+	if (xnu_hook_body(LINUX64_CALL_DISK_DISCARD, (unsigned long)&dq_small, 0) != 0) return 4;
+	if (dq_small.result != 0 || host_discard_calls != 0) return 5;
+	struct linux64_rw_req dq_big = { .off = 65536, .len = 131072, .result = -1 };
+	if (xnu_hook_body(LINUX64_CALL_DISK_DISCARD, (unsigned long)&dq_big, 0) != 0) return 6;
+	if (dq_big.result != 0 || host_discard_calls != 1 || host_discard_off != 65536 || host_discard_len != 131072) return 7;
+
+	/* DISK_RW_SG rejects out-of-range physical address cleanly */
+	struct linux64_sg_ent bad_ent = { .pa = 0xdead0000ULL, .len = 4096 };
+	struct linux64_disk_sg_req sq = { .write = 0, .off = 0, .len = 4096, .ents = &bad_ent, .nents = 1, .result = 0 };
+	mode = 3; el0_mode = 0;
+	img.region.va = ev; img.region.pa = 0x100000000ULL; img.region.size = 1ULL << 20;
+	if (xnu_hook_body(LINUX64_CALL_DISK_RW_SG, (unsigned long)&sq, 0) != 0) return 8;
+	if (sq.result != -22) return 9;
+	return 0;
+}
+
 static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 2 with the defaults: a bare kernel loads, its threaded fixups applied", c_defaults },
 	{ "mode 2, ram_mb=4: the framebuffer is inside the region", c_ram4 },
@@ -1271,6 +1333,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3 on an EL0 host, over XNU_MEM_MAX (128.5 GiB): the same", c_mode3_128g_over_el0 },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
+	{ "quiet_line filters APFS/AMFI/AKS spam while keeping errors; INPUT_READ, DISK_DISCARD and DISK_RW_SG bounds", c_quiet_and_fastpaths },
 };
 
 int main(void)

@@ -17,6 +17,7 @@
 #include "fki_internal.h"
 #include <linux/atomic.h>
 #include <linux/fs.h>
+#include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -110,6 +111,15 @@ static int hc_open;			/* the service's opens of /dev/xnu-hostcall (0: no service
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
 static int hc_poll_us = 200;
 module_param(hc_poll_us, int, 0644);
+
+static inline u64 hc_us_to_ticks(int us)
+{
+	static u64 freq;
+
+	if (unlikely(!freq))
+		freq = fki_counter_frequency();
+	return freq ? div64_u64((u64)us * freq, 1000000ULL) : 0;
+}
 
 static int hc_ensure_shm(void)
 {
@@ -245,7 +255,8 @@ static void hc_call_body(void *p)
 	if (!hc_open || epoch != hc_epoch) {
 		s->state = HC_FREE;
 		spin_unlock(&hc_lock);
-		wake_up_all(&hc_slot_wait);
+		if (wq_has_sleeper(&hc_slot_wait))
+			wake_up_all(&hc_slot_wait);
 		r = -ENODEV;
 		goto out_no_slot;
 	}
@@ -256,16 +267,17 @@ static void hc_call_body(void *p)
 	WRITE_ONCE(s->state, HC_PENDING);
 	atomic_inc(&hc_pending_cnt);
 	spin_unlock(&hc_lock);
-	wake_up_interruptible(&hc_req_wait);
+	if (wq_has_sleeper(&hc_req_wait))
+		wake_up_interruptible(&hc_req_wait);
 
 	{
 		int poll_us = READ_ONCE(hc_poll_us);
 
 		if (poll_us > 0 && READ_ONCE(s->state) != HC_DONE && READ_ONCE(hc_open)) {
-			u64 deadline = ktime_get_ns() + (u64)poll_us * 1000ULL;
+			u64 deadline = fki_counter() + hc_us_to_ticks(poll_us);
 
 			while (READ_ONCE(s->state) != HC_DONE && READ_ONCE(hc_open)) {
-				if (need_resched() || ktime_get_ns() >= deadline)
+				if (need_resched() || fki_counter() >= deadline)
 					break;
 				cpu_relax();
 			}
@@ -288,7 +300,8 @@ static void hc_call_body(void *p)
 		s->state = HC_FREE;
 		s->seq = 0;
 		spin_unlock(&hc_lock);
-		wake_up_all(&hc_slot_wait);
+		if (wq_has_sleeper(&hc_slot_wait))
+			wake_up_all(&hc_slot_wait);
 		goto out_no_slot;
 	}
 	smp_rmb();
@@ -311,7 +324,8 @@ static void hc_call_body(void *p)
 	s->state = HC_FREE;
 	s->seq = 0;
 	spin_unlock(&hc_lock);
-	wake_up_all(&hc_slot_wait);
+	if (wq_has_sleeper(&hc_slot_wait))
+		wake_up_all(&hc_slot_wait);
 
 out_no_slot:
 	preempt_disable();
@@ -341,10 +355,10 @@ static int hc_dequeue_slot(struct file *f, int *slot_out, u64 *seq_out, unsigned
 		int poll_us = READ_ONCE(hc_poll_us);
 
 		if (poll_us > 0 && atomic_read(&hc_pending_cnt) == 0 && !(f->f_flags & O_NONBLOCK)) {
-			u64 deadline = ktime_get_ns() + (u64)poll_us * 1000ULL;
+			u64 deadline = fki_counter() + hc_us_to_ticks(poll_us);
 
 			while (atomic_read(&hc_pending_cnt) == 0) {
-				if (signal_pending(current) || need_resched() || ktime_get_ns() >= deadline)
+				if (signal_pending(current) || need_resched() || fki_counter() >= deadline)
 					break;
 				cpu_relax();
 			}
@@ -399,8 +413,9 @@ static void hc_read_finish(int idx, u64 seq, int err)
 		requeued = true;
 	}
 	spin_unlock(&hc_lock);
-	wake_up(&s->done_wait);
-	if (requeued)
+	if (wq_has_sleeper(&s->done_wait))
+		wake_up(&s->done_wait);
+	if (requeued && wq_has_sleeper(&hc_req_wait))
 		wake_up_interruptible(&hc_req_wait);
 }
 
@@ -411,7 +426,8 @@ static void hc_requeue_slot(int idx, u64 seq)
 		hc_slots[idx].state = HC_PENDING;
 		atomic_inc(&hc_pending_cnt);
 		spin_unlock(&hc_lock);
-		wake_up_interruptible(&hc_req_wait);
+		if (wq_has_sleeper(&hc_req_wait))
+			wake_up_interruptible(&hc_req_wait);
 		return;
 	}
 	spin_unlock(&hc_lock);
@@ -480,7 +496,8 @@ static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t
 		}
 	}
 	spin_unlock(&hc_lock);
-	wake_up(&s->done_wait);
+	if (wq_has_sleeper(&s->done_wait))
+		wake_up(&s->done_wait);
 	return err ? err : (ssize_t)n;
 }
 
@@ -505,35 +522,13 @@ static int hc_device_pfn(struct vm_area_struct *vma, unsigned long va, unsigned 
 #endif
 }
 
-static long hc_xlate_one(struct mm_struct *mm, unsigned long va, u64 *pa)
-{
-	struct vm_area_struct *vma = vma_lookup(mm, va);
-	struct page *pg;
-
-	if (!vma)
-		return -EFAULT;
-	if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
-		unsigned long pfn;
-		int err = hc_device_pfn(vma, va, &pfn);
-
-		if (err)
-			return err;
-		*pa = (u64)pfn << PAGE_SHIFT;
-		return 0;
-	}
-	if (get_user_pages_remote(mm, va, 1, FOLL_WRITE, &pg, NULL) != 1)
-		return -EFAULT;
-	*pa = page_to_phys(pg);
-	put_page(pg);		/* the mapping's owner (a GEM object) keeps the page */
-	return 0;
-}
-
 static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 {
 	struct xnu_hostcall_xlate a;
 	struct mm_struct *mm = current->mm;
 	unsigned long i, k, n;
-	u64 pa[64];
+	u64 pa[128];
+	struct page *pages[64];
 	long err = 0;
 
 	if (copy_from_user(&a, ua, sizeof(a)))
@@ -549,8 +544,48 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 	 */
 	for (i = 0; i < n && !err; i += k) {
 		mmap_read_lock(mm);
-		for (k = 0; k < ARRAY_SIZE(pa) && i + k < n && !err; k++)
-			err = hc_xlate_one(mm, a.va + ((i + k) << PAGE_SHIFT), &pa[k]);
+		k = 0;
+		while (k < ARRAY_SIZE(pa) && i + k < n && !err) {
+			unsigned long cur = a.va + ((i + k) << PAGE_SHIFT);
+			struct vm_area_struct *vma = vma_lookup(mm, cur);
+			unsigned long vma_pages, want;
+
+			if (!vma) {
+				err = -EFAULT;
+				break;
+			}
+			vma_pages = (vma->vm_end - cur) >> PAGE_SHIFT;
+			want = min_t(unsigned long, min(ARRAY_SIZE(pa) - k, n - (i + k)), vma_pages);
+			if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
+				unsigned long j;
+
+				for (j = 0; j < want; j++) {
+					unsigned long pfn;
+
+					err = hc_device_pfn(vma, cur + (j << PAGE_SHIFT), &pfn);
+					if (err)
+						break;
+					pa[k++] = (u64)pfn << PAGE_SHIFT;
+				}
+			} else {
+				unsigned long batch = min_t(unsigned long, want, ARRAY_SIZE(pages));
+				long got = get_user_pages_remote(mm, cur, batch, FOLL_WRITE, pages, NULL);
+				long j;
+
+				if (got <= 0) {
+					err = -EFAULT;
+					break;
+				}
+				for (j = 0; j < got; j++) {
+					pa[k++] = page_to_phys(pages[j]);
+					put_page(pages[j]);	/* the mapping's owner (a GEM object) keeps the page */
+				}
+				if ((unsigned long)got < batch) {
+					err = -EFAULT;
+					break;
+				}
+			}
+		}
 		mmap_read_unlock(mm);
 		if (!err && copy_to_user((u64 __user *)a.out + i, pa, k * sizeof(*pa)))
 			err = -EFAULT;
@@ -707,7 +742,8 @@ static long hc_ioctl_complete(struct xnu_hostcall_msg __user *ua)
 	smp_wmb();
 	WRITE_ONCE(s->state, HC_DONE);
 	spin_unlock(&hc_lock);
-	wake_up(&s->done_wait);
+	if (wq_has_sleeper(&s->done_wait))
+		wake_up(&s->done_wait);
 	return 0;
 }
 
