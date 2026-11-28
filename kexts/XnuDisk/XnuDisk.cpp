@@ -27,7 +27,7 @@ extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, u
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
-constexpr unsigned kBounceSlots = 16;        // concurrent bounce slots for parallel disk I/O across CPUs
+constexpr unsigned kBounceSlots = 32;        // concurrent bounce slots for parallel disk I/O across CPUs
 }
 
 class XnuDisk : public IOBlockStorageDevice {
@@ -87,14 +87,19 @@ bool XnuDisk::start(IOService *provider)
     fLock = IOLockAlloc();
     if (!fLock)
         return false;
+    bool bounceAligned = true;
     for (unsigned i = 0; i < kBounceSlots; i++) {
         fBounce[i] = (uint8_t *)IOMallocData(kBounce);
         if (!fBounce[i])
             break;
+        if (((uintptr_t)fBounce[i] & 4095u) != 0)
+            bounceAligned = false;
         ++fNumSlots;
     }
     if (fNumSlots == 0)
         return false;
+    if (!bounceAligned)
+        IOLog("XnuDisk: warning: bounce buffer not 4K-aligned\n");
     // ... or 4096, when the GPT header (LBA 1) is at byte 4096 and not at 512
     if (linux64_disk_rw(0, fBounce[0], 8, 4096) == 8 && !memcmp(fBounce[0], "EFI PART", 8) &&
         !(linux64_disk_rw(0, fBounce[0], 8, 512) == 8 && !memcmp(fBounce[0], "EFI PART", 8)))
@@ -102,22 +107,26 @@ bool XnuDisk::start(IOService *provider)
     fBlocks = bytes / fBlockSize;
     // an internal disk, as the Mac's own: APFS and the system treat the container on it as the boot disk's
     OSDictionary *protocol = OSDictionary::withCapacity(2);
-    OSDictionary *device = OSDictionary::withCapacity(2);
+    OSDictionary *device = OSDictionary::withCapacity(3);
     if (protocol && device) {
         OSString *virt = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
         OSString *internal = OSString::withCString(kIOPropertyInternalKey);
         OSString *product = OSString::withCString(fProduct);
         OSString *vendor = OSString::withCString(fVendor);
+        OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey);
         protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, virt);
         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
         device->setObject(kIOPropertyProductNameKey, product);
         device->setObject(kIOPropertyVendorNameKey, vendor);
+        if (medium)
+            device->setObject(kIOPropertyMediumTypeKey, medium);
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
         OSSafeReleaseNULL(virt);
         OSSafeReleaseNULL(internal);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(vendor);
+        OSSafeReleaseNULL(medium);
     }
     OSSafeReleaseNULL(protocol);
     OSSafeReleaseNULL(device);
@@ -137,7 +146,7 @@ bool XnuDisk::start(IOService *provider)
         release();
         registerService();
     }
-    IOLog("XnuDisk: %llu blocks of %llu bytes (%llu MB)\n", fBlocks, fBlockSize, bytes >> 20);
+    IOLog("XnuDisk: %llu blocks of %llu bytes (%llu MB, %u bounce slots)\n", fBlocks, fBlockSize, bytes >> 20, fNumSlots);
     return true;
 }
 

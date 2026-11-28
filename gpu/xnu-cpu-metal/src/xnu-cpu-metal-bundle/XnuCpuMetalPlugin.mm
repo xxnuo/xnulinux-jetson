@@ -323,7 +323,19 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     if (_fallbackAliased || _fallbackReadOnly || !_fallbackPtr || !_fallbackLen || !_handle || _contentsAccessed) return;
     void *dst = xm2v_buffer_contents(_handle);
     if (dst && dst != _fallbackPtr) {
-        memcpy(dst, _fallbackPtr, _fallbackLen);
+        mach_vm_size_t outSz = 0;
+        kern_return_t kr = mach_vm_read_overwrite(
+            mach_task_self(),
+            (mach_vm_address_t)_fallbackPtr,
+            (mach_vm_size_t)_fallbackLen,
+            (mach_vm_address_t)dst,
+            &outSz);
+        if (kr != KERN_SUCCESS || outSz != (mach_vm_size_t)_fallbackLen) {
+            // Caller unmapped or shrunk deallocator:nil backing memory; stop reading it to avoid SIGSEGV.
+            _fallbackPtr = nullptr;
+            _fallbackLen = 0;
+            return;
+        }
         gNoCopyCommitSyncCopies.fetch_add(1, std::memory_order_relaxed);
         gNoCopyCommitSyncBytes.fetch_add((uint64_t)_fallbackLen, std::memory_order_relaxed);
         xcmMaybeLogNoCopyStats();
@@ -2669,6 +2681,25 @@ static NSDictionary *xcmDev_noCopyStats(id, SEL) {
         @"maxNoDeallocLen": @(gNoCopyMaxNoDeallocLen.load(std::memory_order_relaxed)),
     };
 }
+static BOOL xcmTryRemapAlias(void *pointer, NSUInteger length, void *gpuPtr, kern_return_t *outKr, vm_prot_t *outProt) {
+    mach_vm_address_t target = (mach_vm_address_t)pointer;
+    vm_prot_t curProt = 0, maxProt = 0;
+    kern_return_t kr = mach_vm_remap(
+        mach_task_self(),
+        &target,
+        (mach_vm_size_t)length,
+        0,
+        VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+        mach_task_self(),
+        (mach_vm_address_t)gpuPtr,
+        FALSE,
+        &curProt,
+        &maxProt,
+        VM_INHERIT_NONE);
+    if (outKr) *outKr = kr;
+    if (outProt) *outProt = curProt;
+    return (kr == KERN_SUCCESS && target == (mach_vm_address_t)pointer && (curProt & VM_PROT_WRITE)) ? YES : NO;
+}
 static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length, MTLResourceOptions opts, void (^deallocator)(void *, NSUInteger)) {
     // Match real macOS Metal: NULL pointer or 0 length returns nil without invoking deallocator.
     if (!gXm2vDevice || !pointer || length == 0) return nil;
@@ -2677,16 +2708,49 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
         const char *e = getenv("XNU_CPU_METAL_FORCE_NOCOPY_FALLBACK");
         sForceNoCopyFallback = (e && e[0] && e[0] != '0') ? 1 : 0;
     }
+    size_t pageSz = (size_t)vm_page_size;
+    bool callerAligned = (pageSz > 0) &&
+                         (((uintptr_t)pointer & (pageSz - 1)) == 0) &&
+                         ((length & (pageSz - 1)) == 0);
+    bool triedAlias = false;
+    // When caller supplies a deallocator for page-aligned writable pages, try physical-page
+    // aliasing over direct coherent Vulkan memory first to avoid copied-host-pages degradation.
+    if (!sForceNoCopyFallback && deallocator && callerAligned && xcmRangeIsFullyWritable(pointer, length)) {
+        triedAlias = true;
+        Xm2vBuffer *ab = xm2v_buffer_new_page_aligned(gXm2vDevice, length, opts, pointer);
+        if (ab) {
+            void *gpuPtr = xm2v_buffer_contents(ab);
+            if (gpuPtr && (((uintptr_t)gpuPtr & (pageSz - 1)) == 0)) {
+                kern_return_t kr = KERN_SUCCESS;
+                vm_prot_t curProt = 0;
+                if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
+                    XcmBuffer *buf = [[XcmBuffer alloc] initWithHandle:ab device:self options:opts];
+                    if (buf) {
+                        buf->_fallbackPtr = pointer;
+                        buf->_fallbackLen = length;
+                        buf->_fallbackDeallocator = [deallocator copy];
+                        buf->_fallbackAliased = YES;
+                        xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
+                        uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (n == 1) {
+                            os_log_info(OS_LOG_DEFAULT,
+                                        "XnuCpuMetal: newBufferWithBytesNoCopy using mach_vm_remap physical-page aliasing (page=%zu)",
+                                        pageSz);
+                        }
+                        xcmMaybeLogNoCopyStats();
+                        return buf;
+                    }
+                }
+            }
+            xm2v_buffer_release(ab);
+        }
+    }
     void *ctx = (!sForceNoCopyFallback && deallocator) ? (__bridge_retained void *)[deallocator copy] : nullptr;
     Xm2vBuffer *b = sForceNoCopyFallback ? nullptr :
         xm2v_buffer_new_no_copy_dealloc(gXm2vDevice, pointer, length, opts,
                                         ctx ? xcmBufferDeallocCallback : nullptr, ctx);
     if (!b) {
         if (ctx) (void)(__bridge_transfer id)ctx;
-        size_t pageSz = (size_t)vm_page_size;
-        bool callerAligned = (pageSz > 0) &&
-                             (((uintptr_t)pointer & (pageSz - 1)) == 0) &&
-                             ((length & (pageSz - 1)) == 0);
         b = callerAligned
             ? xm2v_buffer_new_page_aligned(gXm2vDevice, length, opts, pointer)
             : xm2v_buffer_new(gXm2vDevice, length, opts, pointer);
@@ -2729,22 +2793,10 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
                             "XnuCpuMetal: NoCopy alias skipped (read-only mapping, count=%llu ptr=%p len=%lu)",
                             (unsigned long long)n, pointer, (unsigned long)length);
             }
-        } else {
-            mach_vm_address_t target = (mach_vm_address_t)pointer;
-            vm_prot_t curProt = 0, maxProt = 0;
-            kern_return_t kr = mach_vm_remap(
-                mach_task_self(),
-                &target,
-                (mach_vm_size_t)length,
-                0,
-                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                mach_task_self(),
-                (mach_vm_address_t)gpuPtr,
-                FALSE,
-                &curProt,
-                &maxProt,
-                VM_INHERIT_NONE);
-            if (kr == KERN_SUCCESS && target == (mach_vm_address_t)pointer && (curProt & VM_PROT_WRITE)) {
+        } else if (!triedAlias) {
+            kern_return_t kr = KERN_SUCCESS;
+            vm_prot_t curProt = 0;
+            if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
                 buf->_fallbackAliased = YES;
                 xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
                 uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3949,12 +4001,26 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         return false;
     };
     const char *envCache = getenv("XNU_CPU_METAL_CACHE_DIR");
+    auto tryStickyUidCache = [&](const char *root) -> bool {
+        if (mkdir(root, 01777) == 0) chmod(root, 01777);
+        char uidDir[512];
+        snprintf(uidDir, sizeof(uidDir), "%s/u%u", root, (unsigned)getuid());
+        return tryCacheDir(uidDir);
+    };
     if (!tryCacheDir(envCache)) {
         char darwinCache[512] = {};
-        bool ok = false;
-        if (confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCache, sizeof(darwinCache) - 32) > 0) {
+        bool ok = tryStickyUidCache("/Library/Caches/XnuCpuMetal");
+        if (!ok && confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCache, sizeof(darwinCache) - 32) > 0) {
             strlcat(darwinCache, "xnu-cpu-metal-m2v", sizeof(darwinCache));
             ok = tryCacheDir(darwinCache);
+        }
+        if (!ok) {
+            ok = tryStickyUidCache("/var/tmp/xnu-cpu-metal-cache");
+        }
+        if (!ok) {
+            char fallback[128];
+            snprintf(fallback, sizeof(fallback), "/var/tmp/xnu-cpu-metal-%u", (unsigned)getuid());
+            ok = tryCacheDir(fallback);
         }
         if (!ok && confstr(_CS_DARWIN_USER_TEMP_DIR, darwinCache, sizeof(darwinCache) - 32) > 0) {
             strlcat(darwinCache, "xnu-cpu-metal-m2v", sizeof(darwinCache));
@@ -3966,11 +4032,6 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
                 snprintf(darwinCache, sizeof(darwinCache), "%s/xnu-cpu-metal-%u", tmp.fileSystemRepresentation, (unsigned)getuid());
                 ok = tryCacheDir(darwinCache);
             }
-        }
-        if (!ok) {
-            char fallback[128];
-            snprintf(fallback, sizeof(fallback), "/var/tmp/xnu-cpu-metal-%u", (unsigned)getuid());
-            ok = tryCacheDir(fallback);
         }
         if (!ok) {
             char fallback[128];

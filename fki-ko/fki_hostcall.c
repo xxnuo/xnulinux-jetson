@@ -2,18 +2,20 @@
 /*
  * Host calls: a message channel from the foreign kernel to a Linux user process (a host service such as the DRM bridge,
  * gpu/xnu-drm/xnudrmd). The foreign kernel calls fki_hostcall() with a request; the service reads it from
- * /dev/xnu-hostcall, does the work with ordinary system calls and writes the reply back. fki only moves bytes: the
- * message format belongs to the two ends.
+ * /dev/xnu-hostcall (or dequeues/completes zero-copy in an mmap'd shared-memory slot pool), does the work with ordinary
+ * system calls and completes the call. fki only moves bytes: the message format belongs to the two ends.
  *
- * One call at a time. The calling foreign CPU is blocked in the call and deaf to the other foreign CPUs' interrupts, so
- * a call with no service to answer it fails at once (-ENODEV), not after HC_TIMEOUT: the other CPUs would time out
- * waiting on that one (an XNU panic). The service also asks fki to translate its own mappings into physical addresses
- * (XNU_HOSTCALL_XLATE), so the foreign kernel can map the same pages. Pages nothing else holds in place (shared memory,
- * not a driver's buffer) it pins first (XNU_HOSTCALL_PIN), until XNU_HOSTCALL_UNPIN or its close; a device mapping
- * (VM_IO, VM_PFNMAP) has no pages to pin and is refused with -EOPNOTSUPP.
+ * Up to HC_SLOTS (8) calls can be in flight concurrently: 6 normal 2 MiB slots for requests/replies <= 2 MiB and
+ * 2 large 24 MiB slots for larger requests or replies. The calling foreign CPU is blocked in the call and deaf to the
+ * other foreign CPUs' interrupts, so a call with no service to answer it fails at once (-ENODEV), not after HC_TIMEOUT:
+ * the other CPUs would time out waiting on that one (an XNU panic). The service also asks fki to translate its own
+ * mappings into physical addresses (XNU_HOSTCALL_XLATE), so the foreign kernel can map the same pages. Pages nothing
+ * else holds in place (shared memory, not a driver's buffer) it pins first (XNU_HOSTCALL_PIN), until XNU_HOSTCALL_UNPIN
+ * or its close; a device mapping (VM_IO, VM_PFNMAP) has no pages to pin and is refused with -EOPNOTSUPP.
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include <linux/atomic.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -30,8 +32,13 @@
 #include <linux/wait.h>
 
 /* Sized > XNUDRM_MAX_MSG + sizeof(xnudrm_hdr) so 4 GiB worst-case 4K-fragmented range replies (16 MiB + hdr) fit */
-#define HC_MAX (24UL << 20)		/* largest request or reply */
-#define HC_TIMEOUT (120 * HZ)		/* a service that does not answer: the call fails */
+#define HC_MAX		(24UL << 20)	/* largest request or reply */
+#define HC_SMALL_MAX	(2UL << 20)	/* normal slot size */
+#define HC_SMALL_SLOTS	6
+#define HC_LARGE_SLOTS	2
+#define HC_SLOTS	(HC_SMALL_SLOTS + HC_LARGE_SLOTS)
+#define HC_SHM_TOTAL	(HC_SMALL_SLOTS * HC_SMALL_MAX + HC_LARGE_SLOTS * HC_MAX)
+#define HC_TIMEOUT	(120 * HZ)	/* a service that does not answer: the call fails */
 
 struct xnu_hostcall_xlate {
 	__u64 va, len;			/* a range of the caller's address space, 4 KiB aligned */
@@ -44,63 +51,218 @@ struct xnu_hostcall_range {
 };
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
+
+struct xnu_hostcall_shm_info {
+	__u32 version;			/* 1 */
+	__u32 nslots;			/* 8 */
+	__u64 total_size;
+	__u64 slot_off[8];
+	__u64 slot_size[8];
+};
+struct xnu_hostcall_msg {
+	__u32 slot;
+	__u32 len;
+	__u64 seq;
+	__s64 result;
+};
+#define XNU_HOSTCALL_SHM_INFO _IOR('X', 4, struct xnu_hostcall_shm_info)
+#define XNU_HOSTCALL_DEQUEUE  _IOWR('X', 5, struct xnu_hostcall_msg)
+#define XNU_HOSTCALL_COMPLETE _IOW('X', 6, struct xnu_hostcall_msg)
+
 /* 4 GiB max single pin (1,048,576 4K pages -> 8 MiB kvmalloc_array in hc_pin) */
 #define HC_PIN_MAX ((4UL << 30) >> PAGE_SHIFT)
 
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
 struct hc_file { struct mutex lock; struct list_head pins; };
 
-static DECLARE_WAIT_QUEUE_HEAD(hc_req_wait);
-static DECLARE_WAIT_QUEUE_HEAD(hc_done_wait);
+enum {
+	HC_FREE = 0,
+	HC_PENDING = 1,
+	HC_INFLIGHT = 2,
+	HC_DONE = 3,
+	HC_RESERVED = 4,
+};
+
+struct hc_slot {
+	wait_queue_head_t done_wait;
+	void *buf;
+	unsigned long off;
+	unsigned long cap;
+	unsigned long len;
+	u64 seq;
+	int state;
+	long result;
+};
+
+static struct hc_slot hc_slots[HC_SLOTS];
+static void *hc_shm;
+static DEFINE_MUTEX(hc_shm_lock);
 static DEFINE_SPINLOCK(hc_lock);
-static void *hc_buf;			/* request, then reply */
-static unsigned long hc_len;
-static u64 hc_seq;			/* the call in flight (0: none) */
-static int hc_state;			/* 0 idle, 1 request waiting, 2 read by the service, 3 replied */
-static long hc_result;
+static DECLARE_WAIT_QUEUE_HEAD(hc_req_wait);
+static DECLARE_WAIT_QUEUE_HEAD(hc_slot_wait);
+static atomic_t hc_pending_cnt = ATOMIC_INIT(0);
+static u64 hc_seq_gen;
+static u64 hc_epoch;
+static int hc_rr;
 static int hc_open;			/* the service's opens of /dev/xnu-hostcall (0: no service, calls fail at once) */
 
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
-static DEFINE_MUTEX(hc_mutex);		/* one call at a time through the single slot (several CPUs may call) */
 static int hc_poll_us = 200;
 module_param(hc_poll_us, int, 0644);
+
+static int hc_ensure_shm(void)
+{
+	void *p;
+	unsigned long off = 0;
+	int i;
+
+	if (likely(smp_load_acquire(&hc_shm) != NULL))
+		return 0;
+
+	mutex_lock(&hc_shm_lock);
+	if (!hc_shm) {
+		p = vmalloc_user(HC_SHM_TOTAL);
+		if (!p) {
+			mutex_unlock(&hc_shm_lock);
+			return -ENOMEM;
+		}
+		for (i = 0; i < HC_SLOTS; i++) {
+			unsigned long cap = i < HC_SMALL_SLOTS ? HC_SMALL_MAX : HC_MAX;
+
+			hc_slots[i].buf = (char *)p + off;
+			hc_slots[i].off = off;
+			hc_slots[i].cap = cap;
+			off += cap;
+		}
+		smp_store_release(&hc_shm, p);
+	}
+	mutex_unlock(&hc_shm_lock);
+	return 0;
+}
+
+static int hc_try_acquire_slot(int s_lo, int s_hi, int *slot_out, u64 *epoch_out)
+{
+	int i, ret = -EBUSY;
+
+	spin_lock(&hc_lock);
+	if (!hc_open) {
+		ret = -ENODEV;
+	} else {
+		for (i = s_lo; i < s_hi; i++) {
+			if (hc_slots[i].state == HC_FREE) {
+				hc_slots[i].state = HC_RESERVED;
+				*slot_out = i;
+				*epoch_out = hc_epoch;
+				ret = 0;
+				break;
+			}
+		}
+	}
+	spin_unlock(&hc_lock);
+	return ret;
+}
+
+static bool hc_slot_avail_or_closed(int s_lo, int s_hi)
+{
+	int i;
+	bool ready = false;
+
+	spin_lock(&hc_lock);
+	if (!hc_open) {
+		ready = true;
+	} else {
+		for (i = s_lo; i < s_hi; i++) {
+			if (hc_slots[i].state == HC_FREE) {
+				ready = true;
+				break;
+			}
+		}
+	}
+	spin_unlock(&hc_lock);
+	return ready;
+}
+
+static int hc_acquire_slot(int s_lo, int s_hi, int *slot_out, u64 *epoch_out)
+{
+	unsigned long deadline = jiffies + HC_TIMEOUT;
+
+	for (;;) {
+		int err = hc_try_acquire_slot(s_lo, s_hi, slot_out, epoch_out);
+		long rem;
+
+		if (err != -EBUSY)
+			return err;
+		rem = (long)(deadline - jiffies);
+		if (rem <= 0)
+			return -ETIMEDOUT;
+		if (!wait_event_timeout(hc_slot_wait, hc_slot_avail_or_closed(s_lo, s_hi), (unsigned long)rem)) {
+			err = hc_try_acquire_slot(s_lo, s_hi, slot_out, epoch_out);
+			return err == -EBUSY ? -ETIMEDOUT : err;
+		}
+	}
+}
 
 static void hc_call_body(void *p)
 {
 	struct hc_call *c = p;
-	static u64 seq;
+	struct hc_slot *s;
+	u64 epoch = 0;
+	unsigned long rlen;
+	int idx = -1, s_lo, s_hi;
+	bool small;
 	long r;
 
 	local_irq_enable();
 	preempt_enable();
-	mutex_lock(&hc_mutex);
-	if (!hc_buf)
-		hc_buf = kvmalloc(HC_MAX, GFP_KERNEL);
-	if (!hc_buf || c->len > HC_MAX) {
-		r = hc_buf ? -EMSGSIZE : -ENOMEM;
-		goto out;
+
+	if (c->len > HC_MAX) {
+		r = -EMSGSIZE;
+		goto out_no_slot;
 	}
-	preempt_disable(); local_irq_disable();
-	memcpy(hc_buf, c->req, c->len);		/* the foreign kernel's memory: read with interrupts off */
-	local_irq_enable(); preempt_enable();
+	if (hc_ensure_shm()) {
+		r = -ENOMEM;
+		goto out_no_slot;
+	}
+
+	small = (c->len <= HC_SMALL_MAX && c->max <= HC_SMALL_MAX);
+	s_lo = small ? 0 : HC_SMALL_SLOTS;
+	s_hi = small ? HC_SMALL_SLOTS : HC_SLOTS;
+
+	r = hc_acquire_slot(s_lo, s_hi, &idx, &epoch);
+	if (r)
+		goto out_no_slot;
+	s = &hc_slots[idx];
+
+	preempt_disable();
+	local_irq_disable();
+	memcpy(s->buf, c->req, c->len);		/* the foreign kernel's memory: read with interrupts off */
+	local_irq_enable();
+	preempt_enable();
+
 	spin_lock(&hc_lock);
-	if (!hc_open) {
+	if (!hc_open || epoch != hc_epoch) {
+		s->state = HC_FREE;
 		spin_unlock(&hc_lock);
+		wake_up_all(&hc_slot_wait);
 		r = -ENODEV;
-		goto out;
+		goto out_no_slot;
 	}
-	hc_len = c->len;
-	hc_seq = ++seq;
-	hc_state = 1;
+	s->len = c->len;
+	s->seq = ++hc_seq_gen;
+	s->result = 0;
+	smp_wmb();
+	WRITE_ONCE(s->state, HC_PENDING);
+	atomic_inc(&hc_pending_cnt);
 	spin_unlock(&hc_lock);
 	wake_up_interruptible(&hc_req_wait);
+
 	{
 		int poll_us = READ_ONCE(hc_poll_us);
 
-		if (poll_us > 0 && !(READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open))) {
+		if (poll_us > 0 && READ_ONCE(s->state) != HC_DONE && READ_ONCE(hc_open)) {
 			u64 deadline = ktime_get_ns() + (u64)poll_us * 1000ULL;
 
-			while (!(READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open))) {
+			while (READ_ONCE(s->state) != HC_DONE && READ_ONCE(hc_open)) {
 				if (need_resched() || ktime_get_ns() >= deadline)
 					break;
 				cpu_relax();
@@ -108,29 +270,43 @@ static void hc_call_body(void *p)
 		}
 	}
 	/* until the reply, or the service closing its device with the call unanswered */
-	if (READ_ONCE(hc_state) != 3 && READ_ONCE(hc_open))
-		wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	if (READ_ONCE(s->state) != HC_DONE && READ_ONCE(hc_open))
+		wait_event_timeout(s->done_wait, READ_ONCE(s->state) == HC_DONE || !READ_ONCE(hc_open), HC_TIMEOUT);
+
 	spin_lock(&hc_lock);
-	if (hc_state != 3) {
+	if (s->state != HC_DONE) {
 		r = hc_open ? -ETIMEDOUT : -ENODEV;
-		hc_state = 0; hc_seq = 0;
+		if (s->state == HC_PENDING)
+			atomic_dec(&hc_pending_cnt);
+		s->state = HC_FREE;
+		s->seq = 0;
 		spin_unlock(&hc_lock);
-		goto out;
+		wake_up_all(&hc_slot_wait);
+		goto out_no_slot;
 	}
+	smp_rmb();
+	r = s->result;
+	rlen = s->len;
 	spin_unlock(&hc_lock);
-	r = hc_result;
+
 	if (r >= 0) {
-		unsigned long n = min_t(unsigned long, hc_len, c->max);
-		preempt_disable(); local_irq_disable();
-		memcpy(c->reply, hc_buf, n);
-		local_irq_enable(); preempt_enable();
-		r = hc_len > c->max ? -EMSGSIZE : (long)n;
+		unsigned long n = min_t(unsigned long, rlen, c->max);
+
+		preempt_disable();
+		local_irq_disable();
+		memcpy(c->reply, s->buf, n);
+		local_irq_enable();
+		preempt_enable();
+		r = rlen > c->max ? -EMSGSIZE : (long)n;
 	}
+
 	spin_lock(&hc_lock);
-	hc_state = 0; hc_seq = 0;
+	s->state = HC_FREE;
+	s->seq = 0;
 	spin_unlock(&hc_lock);
-out:
-	mutex_unlock(&hc_mutex);
+	wake_up_all(&hc_slot_wait);
+
+out_no_slot:
 	preempt_disable();
 	local_irq_disable();
 	c->result = r;
@@ -149,64 +325,131 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
 }
 EXPORT_SYMBOL(fki_hostcall);
 
-/* The service: read() the next request, prefixed with its 8-byte sequence number. */
-static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
+static int hc_dequeue_slot(struct file *f, int *slot_out, u64 *seq_out, unsigned long *len_out,
+			   size_t max_payload, bool check_max)
 {
-	u64 seq;
-	int err;
+	int err, i;
 
-	{
+	for (;;) {
 		int poll_us = READ_ONCE(hc_poll_us);
 
-		if (poll_us > 0 && READ_ONCE(hc_state) != 1) {
+		if (poll_us > 0 && atomic_read(&hc_pending_cnt) == 0 && !(f->f_flags & O_NONBLOCK)) {
 			u64 deadline = ktime_get_ns() + (u64)poll_us * 1000ULL;
 
-			while (READ_ONCE(hc_state) != 1) {
+			while (atomic_read(&hc_pending_cnt) == 0) {
 				if (signal_pending(current) || need_resched() || ktime_get_ns() >= deadline)
 					break;
 				cpu_relax();
 			}
 		}
-	}
-	err = wait_event_interruptible(hc_req_wait, READ_ONCE(hc_state) == 1);
-	if (err)
-		return err;
-	spin_lock(&hc_lock);
-	if (hc_state != 1) {
+
+		if (atomic_read(&hc_pending_cnt) == 0) {
+			if (f->f_flags & O_NONBLOCK)
+				return -EAGAIN;
+			err = wait_event_interruptible(hc_req_wait, atomic_read(&hc_pending_cnt) > 0);
+			if (err)
+				return err;
+		}
+
+		spin_lock(&hc_lock);
+		for (i = 0; i < HC_SLOTS; i++) {
+			int idx = (hc_rr + i) % HC_SLOTS;
+			struct hc_slot *s = &hc_slots[idx];
+
+			if (s->state != HC_PENDING)
+				continue;
+			if (check_max && s->len > max_payload) {
+				spin_unlock(&hc_lock);
+				return -EMSGSIZE;
+			}
+			s->state = HC_INFLIGHT;
+			atomic_dec(&hc_pending_cnt);
+			hc_rr = (idx + 1) % HC_SLOTS;
+			*slot_out = idx;
+			*seq_out = s->seq;
+			*len_out = s->len;
+			spin_unlock(&hc_lock);
+			return 0;
+		}
 		spin_unlock(&hc_lock);
-		return -EAGAIN;
+		if (f->f_flags & O_NONBLOCK)
+			return -EAGAIN;
 	}
-	hc_state = 2;
-	seq = hc_seq;
-	spin_unlock(&hc_lock);
-	if (n < 8 + hc_len)
-		return -EMSGSIZE;
-	if (copy_to_user(buf, &seq, 8) || copy_to_user(buf + 8, hc_buf, hc_len))
-		return -EFAULT;
-	return 8 + hc_len;
 }
 
-/* The service: write() the reply, prefixed with the request's sequence number. */
+static void hc_requeue_slot(int idx, u64 seq)
+{
+	spin_lock(&hc_lock);
+	if (hc_slots[idx].state == HC_INFLIGHT && hc_slots[idx].seq == seq) {
+		hc_slots[idx].state = HC_PENDING;
+		atomic_inc(&hc_pending_cnt);
+		spin_unlock(&hc_lock);
+		wake_up_interruptible(&hc_req_wait);
+		return;
+	}
+	spin_unlock(&hc_lock);
+}
+
+/* The service: read() the next request, prefixed with its 8-byte sequence+slot header. */
+static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
+{
+	u64 seq, hdr;
+	unsigned long slen;
+	int idx, err;
+
+	if (n < 8)
+		return -EINVAL;
+	err = hc_dequeue_slot(f, &idx, &seq, &slen, n - 8, true);
+	if (err)
+		return err;
+	hdr = (seq << 4) | (u64)idx;
+	if (copy_to_user(buf, &hdr, 8) || copy_to_user(buf + 8, hc_slots[idx].buf, slen)) {
+		hc_requeue_slot(idx, seq);
+		return -EFAULT;
+	}
+	return 8 + slen;
+}
+
+/* The service: write() the reply, prefixed with the request's sequence+slot header. */
 static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t *off)
 {
-	u64 seq;
+	u64 hdr, seq;
+	u32 idx;
+	struct hc_slot *s;
 
-	if (n < 8 || n - 8 > HC_MAX)
+	if (n < 8)
 		return -EINVAL;
-	if (copy_from_user(&seq, buf, 8))
+	if (copy_from_user(&hdr, buf, 8))
 		return -EFAULT;
+	idx = (u32)(hdr & 0xf);
+	seq = hdr >> 4;
+	if (idx >= HC_SLOTS)
+		return -EINVAL;
+	s = &hc_slots[idx];
+	if (n - 8 > s->cap)
+		return -EMSGSIZE;
+
 	spin_lock(&hc_lock);
-	if (hc_state != 2 || seq != hc_seq) {
+	if (s->state != HC_INFLIGHT || s->seq != seq) {
 		spin_unlock(&hc_lock);
 		return -ESTALE;		/* the call timed out meanwhile */
 	}
 	spin_unlock(&hc_lock);
-	if (copy_from_user(hc_buf, buf + 8, n - 8))
+
+	if (copy_from_user(s->buf, buf + 8, n - 8))
 		return -EFAULT;
-	hc_len = n - 8;
-	hc_result = 0;
-	WRITE_ONCE(hc_state, 3);
-	wake_up(&hc_done_wait);
+
+	spin_lock(&hc_lock);
+	if (s->state != HC_INFLIGHT || s->seq != seq) {
+		spin_unlock(&hc_lock);
+		return -ESTALE;
+	}
+	s->len = n - 8;
+	s->result = 0;
+	smp_wmb();
+	WRITE_ONCE(s->state, HC_DONE);
+	spin_unlock(&hc_lock);
+	wake_up(&s->done_wait);
 	return n;
 }
 
@@ -348,13 +591,104 @@ static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_ran
 	return 0;
 }
 
+static long hc_shm_info(struct xnu_hostcall_shm_info __user *ua)
+{
+	struct xnu_hostcall_shm_info info = {
+		.version = 1,
+		.nslots = HC_SLOTS,
+		.total_size = HC_SHM_TOTAL,
+	};
+	int i, err;
+
+	err = hc_ensure_shm();
+	if (err)
+		return err;
+	for (i = 0; i < HC_SLOTS; i++) {
+		info.slot_off[i] = hc_slots[i].off;
+		info.slot_size[i] = hc_slots[i].cap;
+	}
+	if (copy_to_user(ua, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+static long hc_ioctl_dequeue(struct file *f, struct xnu_hostcall_msg __user *ua)
+{
+	struct xnu_hostcall_msg msg = { 0 };
+	unsigned long slen;
+	u64 seq;
+	int idx, err;
+
+	err = hc_ensure_shm();
+	if (err)
+		return err;
+	err = hc_dequeue_slot(f, &idx, &seq, &slen, 0, false);
+	if (err)
+		return err;
+	msg.slot = (u32)idx;
+	msg.len = (u32)slen;
+	msg.seq = seq;
+	if (copy_to_user(ua, &msg, sizeof(msg))) {
+		hc_requeue_slot(idx, seq);
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static long hc_ioctl_complete(struct xnu_hostcall_msg __user *ua)
+{
+	struct xnu_hostcall_msg msg;
+	struct hc_slot *s;
+
+	if (copy_from_user(&msg, ua, sizeof(msg)))
+		return -EFAULT;
+	if (msg.slot >= HC_SLOTS)
+		return -EINVAL;
+	s = &hc_slots[msg.slot];
+	if (msg.len > s->cap)
+		return -EMSGSIZE;
+
+	spin_lock(&hc_lock);
+	if (s->state != HC_INFLIGHT || s->seq != msg.seq) {
+		spin_unlock(&hc_lock);
+		return -ESTALE;
+	}
+	s->len = msg.len;
+	s->result = (long)msg.result;
+	smp_wmb();
+	WRITE_ONCE(s->state, HC_DONE);
+	spin_unlock(&hc_lock);
+	wake_up(&s->done_wait);
+	return 0;
+}
+
 static long hc_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	if (cmd == XNU_HOSTCALL_XLATE)
 		return hc_xlate((struct xnu_hostcall_xlate __user *)arg);
 	if (cmd == XNU_HOSTCALL_PIN || cmd == XNU_HOSTCALL_UNPIN)
 		return hc_pin(f->private_data, cmd, (struct xnu_hostcall_range __user *)arg);
+	if (cmd == XNU_HOSTCALL_SHM_INFO)
+		return hc_shm_info((struct xnu_hostcall_shm_info __user *)arg);
+	if (cmd == XNU_HOSTCALL_DEQUEUE)
+		return hc_ioctl_dequeue(f, (struct xnu_hostcall_msg __user *)arg);
+	if (cmd == XNU_HOSTCALL_COMPLETE)
+		return hc_ioctl_complete((struct xnu_hostcall_msg __user *)arg);
 	return -ENOTTY;
+}
+
+static int hc_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	int err = hc_ensure_shm();
+
+	if (err)
+		return err;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_set(vma, VM_DONTDUMP | VM_DONTEXPAND);
+#else
+	vma->vm_flags |= VM_DONTDUMP | VM_DONTEXPAND;
+#endif
+	return remap_vmalloc_range(vma, hc_shm, vma->vm_pgoff);
 }
 
 static int hc_dev_open(struct inode *i, struct file *f)
@@ -376,14 +710,38 @@ static int hc_dev_release(struct inode *i, struct file *f)
 {
 	struct hc_file *hf = f->private_data;
 	struct hc_pin *p, *next;
+	bool closed;
+	int s;
 
 	list_for_each_entry_safe(p, next, &hf->pins, link)
 		hc_pin_free(p);
 	kfree(hf);
 	spin_lock(&hc_lock);
 	hc_open--;
+	closed = (hc_open == 0);
+	if (closed) {
+		hc_epoch++;
+		for (s = 0; s < HC_SLOTS; s++) {
+			if (hc_slots[s].state == HC_PENDING) {
+				atomic_dec(&hc_pending_cnt);
+				hc_slots[s].result = -ENODEV;
+				hc_slots[s].len = 0;
+				smp_wmb();
+				WRITE_ONCE(hc_slots[s].state, HC_DONE);
+			} else if (hc_slots[s].state == HC_INFLIGHT) {
+				hc_slots[s].result = -ENODEV;
+				hc_slots[s].len = 0;
+				smp_wmb();
+				WRITE_ONCE(hc_slots[s].state, HC_DONE);
+			}
+		}
+	}
 	spin_unlock(&hc_lock);
-	wake_up(&hc_done_wait);		/* a call waiting on this service fails now */
+	if (closed) {
+		wake_up_all(&hc_slot_wait);
+		for (s = 0; s < HC_SLOTS; s++)
+			wake_up(&hc_slots[s].done_wait);	/* calls waiting on this service fail now */
+	}
 	return 0;
 }
 
@@ -394,6 +752,7 @@ static const struct file_operations hc_fops = {
 	.read = hc_read,
 	.write = hc_write,
 	.unlocked_ioctl = hc_ioctl,
+	.mmap = hc_mmap,
 	.llseek = noop_llseek,
 };
 
@@ -406,12 +765,24 @@ static struct miscdevice hc_dev = {
 
 int fki_hostcall_init(void)
 {
+	unsigned long off = 0;
+	int i;
+
+	for (i = 0; i < HC_SLOTS; i++) {
+		unsigned long cap = i < HC_SMALL_SLOTS ? HC_SMALL_MAX : HC_MAX;
+
+		init_waitqueue_head(&hc_slots[i].done_wait);
+		hc_slots[i].off = off;
+		hc_slots[i].cap = cap;
+		hc_slots[i].state = HC_FREE;
+		off += cap;
+	}
 	return misc_register(&hc_dev);
 }
 
 void fki_hostcall_exit(void)
 {
 	misc_deregister(&hc_dev);
-	kvfree(hc_buf);
-	hc_buf = NULL;
+	vfree(hc_shm);
+	hc_shm = NULL;
 }
