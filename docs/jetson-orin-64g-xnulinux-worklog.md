@@ -296,3 +296,56 @@ fki: xnu: no L1 table for the top window
     - VHE EL2 正常加载 `fki.ko`，日志确认 `O_DIRECT zero-copy I/O active`、`/dev/xnu-fb registered`、`xnudrmd`/`xnu-display`/`xnu-selkies` 均 `active`；
     - 宿主性能与一致性：`xnu-sdl-viewer` CPU **`6.1%–7.0%`**，`XnuDisplay` 平均等帧像素耗时 **`1.86–1.98 ms`**（0 丢帧），`memcheck 2 10` 通过（**`2 GB, 64 rounds, 0 words changed`**），Selkies `https://192.168.1.198:8080/` 返回 `HTTP/1.1 200 OK`；
     - 客体内实测：`64.09 GB`、`hw.ncpu: 12`、`Virtio-GPU Venus (NVIDIA Thor)` + `Metal 2`、`Xnu*` 驱动全数挂接，`ping 192.168.77.1` 耗时 `7.715 ms`（0% 丢包）。
+
+---
+
+## 16. 全栈性能优化、Thor NVENC 4:4:4 与双机实测前后对比（2026-11-29）
+
+在 `orin` 分支 `0644425` 基线上按内核 I/O、GPU/DRM、显示/Selkies 与运维体验四个方向并行实施 11 个提交（`252509f`..`e248d70`），并在 Orin（`gpu`，`LazyCat AI Pod X3`）与 Thor（`thor1-2`，`LazyCat AI Pod X5 T5000`）双机上完成统一 `kc.bin`、宿主机模块/守护进程及通用 `arm64`/`arm64e` Metal/Venus 客体组件重编与实机前后对比验证：
+
+### 16.1 四大方向核心改动
+- **内核 / 网络 / 磁盘 / Hostcall（提交 `252509f`、`bcc6bee`）**：
+  - 宿主机 [fki_common.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_common.c)、[fki_hostcall.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_hostcall.c)、[xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c)、[linux64_abi.h](file:///home/xxnuo/projects/xnulinux/xnu-patches/include/linux64_abi.h)：网络 RX/TX 批量与事件驱动收发、零拷贝磁盘 scatter-gather（`DISK_RW_SG`）与 `UNMAP/DISCARD`（`DISK_DISCARD`）、hostcall 热路径精简，以及 `quiet_line` 过滤 APFS/AMFI/AppleKeyStore 刷屏日志。
+  - 客体侧 [0024-linux64-net-disk-opt.patch](file:///home/xxnuo/projects/xnulinux/xnu-patches/0024-linux64-net-disk-opt.patch)、[XnuEthernet.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuEthernet/XnuEthernet.cpp)、[XnuDisk.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisk/XnuDisk.cpp)、[XnuInput.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuInput/XnuInput.cpp)：事件驱动 `XnuEthernet` RX/批量 TX、零拷贝 `XnuDisk` SG/UNMAP 及 `XnuInput` 缓冲复用。
+- **GPU / DRM / Venus / Metal（提交 `6cb0ad9`、`8189f8b`）**：
+  - 宿主机 [xnudrmd.c](file:///home/xxnuo/projects/xnulinux/gpu/xnu-drm/xnudrmd.c)、[xnudrmd_virgl.c](file:///home/xxnuo/projects/xnulinux/gpu/xnu-drm/xnudrmd_virgl.c)：事件驱动围栏 `ppoll`（替代轮询）、O(1) 句柄表、零拷贝 map/submit 热路径（`shm, 8 slots, 8 workers`）。
+  - 客体侧 [XnuDrm.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDrm/XnuDrm.cpp)、[xnudrm.c](file:///home/xxnuo/projects/xnulinux/gpu/xnu-drm/darwin/xnudrm.c)、[XnuCpuMetalPlugin.mm](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm)：多槽位并发 `XnuDrm`、`libxnudrm` O(1) 映射表及 Metal IOSurface/NoCopy 快速路径；在 `tm` 上重编通用 `arm64`+`arm64e` `XnuCpuMetal.bundle` 与 `libvulkan_virtio.dylib` 并原子部署至双机 `/Library/GPUBundles/XnuCpuMetal.bundle/`（原文件备份于 `/var/tmp/metal-pre-opt/`）。
+- **显示与 Selkies 远程桌面（提交 `a154526`、`d03b2d2`、`a5ec162`、`d1a1200`、`e248d70`）**：
+  - [XnuDisplay.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisplay/XnuDisplay.cpp)：消除 `swap layers` 日志刷屏与冗余整帧刷新；采用 8.6 KiB L1D 常驻每行 4 路整数哈希（`fRowHash`）实现脏行 BGRA 写入，彻底避免写合并（WC）`fScanout` 回读退化。
+  - [xnu-sdl-viewer.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c)、[xnu-display.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-display.sh)：事件驱动唤醒、多段脏矩形局部上传、修复 SDL 屏保抑制导致的 30 秒 `gjs` 报错及 macOS 键鼠优化。
+  - [xnu-selkies.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-selkies.sh)、[xnu-thor-nvenc-shim.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-thor-nvenc-shim.c)、[dmabuf-scanout-probe.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/dmabuf-scanout-probe.c)：解锁 Thor Blackwell 硬件 NVENC 4:4:4 + 零拷贝 DRI3（`renderD129`），并将 Orin Tegra V4L2 清晰度调优至 35 Mbps / QP 8–20。
+- **运维、网络入口与客体空闲 CPU 治理（提交 `0406426`、`330aac0`）**：
+  - [vm-net-up.sh](file:///home/xxnuo/projects/xnulinux/scripts/vm-net-up.sh)、[xnulinux-boot.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnulinux-boot.sh)、[xnu-stack.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnu-stack.sh)、[xnu-tune-host.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnu-tune-host.sh)、[install-service.sh](file:///home/xxnuo/projects/xnulinux/scripts/install-service.sh)：固定客体静态 IP `192.168.77.2`、宿主机 SSH `:2222` 端口转发、锁频与启动路径加固及统一运维入口。
+  - [macos-dev-tune.sh](file:///home/xxnuo/projects/xnulinux/scripts/macos-dev-tune.sh)、[enable-audio.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-audio/enable-audio.sh)、[xnu-audio-recv.py](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-audio/xnu-audio-recv.py)、[xnu-clip-sync.py](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-clip-sync.py)、[xnu-share.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-share.sh)：保留 `bluetoothd` 并设置 `bt-transport-override=10`，根治 Orin 客体 `launchd`+`coreaudiod` 空闲自旋，并提升音频、剪贴板同步与共享目录容错性。
+
+### 16.2 全量单测与双机实测对比（BEFORE `0644425` vs AFTER `e248d70`）
+- **本地全量单测（100% 通过）**：`xnu-ko/test/run.sh` **63/63**、`tests/scripts/run.sh` **11/11** 套件（141 项）、`gpu/xnu-drm/test/run.sh` **24/24**、`tests/apple-kc` **11/11**、`tests/free-kc` **5/5**、`tests/kclink` **145/145**、`tests/tools` **15/15**。
+- **双机专项校验（全部通过）**：`tests/xnu-patches/hostcall-fp.sh` **9/9**、`make -C gpu/xnu-drm test-virgl` **16/16**（100 次事件驱动围栏 RTT：Orin **9.7 us**、Thor **4.6 us**，基线 ~62 us）；128 MiB `DIO_SHA256_OK` 一致性校验双机通过（`disk_sg_hits` 135k–142k Orin / 108k Thor，零拷贝 SG 命中率 **99.99%**）；统一 `kc.bin` 原始镜像已备份为 `/lib/firmware/xnu/kc.bin.pre-opt`，全程仅操作 `mac-work.img`（`mac.img` 与 `/boot/extlinux/extlinux.conf` 未改动）。
+
+| 指标 | Orin BEFORE (`0644425`) | Orin AFTER (`e248d70`) | Thor BEFORE (`0644425`) | Thor AFTER (`e248d70`) |
+|---|---|---|---|---|
+| 客体 IP / 宿主机 SSH `:2222` | `192.168.77.26` (DHCP) / 关闭 | **`192.168.77.2`** (静态) / **开放** | `192.168.77.6` (DHCP) / 关闭 | **`192.168.77.2`** (静态) / **开放** |
+| 网络 客体→宿主 `ping -c 10` (avg / p99) | 1.150 / 1.521 ms | **0.301 / 0.314 ms (-74% / -79%)** | 0.828 / 1.348 ms | **0.171 / 0.194 ms (-79% / -86%)** |
+| 网络 宿主→客体 `ping` (avg / max) | 1.208 / 4.236 ms | **0.164 / 0.396 ms (-86% / -91%)** | 1.928 / 11.539 ms | **0.093 / 0.108 ms (-95% / -99%)** |
+| 网络 TCP 64 MiB DL / UL (`curl`) | 318.5 / 160.1 MB/s | **588.5–643.3 (+102%)** / 111.7–163.4 MB/s | 386.7 / 200.8 MB/s | **905.9–909.5 (+135%)** / 194.3–218.0 MB/s |
+| CPU int 全核 (`darwin-bench`) | 49.28 GOPS (7.19x) | **61.30 GOPS (8.95x, +24%)** | 109.63 GOPS (11.75x) | 100.53–108.85 GOPS (11.6x) |
+| CPU fp64 全核 (`darwin-bench`) | 63.88 GFLOP/s (7.28x) | **75.95–78.48 GFLOP/s (+23%)** | 115.66 GFLOP/s (11.14x) | **118.46–123.38 GFLOP/s (+7%)** |
+| RAM memcpy 全核 (`darwin-bench`) | 28.73 GB/s | **31.56 GB/s (+9.8%)** | 55.63 GB/s | **55.94–67.12 GB/s** |
+| 磁盘 `F_NOCACHE` seqW / seqR | 1162.3 / 1239.3 MB/s | **1867.3 (+61%)** / **1702.0 (+37%)** MB/s | 2211.5 / 1812.2 MB/s | **2946.9 (+33%)** / **3405.6 (+88%)** MB/s |
+| 磁盘 `F_NOCACHE` 4K randR / randW | 8,317 / 4,883 IOPS | **8,521–8,743** / **5,099–5,283 IOPS (+8%)** | 9,875 / 7,574 IOPS | **10,979–15,802 (+11–60%)** / **10,840 (+43%)** IOPS |
+| 磁盘小文件 500x4K 总耗时 | 291.1 ms | **274.2–290.3 ms** | 123.1 ms | 125.1–131.9 ms |
+| 磁盘 `fsync` / `F_FULLFSYNC` p50 | 0.106 / 1.170 ms | **0.104 / 1.136 ms** | 0.038 / 0.443 ms | **0.035 / 0.428 ms** |
+| 开发 `fork+exec` 200x mean | 10.646 ms | **9.911 ms (-6.9%)** | 5.491 ms | **5.301 ms (-3.5%)** |
+| 开发 `pipe` RTT 5000x mean | 25.88 us | **19.90 us (-23%)** | 11.93 us | 11.67–12.55 us |
+| 显示 `XnuDisplay` copy mean/max | 868 / 1026 us (~588/min) | **731 / 835 us (-16%, 79/min = -87%, 8.9% 脏行)** | 393 / 450 us (~588/min) | **376 / 475 us (-4.3%, 80/min = -86%, 6.8% 脏行)** |
+| 显示 `XnuDisplay` pixel wait mean | 3084–3265 us | 3411 us (0 迟帧) | 1831–1942 us | 2097 us (0 迟帧) |
+| 宿主机空闲 CPU (`xnu-cpu` 合计 / 系统 id) | ~305% / 71.7% id | **~7% (-98%) / 97.8% id** | ~8% / 98.7% id | **~5% / 98.9% id** |
+| 显示进程 CPU (`viewer` / `Xorg` / `gjs`) | 8.9% / 7.9% / 每 30s 报错 | **6.9% / 0–8.9% / 0 次** | 3.0% / 0% / 每 30s 报错 | **3.0% / 0% / 0 次** |
+| Selkies 编码后端与 HTTPS `:8080` | Tegra V4L2 25M / 200 OK | **Tegra V4L2 35M QP8–20 / 200 OK** | 单线程 CPU x264 / 200 OK | **Blackwell NVENC 4:4:4 DRI3 (`renderD129`) / 200 OK** |
+| 启动 `dmesg` 刷屏 (`swap`/`AKS`/`AMFI`/`keybag`) | 5916 / 1110 / 911 / 109 | **0 / 2 / 99 / 0 (-98.7%)** | 2296 / 2531 / 2833 / 325 | **0 / 2 / 97 / 0 (-98.8%)** |
+| GPU `xnudrmd` `test-virgl` 围栏 RTT | ~62 us (轮询) | **9.7 us (事件驱动 ppoll)** | ~62 us (轮询) | **4.6 us (事件驱动 ppoll)** |
+| GPU Metal `mt` (100f) / `getBytes` | 0.221 ms/f / 1.9 ms | 0.220–0.355 ms/f / 2.6 ms | 0.088 ms/f / 1.1 ms | 0.098–0.167 ms/f / 1.8–1.9 ms |
+| GPU Metal `t2` (500f x 100 draws) | 0.192 ms/f | **0.191 ms/f** | 0.133 ms/f | **0.134–0.137 ms/f** |
+| 硬件身份 (`SPHardwareDataType`) | `LazyCat AI Pod X3` | `LazyCat AI Pod X3` (32.09 GB) | `LazyCat AI Pod X5 T5000` | `LazyCat AI Pod X5 T5000` (64.09 GB) |
+
+- **运维说明**：原厂 `6.8.12-1021-tegra` 未开启 `CONFIG_MODULE_SRCVERSION_ALL`，原地替换 `fki.ko` 前需先 `rmmod fki` 再执行 `xnulinux-boot.sh`。
