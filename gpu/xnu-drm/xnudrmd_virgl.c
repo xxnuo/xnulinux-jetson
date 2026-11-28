@@ -32,6 +32,8 @@
  */
 static pthread_mutex_t vg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vg_cond = PTHREAD_COND_INITIALIZER;
+static int probe_dmabuf;
+static uint32_t probe_dmabuf_count;
 static uint8_t clients[VG_CLIENTS];	/* 0 free, 1 open, 2 with a context (its id is the client's), 3 closing */
 static struct res {
 	uint32_t client;
@@ -71,9 +73,12 @@ static struct virgl_renderer_callbacks cbs = {
 
 int vg_init(void)
 {
+	const char *pd = getenv("XNUDRMD_PROBE_DMABUF");
 	int r = virgl_renderer_init(&cbs, VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL, &cbs);
 	uint32_t ver = 0, size = 0;
 
+	probe_dmabuf = (pd && pd[0] && strcmp(pd, "0") != 0);
+	probe_dmabuf_count = 0;
 	if (r) { fprintf(stderr, "xnudrmd: virgl_renderer_init: %d\n", r); return -1; }
 	virgl_renderer_get_cap_set(CAPSET_VENUS, &ver, &size);
 	if (!size) { fprintf(stderr, "xnudrmd: virglrenderer has no Venus capset\n"); return -1; }
@@ -200,6 +205,16 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		virgl_renderer_ctx_attach_resource(c, id);
 		res[id] = (struct res){ .client = c, .blob_mem = a->blob_mem, .size = a->size };
 		a->bo_handle = a->res_handle = id;
+		if (probe_dmabuf && probe_dmabuf_count < 16) {
+			uint32_t fd_type = 0;
+			int fd = -1;
+			int er = virgl_renderer_resource_export_blob(id, &fd_type, &fd);
+			probe_dmabuf_count++;
+			fprintf(stderr, "xnudrmd: dmabuf probe res=%u blob_mem=%u fd_type=%u fd=%d r=%d\n",
+			    id, a->blob_mem, fd_type, fd, er);
+			if (fd >= 0)
+				close(fd);
+		}
 		return 0;
 	}
 	case DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_INFO: {

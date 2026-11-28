@@ -173,3 +173,58 @@ fki: xnu: no L1 table for the top window
 ![Orin Phase 6 Multi-App Desktop](images/orin-macos-desktop.jpg)
 
 ![Thor 80-96 GiB macOS Desktop](images/thor-macos-desktop.jpg)
+
+---
+
+## 13. Milestone 1–3 日常可用性与极致性能冲刺（2026-11-28）
+
+为使两块 Jetson 上的 macOS 27.2.1 达到“非常流畅的日常桌面 + 本地与宿主协同 AI”状态，连续完成三大里程碑改造与双机实测验收：
+
+### 13.1 Milestone 1：零拷贝显示、HiDPI 体验、全外设与持久化（提交 `cfeee5d`）
+- **零拷贝帧缓冲 `/dev/xnu-fb`（[xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c)）**：提供 `XNU_FB_GET_INFO`、基于线性映射 `remap_pfn_range` 的只读共享 `mmap` 与 `.poll` 帧通知，VMA/文件打开引用计数（`xnu_fb_users` + `xnu_fb_close_wait`）保障模块卸载前用户态映射安全退出；帧缓冲上限提升至 `3840x2160`。
+- **HiDPI Retina 与 120 Hz 显示（[XnuDisplay.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisplay/XnuDisplay.cpp)）**：支持 `xnu-hidpi` boot-arg（`>=2560x1600` 自动启用，~240 DPI 点距、最高 `120 Hz`），两块板子实测以 **`2560x1600`** Retina 桌面运行。
+- **1000 Hz HID 输入链路（[XnuInput.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuInput/XnuInput.cpp)）**：活动期 `1 ms` / 空闲退避 `4 ms` 自适应轮询，新增 5 键、AC Pan 水平滚轮与第 3 路 `Kind::mouse` 相对指针设备。
+- **日常桌面生态服务**：
+  - [xnu-stream-server.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-stream-server.c)：零拷贝读取 `/dev/xnu-fb` 帧并通过 WebSocket 推送及回注键鼠事件；
+  - [xnu-clip-sync.py](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-clip-sync.py) 与 [xnu-share.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-share.sh)：宿主与 macOS 双向剪贴板及 WebDAV（`192.168.77.1`）文件共享（验证 `SHARE_GUEST_FILE=hello_from_guest_macos`）；
+  - [XnuAudioPlugIn.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-audio/XnuAudioPlugIn.c) 与 [xnu-audio-recv.py](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-audio/xnu-audio-recv.py)：通用 `arm64 + arm64e` `XnuAudio.driver`（已通过 `tm` 编译与签名）；
+  - [scripts/xnulinux-boot.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnulinux-boot.sh)：`PERSIST_KEYSTORE=1`、持久 Mesa/Vulkan 着色器缓存 `/var/cache/xnudrmd-{shaders,mesa}`。
+
+### 13.2 Milestone 2：多核并发 Hostcall/DRM、`O_DIRECT` 存储与 Metal 稳定性（提交 `a93ef4f`）
+- **8 槽位共享内存 Hostcall 池（[fki_hostcall.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_hostcall.c)）**：由单槽位互斥升级为 8 槽（6x `2 MiB` + 2x `24 MiB`）`vmalloc_user` 共享池（`60 MiB`），提供 `mmap` + `XNU_HOSTCALL_{SHM_INFO,DEQUEUE,COMPLETE}`，零 `copy_from_user`/`copy_to_user` 大块拷贝且兼容 `read`/`write`。
+- **4 线程 `xnudrmd`（[xnudrmd.c](file:///home/xxnuo/projects/xnulinux/gpu/xnu-drm/xnudrmd.c)、[xnudrmd_virgl.c](file:///home/xxnuo/projects/xnulinux/gpu/xnu-drm/xnudrmd_virgl.c)）**：4 个工作线程并发出队，`vg_mu` 仅保护非线程安全的 `virgl_renderer_*` 与状态数组，`fence_wait()` 休眠阶段释放 `vg_mu`，避免阻塞 `WindowServer`。
+- **`O_DIRECT` 零拷贝 `XnuDisk`（[fki_common.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_common.c)、[xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c)、[XnuDisk.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisk/XnuDisk.cpp)）**：在内核路径直接用 `at s1e1w` / `at s1e1r` + `par_el1` 将 XNU DMA 缓冲区页翻译为宿主线性 VA，以 32 槽 `bio_vec` + `iov_iter_bvec` + `vfs_iter_{read,write}` 直接对 `mac-work.img`（`O_DIRECT`）零拷贝读写，并暴露 `SSD` 特性与 `kBounceSlots=32`。
+- **`metal2vulkan` 与 `XnuCpuMetal` 修复（[0005-safe-copied-pages-and-nvidia-uma.patch](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/patches/metal2vulkan/0005-safe-copied-pages-and-nvidia-uma.patch)、[XnuCpuMetalPlugin.mm](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm)）**：修复 `copied::copy_in_untagged` 未映射页导致的 `WindowServer` `SIGSEGV`（`driver_facts`: 11/11，`tests::copied`: macOS 28/28 & Linux Orin 29/29 通过）；新增 NVIDIA `0x10de` UMA 识别、`/Library/Caches/XnuCpuMetal` 持久化缓存及 `mach_vm_remap` 零拷贝别名。重建 `arm64 + arm64e` 通用 `libxnu_m2v_local.dylib`（`71 MiB`，0 条禁用指令）。
+
+### 13.3 Milestone 3：CPU/Workqueue 强隔离、动态调频、NVDEC 硬解、CUDA AI 桥接与 DMA-BUF
+- **WDT 根因定位与全面隔离（[scripts/xnulinux-boot.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnulinux-boot.sh)）**：排查确认两台板卡均有 2 分钟 `Tegra186 WDT`（`/dev/watchdog0`），此前 `init.scope`、`system.slice`、`user.slice` 默认 `AllowedCPUs` 为空且 `workqueue/cpumask` 包含所有核，导致 Orin 在高负载或停机时 `systemd[1]`、`journald`、`jbd2` 迁移到屏蔽中断的 XNU 核并触发 WDT 复位；且在客体执行 `shutdown -h now` 会先关闭从核再退出主核，阻塞宿主 IPI。改造为：**未显式指定 `CPU_LIST` 时自动保留低号核给 Linux（Orin 自动分配 `2..11`，Thor `2..13`），启动时将 `init.scope`、`system.slice`、`user.slice` 与 `/sys/devices/virtual/workqueue/cpumask` 运行时限定在 `$HOSTCPUS`，并在 `stop`/`collect()` 无条件恢复**，结合主机侧 `scripts/xnulinux-boot.sh stop` 原子停机，两机均实现零复位平稳退出。
+- **温度/负载感知 Hostcall 调频器（[xnu-tune-host.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnu-tune-host.sh)）**：自动依据 SoC 温区（`>= 78 °C` 退避至 `0 us`）与 `xnudrmd` 活跃度在 `100 us` / `25 us` / `0 us` 间动态调节 `/sys/module/fki/parameters/hc_poll_us`。
+- **Jetson 4K NVDEC 硬解桥接（[xnu-nvdec-bridge.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-nvdec-bridge.sh)）**：通过 `gst-launch-1.0` + `nvv4l2decoder` 对 4K H.264/HEVC 视频流硬件加速解码。
+- **主机 CUDA / Blackwell AI 卸载桥接（[xnu-ai-bridge.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-ai-bridge/xnu-ai-bridge.sh)、[macos-ai-client.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-ai-bridge/macos-ai-client.sh)）**：在宿主启动绑定 `HOSTCPUS` 的 CUDA `llama-server`（支持 `Qwen2.5-7B-Instruct-Q4_K_M.gguf` 等模型，OpenAI `/v1/chat/completions` 接口 `192.168.77.1:11434`），macOS 客体通过纯 POSIX + `curl` 客户端直连调用（当客体申请大块 CMA 内存如 Thor 64 GiB 时需先启动 XNU 再启动 `xnu-ai-bridge.sh` 以避免 CMA 碎片）。
+- **DMA-BUF / EGL 零拷贝渲染探测（[xnudrmd_virgl.c](file:///home/xxnuo/projects/xnulinux/gpu/xnu-drm/xnudrmd_virgl.c)、[dmabuf-scanout-probe.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/dmabuf-scanout-probe.c)）**：支持 `XNUDRMD_PROBE_DMABUF=1` 可选导出探测及独立 DMA-BUF + `EGL_EXT_image_dma_buf_import` 检查，两机均就绪。
+
+### 13.4 双机实测对比汇总（Milestone 1–3）
+
+| 实测项目 | Jetson AGX Orin 64G (`CPUS=10`, `2..11`, `32 GiB`, `2560x1600`) | Jetson AGX Thor 128G (`CPUS=12`, `2..13`, `64 GiB`, `2560x1600`) |
+|---|---|---|
+| **磁盘 `O_DIRECT` 完整性 (`128 MiB` SHA-256)** | `DIO_SHA256_OK`（零错误） | `DIO_SHA256_OK`（零错误） |
+| **APFS `F_NOCACHE` 顺序读 / 写 (`darwin-bench`)** | `1054.3 MB/s` / `510.2 MB/s` | `1800.6 MB/s` / `2034.3 MB/s` |
+| **APFS `F_NOCACHE` 4K 随机读 / 写 IOPS** | `5,818` (`171.9 us`) / `2,995` (`333.9 us`) | `9,828` (`101.7 us`) / `7,236` (`138.2 us`) |
+| **APFS Cached 读 / 写 & 4K IOPS** | `6413.3 / 3946.6 MB/s` · `298.9k / 133.4k IOPS` | `10676.5 / 9125.9 MB/s` · `425.7k / 331.9k IOPS` |
+| **CPU `int` / `fp64` 多线程 (`darwin-bench`)** | `15.76 GOPS` / `34.54 GFLOP/s` | `97.57 GOPS` / `111.52 GFLOP/s` |
+| **内存 `memcpy` / `read` / `write`** | `29.66` / `38.04` / `65.11 GB/s` | `58.98` / `167.74` / `228.20 GB/s` |
+| **`mt` (`tri.metallib` 100 帧单帧耗时)** | `0.512 ms`（8+ 应用并发下 `1.818 ms`） | `0.101 ms`（8+ 应用并发下 `0.893 ms`） |
+| **8+ GUI 应用并发 + Safari WebGL 稳定性** | **`WINDOWSERVER_STABILITY=PASS`** (`PID 170==170`, 0 `SIGSEGV`) | **`WINDOWSERVER_STABILITY=PASS`** (`PID 168==168`, 0 `SIGSEGV`) |
+| **客体内 `Qwen2.5-1.5B-Q4_K_M` (`Vulkan0`)** | `pp512 2972.89` / `tg128 64.76 tok/s` | `pp512 4350.96` / `tg128 101.05 tok/s` |
+| **客体调用宿主 CUDA `Qwen2.5-7B-Q4_K_M` (`xnu0`)** | `pp 400.69–415.12` / `tg 23.84–24.84 tok/s` | `pp 571.48` / `tg 37.25 tok/s` |
+| **4K `3840x2160` NVDEC 硬件解码 (`nvv4l2decoder`)** | `96.64–99.62 FPS` | `183.23 FPS` |
+| **DMA-BUF + `EGL_EXT_image_dma_buf_import` 探测** | `DMABUF_PROBE=PASS` (`gbm_dmabuf_fd=13`) | `DMABUF_PROBE=PASS` (`gbm_dmabuf_fd=18`) |
+| **最大可靠启动 UMA 内存** | `32 GiB`（桌面态 `40 GiB` CMA 受限） | `64–96 GiB` |
+
+![Orin HiDPI Desktop](images/orin-macos-hidpi.jpg)
+
+![Thor HiDPI Desktop](images/thor-macos-hidpi.jpg)
+
+![Orin Milestone 2 Multi-App Desktop](images/orin-macos-m2-apps.jpg)
+
+![Thor Milestone 2 Multi-App Desktop](images/thor-macos-m2-apps.jpg)

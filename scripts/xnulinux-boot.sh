@@ -17,15 +17,40 @@
 #   KEYSTORE (/var/tmp/xnu-keystore.bin)  PERSIST_KEYSTORE (1: keep valid 1M keystore across boots)  KEYSTORE_RESET (0|1)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IDENTITY_FILE (/var/tmp/xnu-identity.conf)  IDENTITY_RESET (0|1)  XNU_MODEL  XNU_PRODUCT_NAME  XNU_ECID  XNU_SERIAL  XNU_MLB  XNU_MAC  XNU_MODEL_NUMBER  XNU_REGION_INFO
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port|unix:/path: gpu/xnu-m2v-remote)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
-#   CARVE_BASE  CARVE_MB  CPU_LIST  INSMOD_LOG (/var/tmp/xnu-insmod.log)  LOG_DIR (/var/log/xnulinux)  XNU_ARGS (more xnu.ko parameters)
+#   CARVE_BASE  CARVE_MB  CPU_LIST  CPUS_ISOLATE (1: isolate host cpusets/workqueues off XNU CPUs)
+#   INSMOD_LOG (/var/tmp/xnu-insmod.log)  LOG_DIR (/var/log/xnulinux)  XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf	# for stop as well: the sync is typed into this system's CONSOLE_IN
 INSMOD_LOG=${INSMOD_LOG:-/var/tmp/xnu-insmod.log}
 LOG_DIR=${LOG_DIR:-/var/log/xnulinux}
+WQ_CPUMASK=/sys/devices/virtual/workqueue/cpumask
+WQ_ORIG=/var/tmp/xnu-wq-cpumask.orig
+restore_host_cpus() {
+  local f all_mask
+  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
+    [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true
+  done	# XNU's CPUs are Linux's again
+  sudo systemctl set-property --runtime init.scope AllowedCPUs="" 2>/dev/null || true
+  sudo systemctl set-property --runtime system.slice AllowedCPUs="" 2>/dev/null || true
+  sudo systemctl set-property --runtime user.slice AllowedCPUs="" 2>/dev/null || true
+  if [ -e "$WQ_CPUMASK" ]; then
+    if [ -s "$WQ_ORIG" ]; then
+      sudo tee "$WQ_CPUMASK" < "$WQ_ORIG" >/dev/null 2>&1 || true
+    else
+      all_mask=$(python3 -c "
+n = int('$(nproc --all)')
+h = format((1 << n) - 1, 'x')
+print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))" 2>/dev/null || true)
+      [ -n "$all_mask" ] && echo "$all_mask" | sudo tee "$WQ_CPUMASK" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f "$WQ_ORIG"
+}
 if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced first) and remove xnu.ko
   if [ ! -d /sys/module/xnu ]; then
     sudo systemctl stop xnudrmd 2>/dev/null || true
+    restore_host_cpus
     echo "no hosted system is running"; exit 0
   fi
   printf 'sync\n' >> "${CONSOLE_IN:-/var/tmp/console-in}"; sleep 3
@@ -34,14 +59,14 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
   for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
   if [ -d /sys/module/xnu ]; then sudo rmmod xnu; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
-  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done	# XNU's CPUs are Linux's again
+  restore_host_cpus
   echo "hosted system stopped"
   exit
 fi
 WAIT=0; [ "${1:-}" = --wait ] && WAIT=1
 MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
 [ -f "$MAC_CONF" ] && . "$MAC_CONF"
-DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; NET=${NET:-auto}; CPUS=${CPUS:-1}
+DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; NET=${NET:-auto}; CPUS=${CPUS:-1}; CPUS_ISOLATE=${CPUS_ISOLATE:-1}
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/console-in}; INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
@@ -83,7 +108,13 @@ elif grep -qw 'mem=' /proc/cmdline; then
 else
   WANT_BASE=0; WANT_MB=0
 fi
-WANT_CPULIST=${CPU_LIST-$CUR_CPULIST}
+NCPU=$(nproc --all)
+if [ -z "${CPU_LIST+x}" ] && [ "$NCPU" -gt "$CPUS" ]; then
+  # Reserve Linux CPUs 0..(NCPU-CPUS-1) so Tegra186 WDT and host IRQs are never starved.
+  WANT_CPULIST=$(seq -s, $((NCPU - CPUS)) $((NCPU - 1)))
+else
+  WANT_CPULIST=${CPU_LIST-$CUR_CPULIST}
+fi
 CARVE="carve_base=$WANT_BASE carve_mb=$WANT_MB${WANT_CPULIST:+ cpu_list=$WANT_CPULIST}"
 FKI_RELOAD=0
 if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ] ||
@@ -164,7 +195,6 @@ echo "identity: model=${XNU_MODEL:-VirtualMac2,1} serial=${XNU_SERIAL:-} ecid=${
 # Linux's device interrupts off the CPUs XNU takes (0..CPUS-1): a CPU running XNU's kernel holds Linux's interrupts
 # until it next calls the host, so a disk completion routed there waits that long, and with several XNU CPUs one waiting
 # for another's I/O can wait for good (as a hypervisor keeps device interrupts off its vCPUs' cores).
-NCPU=$(nproc --all)
 HOSTCPUS=	# Linux's CPUs that XNU does not take
 if [ "$NCPU" -gt "$CPUS" ]; then
   # XNU's CPUs: Linux CPUs 0..CPUS-1, or the first CPUS of fki's cpu_list
@@ -178,6 +208,16 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   echo "$MASK" | sudo tee /proc/irq/default_smp_affinity >/dev/null 2>&1 || true
   for f in /proc/irq/*/smp_affinity; do echo "$MASK" | sudo tee "$f" >/dev/null 2>&1 || true; done
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
+fi
+if [ -n "$HOSTCPUS" ] && [ "$CPUS_ISOLATE" = 1 ]; then
+  # Keep unbound kernel workqueues (jbd2/ext4/writeback) and systemd slices off XNU's CPUs.
+  if [ -r "$WQ_CPUMASK" ] && { [ -w "$WQ_CPUMASK" ] || sudo test -w "$WQ_CPUMASK" 2>/dev/null; }; then
+    [ -s "$WQ_ORIG" ] || cat "$WQ_CPUMASK" > "$WQ_ORIG" 2>/dev/null || true
+    echo "$MASK" | sudo tee "$WQ_CPUMASK" >/dev/null 2>&1 || true
+  fi
+  sudo systemctl set-property --runtime init.scope AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
+  sudo systemctl set-property --runtime system.slice AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
+  sudo systemctl set-property --runtime user.slice AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
 fi
 # XNU and host-service CPUs stay out of Linux's deep idle states: deep c7 wakeup on HOSTCPUS adds 3.5x GPU fence latency
 # (1.18 -> 0.33 ms on Orin), while stop/collect() re-enables state[1-9]* across all CPUs on exit.
@@ -210,7 +250,7 @@ if [ "$GPU" = remote ]; then
     [ "$DRM_STATE" = active ] || [ "$DRM_STATE" = activating ] || break
     sleep 0.1
   done
-  [ "$DRM_READY" = 1 ] || { echo "gpu: xm2v-relay did not start (journalctl -u xnudrmd)" >&2; sudo systemctl stop xnudrmd 2>/dev/null || true; exit 1; }
+  [ "$DRM_READY" = 1 ] || { echo "gpu: xm2v-relay did not start (journalctl -u xnudrmd)" >&2; sudo systemctl stop xnudrmd 2>/dev/null || true; restore_host_cpus; exit 1; }
   echo "gpu: the renderer is $GPU_REMOTE (xm2v-relay: journalctl -u xnudrmd)"
   BOOTARGS="$BOOTARGS xm2v-remote=1"
   case "$GPU_REMOTE" in
@@ -278,12 +318,14 @@ for try in 1 2 3 4 5 6 7 8 9; do
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
     sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
     sudo systemctl stop xnudrmd 2>/dev/null || true
+    restore_host_cpus
     exit 1
   fi
   sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
   if [ $try = 9 ]; then
     echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
     sudo systemctl stop xnudrmd 2>/dev/null || true
+    restore_host_cpus
     exit 1
   fi
   echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
@@ -293,6 +335,7 @@ if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && ! sudo dmesg | grep -aq "the 
   sudo dmesg | tail -n 30 >&2
   sudo rmmod xnu 2>/dev/null || true
   sudo systemctl stop xnudrmd 2>/dev/null || true
+  restore_host_cpus
   exit 1
 fi
 if [ -n "$FB_DUMP" ]; then
@@ -310,8 +353,8 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   # next start (systemd's restart after a panic) finds it and refuses
   if [ -d /sys/module/xnu ]; then sudo rmmod xnu || echo "xnu.ko did not unload" >&2; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
-  # XNU's CPUs are Linux's again, as after a stop: a run that ended by itself otherwise left them out of the deep idle states
-  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done
+  # XNU's CPUs, cpusets, and workqueues are Linux's again regardless of how the run ended.
+  restore_host_cpus
   sudo mkdir -p "$LOG_DIR"
   LOG=$LOG_DIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
   { cat "$INSMOD_LOG"; sudo journalctl -k -q -o short-monotonic --no-pager --since @"$START" | grep -a "fki:"; } |

@@ -1,0 +1,213 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Thermal and activity-aware hostcall governor for /sys/module/fki/parameters/hc_poll_us.
+# Balances wakeup latency against thermal/power headroom on Jetson hosts running XNU.
+set -euo pipefail
+
+HC_POLL_PATH=/sys/module/fki/parameters/hc_poll_us
+FB_DUMP_MS_PATH=/sys/module/xnu/parameters/fb_dump_ms
+
+DEFAULT_POLL_US=${DEFAULT_POLL_US:-200}
+ACTIVE_POLL_US=${ACTIVE_POLL_US:-100}
+IDLE_POLL_US=${IDLE_POLL_US:-25}
+THERM_HIGH_MC=${THERM_HIGH_MC:-78000}
+POLL_INTERVAL=${POLL_INTERVAL:-1}
+ACTIVE_CPU_PCT=${ACTIVE_CPU_PCT:-5}
+ACTIVITY_SAMPLE_S=${ACTIVITY_SAMPLE_S:-0.2}
+RESTORE_ON_EXIT=${RESTORE_ON_EXIT:-1}
+
+usage() {
+  cat <<'EOF'
+Usage: xnu-tune-host.sh [--once | --status | --daemon | --restore | --help] [--active]
+
+Modes:
+  --once      Evaluate thermal & activity once, tune hc_poll_us, and exit 0 (default)
+  --status    Report thermal, module, and governor state without modifying parameters
+  --daemon    Poll every POLL_INTERVAL seconds; restore default on SIGINT/SIGTERM
+  --restore   Restore hc_poll_us to DEFAULT_POLL_US (200) and exit 0
+  --help      Show this help message
+
+Options:
+  --active    Treat guest/DRM activity as active (for testing or forced low-latency)
+
+Environment:
+  THERM_HIGH_MC     Thermal backoff threshold in millidegrees C (default: 78000)
+  ACTIVE_POLL_US    hc_poll_us when XNU + DRM/hostcall active (default: 100)
+  IDLE_POLL_US      hc_poll_us when idle (default: 25)
+  DEFAULT_POLL_US   hc_poll_us on --restore / daemon exit (default: 200)
+  POLL_INTERVAL     Daemon loop interval in seconds (default: 1)
+  ACTIVE_CPU_PCT    xnudrmd/relay CPU% threshold for active state (default: 5)
+  RESTORE_ON_EXIT   1 to restore DEFAULT_POLL_US on daemon exit (default: 1)
+EOF
+}
+
+MODE=once
+FORCE_ACTIVE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --once) MODE=once ;;
+    --status) MODE=status ;;
+    --daemon) MODE=daemon ;;
+    --restore) MODE=restore ;;
+    --active) FORCE_ACTIVE=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+read_max_temp_mc() {
+  local f val max=0
+  for f in /sys/devices/virtual/thermal/thermal_zone*/temp; do
+    [ -r "$f" ] || continue
+    # Some Jetson thermal zones (e.g. gpu-thermal, cv*-thermal) return -EAGAIN / No data available.
+    val=$(cat "$f" 2>/dev/null || true)
+    case "$val" in
+      ''|*[!0-9-]*) continue ;;
+    esac
+    if [ "$val" -gt "$max" ] 2>/dev/null; then
+      max=$val
+    fi
+  done
+  echo "$max"
+}
+
+read_drm_ticks() {
+  local pid stat_line utime stime total=0
+  for pid in $(pgrep -x 'xnudrmd|xm2v-relay' 2>/dev/null || true); do
+    [ -r "/proc/$pid/stat" ] || continue
+    stat_line=$(cat "/proc/$pid/stat" 2>/dev/null || true)
+    [ -n "$stat_line" ] || continue
+    # Strip comm field "(...)" which may contain spaces, then fields 12/13 after ')' are utime/stime.
+    stat_line=${stat_line##*) }
+    read -r _ _ _ _ _ _ _ _ _ _ _ utime stime _ <<< "$stat_line" || continue
+    case "$utime$stime" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    total=$((total + utime + stime))
+  done
+  echo "$total"
+}
+
+sample_drm_cpu_pct() {
+  local t0 t1 dt_ticks dt_ms clk_tck
+  clk_tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  t0=$(read_drm_ticks)
+  if [ "$t0" = 0 ] && [ -z "$(pgrep -x 'xnudrmd|xm2v-relay' 2>/dev/null || true)" ]; then
+    echo 0
+    return
+  fi
+  dt_ms=$(awk -v s="$ACTIVITY_SAMPLE_S" 'BEGIN { printf "%d", s * 1000 }')
+  [ "$dt_ms" -gt 0 ] 2>/dev/null || dt_ms=200
+  sleep "$ACTIVITY_SAMPLE_S"
+  t1=$(read_drm_ticks)
+  dt_ticks=$((t1 - t0))
+  [ "$dt_ticks" -lt 0 ] && dt_ticks=0
+  awk -v dt="$dt_ticks" -v hz="$clk_tck" -v ms="$dt_ms" 'BEGIN {
+    if (hz <= 0 || ms <= 0) { print 0; exit }
+    printf "%d", (dt * 100000) / (hz * ms)
+  }'
+}
+
+write_param() {
+  local path=$1 val=$2 cur
+  [ -e "$path" ] || return 0
+  cur=$(tr -d '\n' < "$path" 2>/dev/null || true)
+  [ "$cur" = "$val" ] && return 0
+  if [ -w "$path" ]; then
+    printf '%s\n' "$val" > "$path"
+  else
+    printf '%s\n' "$val" | sudo tee "$path" >/dev/null
+  fi
+}
+
+restore_defaults() {
+  local fki_loaded=0
+  [ -e "$HC_POLL_PATH" ] && fki_loaded=1
+  if [ "$fki_loaded" = 1 ]; then
+    write_param "$HC_POLL_PATH" "$DEFAULT_POLL_US"
+  fi
+  echo "fki_loaded=$fki_loaded state=restored hc_poll_us=${DEFAULT_POLL_US}"
+}
+
+PREV_TICKS=""
+PREV_NS=""
+
+compute_cpu_pct() {
+  local now_ticks now_ns dt_ticks dt_ns clk_tck
+  if [ -n "$PREV_TICKS" ] && [ -n "$PREV_NS" ]; then
+    now_ticks=$(read_drm_ticks)
+    now_ns=$(date +%s%N)
+    dt_ticks=$((now_ticks - PREV_TICKS))
+    dt_ns=$((now_ns - PREV_NS))
+    PREV_TICKS=$now_ticks
+    PREV_NS=$now_ns
+    [ "$dt_ticks" -lt 0 ] && dt_ticks=0
+    clk_tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    awk -v dt="$dt_ticks" -v hz="$clk_tck" -v ns="$dt_ns" 'BEGIN {
+      if (hz <= 0 || ns <= 0) { print 0; exit }
+      printf "%d", (dt * 100000000000) / (hz * ns)
+    }'
+  else
+    sample_drm_cpu_pct
+  fi
+}
+
+evaluate_and_apply() {
+  local apply=$1
+  local fki_loaded=0 xnu_loaded=0 max_temp_mc cpu_pct target_poll state cur_poll=na fb_dump_ms=na
+
+  [ -e "$HC_POLL_PATH" ] && fki_loaded=1
+  [ -d /sys/module/xnu ] && xnu_loaded=1
+  max_temp_mc=$(read_max_temp_mc)
+  cpu_pct=$(compute_cpu_pct)
+
+  if [ "$max_temp_mc" -ge "$THERM_HIGH_MC" ]; then
+    target_poll=0
+    state=thermal_backoff
+  elif [ "$xnu_loaded" = 1 ] && { [ "$FORCE_ACTIVE" = 1 ] || [ "$cpu_pct" -ge "$ACTIVE_CPU_PCT" ]; }; then
+    target_poll=$ACTIVE_POLL_US
+    state=active
+  else
+    target_poll=$IDLE_POLL_US
+    state=idle
+  fi
+
+  if [ "$apply" = 1 ] && [ "$fki_loaded" = 1 ]; then
+    write_param "$HC_POLL_PATH" "$target_poll"
+  fi
+
+  [ "$fki_loaded" = 1 ] && cur_poll=$(tr -d '\n' < "$HC_POLL_PATH" 2>/dev/null || echo na)
+  [ -r "$FB_DUMP_MS_PATH" ] && fb_dump_ms=$(tr -d '\n' < "$FB_DUMP_MS_PATH" 2>/dev/null || echo na)
+
+  echo "fki_loaded=$fki_loaded xnu_loaded=$xnu_loaded state=$state max_temp_mc=$max_temp_mc drm_cpu_pct=$cpu_pct target_hc_poll_us=$target_poll hc_poll_us=$cur_poll fb_dump_ms=$fb_dump_ms"
+}
+
+case "$MODE" in
+  restore)
+    restore_defaults
+    ;;
+  status)
+    evaluate_and_apply 0
+    ;;
+  once)
+    evaluate_and_apply 1
+    ;;
+  daemon)
+    STOP_DAEMON=0
+    trap 'STOP_DAEMON=1' INT TERM
+    PREV_TICKS=$(read_drm_ticks)
+    PREV_NS=$(date +%s%N)
+    # Prime initial state immediately, then sample deltas across POLL_INTERVAL.
+    evaluate_and_apply 1
+    while [ "$STOP_DAEMON" = 0 ]; do
+      sleep "$POLL_INTERVAL" &
+      wait $! 2>/dev/null || true
+      [ "$STOP_DAEMON" = 0 ] || break
+      evaluate_and_apply 1
+    done
+    if [ "$RESTORE_ON_EXIT" = 1 ]; then
+      restore_defaults
+    fi
+    ;;
+esac
