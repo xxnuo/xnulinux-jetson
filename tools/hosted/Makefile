@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -Wall -Wextra
 
 .PHONY: all clean audio-recv
 
-all: xnu-sdl-viewer xnu-stream-server dmabuf-scanout-probe
+all: xnu-sdl-viewer xnu-stream-server dmabuf-scanout-probe libxnu-thor-nvenc-shim.so
 
 xnu-sdl-viewer: xnu-sdl-viewer.c
 	$(CC) $(CFLAGS) -o $@ $< -ldl
@@ -15,8 +15,11 @@ xnu-stream-server: xnu-stream-server.c
 dmabuf-scanout-probe: dmabuf-scanout-probe.c
 	$(CC) $(CFLAGS) -o $@ $< -ldl
 
+libxnu-thor-nvenc-shim.so: xnu-thor-nvenc-shim.c
+	$(CC) $(CFLAGS) -shared -fPIC -o $@ $< -ldl
+
 audio-recv:
 	$(MAKE) -C xnu-audio recv
 
 clean:
-	rm -f xnu-sdl-viewer xnu-stream-server dmabuf-scanout-probe
+	rm -f xnu-sdl-viewer xnu-stream-server dmabuf-scanout-probe libxnu-thor-nvenc-shim.so

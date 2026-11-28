@@ -12,6 +12,7 @@ fi
 SELKIES_USER="${SELKIES_USER:-nvidia}"
 SELKIES_VENV="${SELKIES_VENV:-/home/$SELKIES_USER/venvs/selkies}"
 SELKIES_BIN="${SELKIES_BIN:-$SELKIES_VENV/bin/selkies}"
+NVENC_SHIM="${NVENC_SHIM:-$SCRIPT_DIR/libxnu-thor-nvenc-shim.so}"
 DISPLAY_NUM="${DISPLAY_NUM:-:0}"
 PORT="${PORT:-8080}"
 ENABLE_HTTPS="${ENABLE_HTTPS:-true}"
@@ -22,13 +23,21 @@ CERT_REGEN="${CERT_REGEN:-0}"
 MODE="${MODE:-websockets}"
 ENCODER="${ENCODER:-h264enc}"
 USE_CPU="${USE_CPU:-auto}"
+CPU_ENCODE_THREADING="${CPU_ENCODE_THREADING:-auto}"
+ENCODE_DRI="${ENCODE_DRI:-auto}"
+RENDER_DRI="${RENDER_DRI:-auto}"
+AUTO_GPU="${AUTO_GPU:-auto}"
 FPS="${FPS:-60}"
-BITRATE="${BITRATE:-25000,2000-100000}"
-VIDEO_CRF="${VIDEO_CRF:-16,5-40}"
-RATE_CONTROL_MODE="${RATE_CONTROL_MODE:-cbr}"
-VIDEO_MIN_QP="${VIDEO_MIN_QP:-10}"
-VIDEO_MAX_QP="${VIDEO_MAX_QP:-24}"
+BITRATE="${BITRATE:-35000,2000-100000}"
+VIDEO_CRF="${VIDEO_CRF:-14,5-40}"
+RATE_CONTROL_MODE="${RATE_CONTROL_MODE:-auto}"
+VIDEO_MIN_QP="${VIDEO_MIN_QP:-8}"
+VIDEO_MAX_QP="${VIDEO_MAX_QP:-20}"
 VIDEO_FULLCOLOR="${VIDEO_FULLCOLOR:-true}"
+USE_PAINT_OVER="${USE_PAINT_OVER:-true}"
+PAINT_OVER_JPEG_QUALITY="${PAINT_OVER_JPEG_QUALITY:-95}"
+VIDEO_PAINTOVER_CRF="${VIDEO_PAINTOVER_CRF:-10}"
+VIDEO_PAINTOVER_BURST="${VIDEO_PAINTOVER_BURST:-5}"
 CONGESTION_CONTROL="${CONGESTION_CONTROL:-false}"
 HEADLESS_WIDTH="${HEADLESS_WIDTH:-1920}"
 HEADLESS_HEIGHT="${HEADLESS_HEIGHT:-1080}"
@@ -51,9 +60,13 @@ Usage: $(basename "$0") <start|stop|restart|status>
 
 Environment overrides:
   HOSTCPUS=$HOSTCPUS  PORT=$PORT  ENABLE_HTTPS=$ENABLE_HTTPS  MODE=$MODE  ENCODER=$ENCODER  USE_CPU=$USE_CPU
+  ENCODE_DRI=$ENCODE_DRI  RENDER_DRI=$RENDER_DRI  AUTO_GPU=$AUTO_GPU  CPU_ENCODE_THREADING=$CPU_ENCODE_THREADING
   FPS=$FPS  BITRATE=$BITRATE  VIDEO_CRF=$VIDEO_CRF  RATE_CONTROL_MODE=$RATE_CONTROL_MODE
-  VIDEO_MIN_QP=$VIDEO_MIN_QP  VIDEO_MAX_QP=$VIDEO_MAX_QP  VIDEO_FULLCOLOR=$VIDEO_FULLCOLOR  CONGESTION_CONTROL=$CONGESTION_CONTROL
-  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT  AUDIO_BRIDGE=$AUDIO_BRIDGE  CERT_REGEN=$CERT_REGEN
+  VIDEO_MIN_QP=$VIDEO_MIN_QP  VIDEO_MAX_QP=$VIDEO_MAX_QP  VIDEO_FULLCOLOR=$VIDEO_FULLCOLOR
+  USE_PAINT_OVER=$USE_PAINT_OVER  PAINT_OVER_JPEG_QUALITY=$PAINT_OVER_JPEG_QUALITY
+  VIDEO_PAINTOVER_CRF=$VIDEO_PAINTOVER_CRF  VIDEO_PAINTOVER_BURST=$VIDEO_PAINTOVER_BURST
+  CONGESTION_CONTROL=$CONGESTION_CONTROL  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT
+  AUDIO_BRIDGE=$AUDIO_BRIDGE  CERT_REGEN=$CERT_REGEN
 EOF
 }
 
@@ -81,26 +94,34 @@ ensure_https_cert() {
 	sudo chmod 0644 "$HTTPS_CERT"
 }
 
-resolve_use_cpu() {
-	if [ "$USE_CPU" = "true" ] || [ "$USE_CPU" = "false" ]; then
-		echo "$USE_CPU"
-		return 0
-	fi
-	local codec="h264"
-	case "$ENCODER" in
-		h265enc|hevc) codec="h265" ;;
-		av1enc)       codec="av1" ;;
-		vp8enc)       codec="vp8" ;;
-		vp9enc)       codec="vp9" ;;
-	esac
+find_pcie_nvidia_render_node() {
+	local d drv node
+	for d in /sys/class/drm/renderD*; do
+		[ -e "$d/device/driver" ] || continue
+		drv=$(basename "$(readlink -f "$d/device/driver" 2>/dev/null || true)")
+		if [ "$drv" = "nvidia" ]; then
+			node="/dev/dri/$(basename "$d")"
+			if [ -c "$node" ]; then
+				echo "$node"
+				return 0
+			fi
+		fi
+	done
+	return 1
+}
+
+probe_pixelflux_hw() {
+	local codec="$1" preload="$2" dri_node="$3" auto_gpu_val="$4" fullcolor="$5"
+	local env_args=("DISPLAY=$DISPLAY_NUM")
+	[ -n "$preload" ] && env_args+=("LD_PRELOAD=$preload")
 	local res
-	res=$(DISPLAY="$DISPLAY_NUM" "$SELKIES_VENV/bin/python" - "$codec" <<'PY' 2>/dev/null || true
+	res=$(env "${env_args[@]}" "$SELKIES_VENV/bin/python" - "$codec" "$dri_node" "$auto_gpu_val" "$fullcolor" <<'PY' 2>/dev/null || true
 import os, sys, time, pixelflux
 out_fd = os.dup(1)
 devnull = os.open(os.devnull, os.O_WRONLY)
 os.dup2(devnull, 1)
 os.close(devnull)
-codec = sys.argv[1]
+codec, dri_node, auto_gpu_val, fullcolor = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
 got = [0]
 cs = pixelflux.CaptureSettings()
 cs.capture_width = 1920
@@ -109,23 +130,122 @@ cs.auto_adjust_screen_capture_size = True
 cs.target_fps = 30
 cs.codec = codec
 cs.use_cpu = False
-cs.encode_node_index = -2
-cs.auto_gpu = "true"
+cs.video_fullcolor = fullcolor
+if dri_node:
+    cs.encode_node_path = dri_node.encode("utf-8")
+    cs.render_node_path = dri_node.encode("utf-8")
+    try:
+        cs.encode_node_index = int(os.path.basename(dri_node).replace("renderD", "")) - 128
+    except ValueError:
+        cs.encode_node_index = 0
+else:
+    cs.encode_node_index = -2
+cs.auto_gpu = auto_gpu_val
 cs.video_fullframe = True
 cap = pixelflux.ScreenCapture()
 cap.start_capture(lambda _r: got.__setitem__(0, got[0] + 1), cs)
-deadline = time.monotonic() + 0.6
+deadline = time.monotonic() + 0.8
 while time.monotonic() < deadline and got[0] == 0:
     time.sleep(0.05)
 cap.stop_capture()
-os.write(out_fd, b"false\n" if got[0] > 0 else b"true\n")
+os.write(out_fd, b"ok\n" if got[0] > 0 else b"fail\n")
 os.close(out_fd)
 PY
 )
-	case "$res" in
-		true|false) echo "$res" ;;
-		*) echo "true" ;;
+	[ "$res" = "ok" ]
+}
+
+# Resolves hardware vs CPU backend and sets:
+#   RESOLVED_USE_CPU, RESOLVED_BACKEND, RESOLVED_PRELOAD,
+#   RESOLVED_ENCODE_DRI, RESOLVED_RENDER_DRI, RESOLVED_AUTO_GPU,
+#   RESOLVED_RC_MODE, RESOLVED_CPU_THREADING
+resolve_encoder_backend() {
+	RESOLVED_USE_CPU="true"
+	RESOLVED_BACKEND="cpu"
+	RESOLVED_PRELOAD=""
+	RESOLVED_ENCODE_DRI=""
+	RESOLVED_RENDER_DRI=""
+	RESOLVED_AUTO_GPU=""
+	RESOLVED_RC_MODE="cbr"
+	RESOLVED_CPU_THREADING="true"
+
+	local codec="h264"
+	case "$ENCODER" in
+		h265enc|hevc) codec="h265" ;;
+		av1enc)       codec="av1" ;;
+		vp8enc)       codec="vp8" ;;
+		vp9enc)       codec="vp9" ;;
 	esac
+
+	if [ "$USE_CPU" = "true" ]; then
+		RESOLVED_USE_CPU="true"
+		RESOLVED_BACKEND="cpu"
+	else
+		local pcie_nv_node=""
+		pcie_nv_node=$(find_pcie_nvidia_render_node 2>/dev/null || true)
+
+		# On Jetson AGX Thor (T264 Blackwell), a PCIe NVIDIA GPU render node
+		# (e.g. /dev/dri/renderD129) exposes full NVENC API 13.0 + 4:4:4 + zero-copy DRI3,
+		# whereas pixelflux's Tegra V4L2 path fails with EINVAL (os error 22).
+		if [ -n "$pcie_nv_node" ] && [ -e /etc/nv_tegra_release ] &&
+		   ldconfig -p 2>/dev/null | grep -q 'libnvidia-encode\.so\.1'; then
+			if [ ! -f "$NVENC_SHIM" ] && [ -f "$SCRIPT_DIR/xnu-thor-nvenc-shim.c" ]; then
+				make -s -C "$SCRIPT_DIR" libxnu-thor-nvenc-shim.so 2>/dev/null || true
+			fi
+			if [ -f "$NVENC_SHIM" ]; then
+				local try_dri="$pcie_nv_node"
+				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
+				if probe_pixelflux_hw "$codec" "$NVENC_SHIM" "$try_dri" "nvidia" "$VIDEO_FULLCOLOR"; then
+					RESOLVED_USE_CPU="false"
+					RESOLVED_BACKEND="nvenc"
+					RESOLVED_PRELOAD="$NVENC_SHIM"
+					RESOLVED_ENCODE_DRI="$try_dri"
+					RESOLVED_RENDER_DRI="$try_dri"
+					[ "$RENDER_DRI" != "auto" ] && RESOLVED_RENDER_DRI="$RENDER_DRI"
+					RESOLVED_AUTO_GPU="nvidia"
+				fi
+			fi
+		fi
+
+		# Standard Tegra V4L2 (Orin) or desktop GPU probe when Thor NVENC path was not selected.
+		if [ "$RESOLVED_USE_CPU" != "false" ]; then
+			if [ "$USE_CPU" = "false" ]; then
+				RESOLVED_USE_CPU="false"
+				RESOLVED_BACKEND="hw"
+			else
+				local try_dri="" try_auto="true"
+				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
+				[ "$AUTO_GPU" != "auto" ] && try_auto="$AUTO_GPU"
+				if probe_pixelflux_hw "$codec" "" "$try_dri" "$try_auto" "$VIDEO_FULLCOLOR"; then
+					RESOLVED_USE_CPU="false"
+					RESOLVED_BACKEND="tegra"
+					[ "$ENCODE_DRI" != "auto" ] && RESOLVED_ENCODE_DRI="$ENCODE_DRI"
+					[ "$RENDER_DRI" != "auto" ] && RESOLVED_RENDER_DRI="$RENDER_DRI"
+					[ "$AUTO_GPU" != "auto" ] && RESOLVED_AUTO_GPU="$AUTO_GPU"
+				fi
+			fi
+		fi
+	fi
+
+	if [ "$RATE_CONTROL_MODE" = "auto" ]; then
+		if [ "$RESOLVED_BACKEND" = "nvenc" ] || [ "$RESOLVED_BACKEND" = "cpu" ]; then
+			RESOLVED_RC_MODE="crf"
+		else
+			RESOLVED_RC_MODE="cbr"
+		fi
+	else
+		RESOLVED_RC_MODE="$RATE_CONTROL_MODE"
+	fi
+
+	if [ "$CPU_ENCODE_THREADING" = "auto" ]; then
+		if [ "$RESOLVED_USE_CPU" = "true" ]; then
+			RESOLVED_CPU_THREADING="true"
+		else
+			RESOLVED_CPU_THREADING="false"
+		fi
+	else
+		RESOLVED_CPU_THREADING="$CPU_ENCODE_THREADING"
+	fi
 }
 
 ensure_headless_display() {
@@ -200,9 +320,7 @@ cmd_start() {
 
 	ensure_headless_display
 	ensure_https_cert
-
-	local use_cpu_resolved
-	use_cpu_resolved=$(resolve_use_cpu)
+	resolve_encoder_backend
 
 	local run_tmp
 	run_tmp=$(sudo mktemp /run/xnu-selkies-run.XXXXXX)
@@ -220,14 +338,24 @@ HTTPS_CERT=$(printf '%q' "$HTTPS_CERT")
 HTTPS_KEY=$(printf '%q' "$HTTPS_KEY")
 MODE=$(printf '%q' "$MODE")
 ENCODER=$(printf '%q' "$ENCODER")
-USE_CPU_FLAG=$(printf '%q' "$use_cpu_resolved")
+USE_CPU_FLAG=$(printf '%q' "$RESOLVED_USE_CPU")
+CPU_ENCODE_THREADING=$(printf '%q' "$RESOLVED_CPU_THREADING")
+RESOLVED_BACKEND=$(printf '%q' "$RESOLVED_BACKEND")
+RESOLVED_PRELOAD=$(printf '%q' "$RESOLVED_PRELOAD")
+RESOLVED_ENCODE_DRI=$(printf '%q' "$RESOLVED_ENCODE_DRI")
+RESOLVED_RENDER_DRI=$(printf '%q' "$RESOLVED_RENDER_DRI")
+RESOLVED_AUTO_GPU=$(printf '%q' "$RESOLVED_AUTO_GPU")
 FPS=$(printf '%q' "$FPS")
 BITRATE=$(printf '%q' "$BITRATE")
 VIDEO_CRF=$(printf '%q' "$VIDEO_CRF")
-RATE_CONTROL_MODE=$(printf '%q' "$RATE_CONTROL_MODE")
+RATE_CONTROL_MODE=$(printf '%q' "$RESOLVED_RC_MODE")
 VIDEO_MIN_QP=$(printf '%q' "$VIDEO_MIN_QP")
 VIDEO_MAX_QP=$(printf '%q' "$VIDEO_MAX_QP")
 VIDEO_FULLCOLOR=$(printf '%q' "$VIDEO_FULLCOLOR")
+USE_PAINT_OVER=$(printf '%q' "$USE_PAINT_OVER")
+PAINT_OVER_JPEG_QUALITY=$(printf '%q' "$PAINT_OVER_JPEG_QUALITY")
+VIDEO_PAINTOVER_CRF=$(printf '%q' "$VIDEO_PAINTOVER_CRF")
+VIDEO_PAINTOVER_BURST=$(printf '%q' "$VIDEO_PAINTOVER_BURST")
 CONGESTION_CONTROL=$(printf '%q' "$CONGESTION_CONTROL")
 AUDIO_ENABLED=$(printf '%q' "$AUDIO_ENABLED")
 AUDIO_BRIDGE=$(printf '%q' "$AUDIO_BRIDGE")
@@ -257,16 +385,27 @@ if [ "$ENABLE_HTTPS" = "true" ]; then
 	HTTPS_ARGS=(--enable-https=true --https-cert "$HTTPS_CERT" --https-key "$HTTPS_KEY")
 fi
 
-"$SELKIES_BIN" \
+GPU_ARGS=()
+[ -n "$RESOLVED_ENCODE_DRI" ] && GPU_ARGS+=(--encode-dri "$RESOLVED_ENCODE_DRI")
+[ -n "$RESOLVED_RENDER_DRI" ] && GPU_ARGS+=(--render-dri "$RESOLVED_RENDER_DRI")
+[ -n "$RESOLVED_AUTO_GPU" ] && GPU_ARGS+=(--auto-gpu "$RESOLVED_AUTO_GPU")
+
+SELKIES_ENV=()
+[ -n "$RESOLVED_PRELOAD" ] && SELKIES_ENV+=("LD_PRELOAD=$RESOLVED_PRELOAD")
+
+echo "xnu-selkies: backend=$RESOLVED_BACKEND use_cpu=$USE_CPU_FLAG rc=$RATE_CONTROL_MODE fullcolor=$VIDEO_FULLCOLOR paintover=$USE_PAINT_OVER dri=${RESOLVED_ENCODE_DRI:-auto}"
+
+env ${SELKIES_ENV[@]+"${SELKIES_ENV[@]}"} "$SELKIES_BIN" \
 	--public \
 	--port "$PORT" \
 	"${HTTPS_ARGS[@]}" \
+	${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
 	--enable-basic-auth=false \
 	--enable-resize=false \
 	--mode "$MODE" \
 	--encoder "$ENCODER" \
 	--use-cpu="$USE_CPU_FLAG" \
-	--cpu-encode-threading=false \
+	--cpu-encode-threading="$CPU_ENCODE_THREADING" \
 	--framerate "$FPS" \
 	--video-bitrate "$BITRATE" \
 	--video-crf "$VIDEO_CRF" \
@@ -274,6 +413,10 @@ fi
 	--video-min-qp "$VIDEO_MIN_QP" \
 	--video-max-qp "$VIDEO_MAX_QP" \
 	--video-fullcolor="$VIDEO_FULLCOLOR" \
+	--use-paint-over-quality="$USE_PAINT_OVER" \
+	--paint-over-jpeg-quality "$PAINT_OVER_JPEG_QUALITY" \
+	--video-paintover-crf "$VIDEO_PAINTOVER_CRF" \
+	--video-paintover-burst-frames "$VIDEO_PAINTOVER_BURST" \
 	--congestion-control="$CONGESTION_CONTROL" \
 	--enable-clipboard=true \
 	--audio-enabled="$AUDIO_ENABLED" \

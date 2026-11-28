@@ -135,7 +135,7 @@ int main(int argc, char **argv)
 	}
 
 	const char *default_nodes[] = {
-		"/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/renderD130",
+		"/dev/dri/renderD129", "/dev/dri/renderD128", "/dev/dri/renderD130",
 		"/dev/dri/card1", "/dev/dri/card2", "/dev/dri/card0", NULL
 	};
 	const char *single_node[] = { NULL, NULL };
@@ -297,8 +297,9 @@ out:
 		dlclose(h_virgl);
 
 	int full_pass = virgl_export_blob && egl_dmabuf_import && (dmabuf_fd >= 0) && egl_image_ok;
-	printf("DMABUF_PROBE=%s virgl_export_blob=%s egl_dmabuf_import=%s egl_dmabuf_modifiers=%s gbm_dmabuf_fd=%d egl_image_import=%s\n",
+	printf("DMABUF_PROBE=%s node=%s virgl_export_blob=%s egl_dmabuf_import=%s egl_dmabuf_modifiers=%s gbm_dmabuf_fd=%d egl_image_import=%s\n",
 	       full_pass ? "PASS" : "PARTIAL",
+	       node,
 	       virgl_export_blob ? "yes" : "no",
 	       egl_dmabuf_import ? "yes" : "no",
 	       egl_dmabuf_modifiers ? "yes" : "no",
