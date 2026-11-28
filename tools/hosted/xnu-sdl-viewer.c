@@ -139,14 +139,25 @@ static const uint8_t hid_to_linux[256] = {
 	150, 158, 159, 128, 136, 177, 178, 176, 142, 152, 173, 140,
 };
 
+struct sdl_display_mode {
+	uint32_t format;
+	int w, h;
+	int refresh_rate;
+	void *driverdata;
+};
+
 struct sdl_api {
 	void *lib;
 	int (*Init)(uint32_t flags);
 	void (*Quit)(void);
 	const char *(*GetError)(void);
+	int (*GetDesktopDisplayMode)(int displayIndex, struct sdl_display_mode *mode);
 	void *(*CreateWindow)(const char *title, int x, int y, int w, int h, uint32_t flags);
 	void (*DestroyWindow)(void *window);
 	void (*GetWindowSize)(void *window, int *w, int *h);
+	void (*SetWindowPosition)(void *window, int x, int y);
+	void (*SetWindowSize)(void *window, int w, int h);
+	int (*SetHint)(const char *name, const char *value);
 	void *(*CreateRenderer)(void *window, int index, uint32_t flags);
 	void (*DestroyRenderer)(void *renderer);
 	int (*RenderSetLogicalSize)(void *renderer, int w, int h);
@@ -213,6 +224,10 @@ static int load_sdl(struct sdl_api *s)
 	LOAD_SYM(Delay);
 #undef LOAD_SYM
 	*(void **)(&s->ShowCursor) = dlsym(s->lib, "SDL_ShowCursor");
+	*(void **)(&s->GetDesktopDisplayMode) = dlsym(s->lib, "SDL_GetDesktopDisplayMode");
+	*(void **)(&s->SetWindowPosition) = dlsym(s->lib, "SDL_SetWindowPosition");
+	*(void **)(&s->SetWindowSize) = dlsym(s->lib, "SDL_SetWindowSize");
+	*(void **)(&s->SetHint) = dlsym(s->lib, "SDL_SetHint");
 	return 0;
 }
 
@@ -601,16 +616,35 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (sdl.SetHint)
+		sdl.SetHint("SDL_RENDER_SCALE_QUALITY", "1");
+
+	int win_x = SDL_WINDOWPOS_UNDEFINED, win_y = SDL_WINDOWPOS_UNDEFINED;
+	int win_w = width, win_h = height;
+	struct sdl_display_mode dm = {0};
+	if (fullscreen && sdl.GetDesktopDisplayMode && sdl.GetDesktopDisplayMode(0, &dm) == 0 &&
+	    dm.w > 0 && dm.h > 0) {
+		win_x = 0;
+		win_y = 0;
+		win_w = dm.w;
+		win_h = dm.h;
+	}
+
 	uint32_t win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI |
 			     (fullscreen ? (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS)
 					 : SDL_WINDOW_RESIZABLE);
-	void *win = sdl.CreateWindow("xnulinux", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-				     width, height, win_flags);
+	void *win = sdl.CreateWindow("xnulinux", win_x, win_y, win_w, win_h, win_flags);
 	if (!win) {
 		fprintf(stderr, "SDL_CreateWindow: %s\n", sdl.GetError());
 		sdl.Quit();
 		dlclose(sdl.lib);
 		return 1;
+	}
+	if (fullscreen) {
+		if (sdl.SetWindowPosition)
+			sdl.SetWindowPosition(win, 0, 0);
+		if (sdl.SetWindowSize && dm.w > 0 && dm.h > 0)
+			sdl.SetWindowSize(win, dm.w, dm.h);
 	}
 
 	void *ren = sdl.CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
