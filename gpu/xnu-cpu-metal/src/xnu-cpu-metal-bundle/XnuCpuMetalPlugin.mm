@@ -428,8 +428,11 @@ static std::unordered_map<uint32_t, __weak id> gIOSurfaceLastWrittenTexture;
 // A surface's writers before its last one that may not have written their pixels back yet: a frame that is not waited
 // for (-waitUntilScheduled) is still in flight when the next writer of its surface registers.
 static std::unordered_map<uint32_t, std::vector<__weak id>> gIOSurfaceEarlierWriters;
-// One copy between a surface's memory and a texture at a time (-syncToIOSurface, -syncFromIOSurfaceIfNeeded).
-static std::mutex gIOSurfaceCopyLock;
+// Striped per-surface copy locks so concurrent IOSurface textures do not serialize each other.
+static std::mutex gIOSurfaceCopyLocks[16];
+static std::mutex &xcmIOSurfaceCopyLock(IOSurfaceRef surf) {
+    return gIOSurfaceCopyLocks[IOSurfaceGetID(surf) & 15u];
+}
 
 static void xcmRecordIOSurfaceWriter(IOSurfaceRef surf, id cmdBuf, id texture) {
     if (!surf || !cmdBuf) return;
@@ -612,7 +615,7 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
                 void *base = nullptr;
                 size_t bpr = 0;
                 if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
-                    std::lock_guard<std::mutex> copy(gIOSurfaceCopyLock);
+                    std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
                     xm2v_texture_replace_region(_handle, 0, 0, 0, _width, _height, 1, 0, 0, base, bpr, 0);
                 }
             }
@@ -631,7 +634,7 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
             if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
                 bool ok;
                 {
-                    std::lock_guard<std::mutex> copy(gIOSurfaceCopyLock);
+                    std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
                     ok = xm2v_texture_get_bytes(_handle, base, bpr, 0, 0, 0, 0, _width, _height, 1, 0, 0);
                 }
                 if (!ok) {
@@ -737,17 +740,79 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     if (state != MTLPurgeableStateKeepCurrent) _purgeable = state;
     return prev;
 }
+static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
+    switch (fmt) {
+        case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm:
+        case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
+        case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Uint:
+        case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float:
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint:
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint:
+        case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float:
+        case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Uint:
+        case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float:
+        case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
+        case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Uint:
+        case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+        case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
+            return true;
+        default:
+            return false;
+    }
+}
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
     if (_handle) {
-        // The write-back below is the whole texture: what the surface holds now goes in first, or the rest of what was
-        // drawn into the surface since the last sync is lost to a write of one region.
-        if (_iosurface && level == 0 && slice == 0) [self syncFromIOSurfaceIfNeeded];
+        bool isSurfaceBase = (_iosurface && level == 0 && slice == 0);
+        bool full2D = (region.origin.x == 0 && region.origin.y == 0 && region.origin.z == 0 &&
+                       region.size.width == _width && region.size.height == _height && region.size.depth == 1);
+        // Partial writes only need existing IOSurface contents if the texture has not yet been synced in.
+        if (isSurfaceBase && !full2D) [self syncFromIOSurfaceIfNeeded];
         xm2v_texture_replace_region(_handle,
             region.origin.x, region.origin.y, region.origin.z,
             region.size.width, region.size.height, region.size.depth,
             level, slice, pixelBytes, bytesPerRow, bytesPerImage);
-        if (_iosurface && level == 0 && slice == 0) [self syncToIOSurface];
+        if (isSurfaceBase) {
+            bool copiedDirect = false;
+            if (pixelBytes && !_iosurfaceIsYCbCrBacking && xcmIsLinearDirectCopyFormat(_pixelFormat) &&
+                region.size.depth == 1 && region.origin.x + region.size.width <= _width &&
+                region.origin.y + region.size.height <= _height) {
+                size_t bpp = (size_t)xcmPixelFormatBpp(_pixelFormat);
+                size_t rowBytes = (size_t)region.size.width * bpp;
+                size_t srcStride = bytesPerRow ? (size_t)bytesPerRow : rowBytes;
+                if (srcStride >= rowBytes) {
+                    @synchronized(self) {
+                        if (_iosurface && IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+                            void *base = nullptr;
+                            size_t dstStride = 0;
+                            if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &dstStride) &&
+                                dstStride >= (size_t)(region.origin.x + region.size.width) * bpp) {
+                                std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
+                                const uint8_t *src = (const uint8_t *)pixelBytes;
+                                uint8_t *dst = (uint8_t *)base + (size_t)region.origin.y * dstStride + (size_t)region.origin.x * bpp;
+                                if (full2D && srcStride == dstStride) {
+                                    memcpy(dst, src, dstStride * (size_t)region.size.height);
+                                } else {
+                                    for (NSUInteger y = 0; y < region.size.height; y++)
+                                        memcpy(dst + y * dstStride, src + y * srcStride, rowBytes);
+                                }
+                                copiedDirect = true;
+                            }
+                            IOSurfaceUnlock(_iosurface, 0, nullptr);
+                            if (copiedDirect) {
+                                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+                                _iosurfaceSyncedIn = YES;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!copiedDirect) [self syncToIOSurface];
+        }
     }
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
@@ -1565,6 +1630,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
     NSMutableArray<XcmTexture *> *_dirtyIOSurfaceTextures;
     NSMutableArray *_retainedResources;
+    NSMutableArray<XcmBuffer *> *_fallbackBuffers;
     dispatch_group_t _handlersGroup;
     pthread_t _handlersThread;
     BOOL _committed;
@@ -2129,6 +2195,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
     [_cmdBuf retainResource:texture];
+    [(XcmTexture *)texture syncFromIOSurfaceIfNeeded];
     xm2v_blit_encoder_generate_mipmaps(_handle, ((XcmTexture *)texture)->_handle);
 }
 - (void)synchronizeResource:(id<MTLResource>)resource {
@@ -2187,8 +2254,22 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
 - (void)retainResource:(id)obj {
     if (!obj) return;
+    XcmBuffer *fb = nil;
+    if ([obj isKindOfClass:[XcmBuffer class]]) {
+        XcmBuffer *b = (XcmBuffer *)obj;
+        if (!b->_fallbackAliased && !b->_fallbackReadOnly && b->_fallbackPtr && b->_fallbackLen) fb = b;
+    } else if ([obj isKindOfClass:[XcmTexture class]]) {
+        XcmBuffer *b = ((XcmTexture *)obj)->_buffer;
+        if (b && !b->_fallbackAliased && !b->_fallbackReadOnly && b->_fallbackPtr && b->_fallbackLen) fb = b;
+    }
     @synchronized(self) {
-        if (!_retainedReleased) [_retainedResources addObject:obj];
+        if (!_retainedReleased) {
+            [_retainedResources addObject:obj];
+            if (fb) {
+                if (!_fallbackBuffers) _fallbackBuffers = [NSMutableArray array];
+                [_fallbackBuffers addObject:fb];
+            }
+        }
     }
 }
 - (void)markDirtyIOSurfaceTexture:(XcmTexture *)tex {
@@ -2295,6 +2376,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         _retainedReleased = YES;
         toRelease = [_retainedResources copy];
         [_retainedResources removeAllObjects];
+        [_fallbackBuffers removeAllObjects];
     }
     if (toRelease.count && _handle &&
         (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) == MTLCommandBufferStatusError) {
@@ -2315,7 +2397,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (void)commit {
     BOOL needsWait = NO;
     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
-    NSArray *retSnapshot = nil;
+    NSArray<XcmBuffer *> *fbSnapshot = nil;
     @synchronized(self) {
         if (_committed) return;
         _committed = YES;
@@ -2330,16 +2412,11 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex displayWritePending];
         }
         nRet = _retainedResources.count;
-        if (nRet) retSnapshot = [_retainedResources copy];
+        if (_fallbackBuffers.count) fbSnapshot = [_fallbackBuffers copy];
         needsWait = (nSched || nComp || nDirty || nRet);
     }
-    for (id res in retSnapshot) {
-        if ([res isKindOfClass:[XcmBuffer class]]) {
-            [(XcmBuffer *)res syncFromFallbackHostMemory];
-        } else if ([res isKindOfClass:[XcmTexture class]]) {
-            XcmBuffer *b = ((XcmTexture *)res)->_buffer;
-            if (b) [b syncFromFallbackHostMemory];
-        }
+    for (XcmBuffer *b in fbSnapshot) {
+        [b syncFromFallbackHostMemory];
     }
     if (xcmTraceOn()) fprintf(stderr, "XCM commit cb=%p sched=%lu comp=%lu dirty=%lu ret=%lu\n",
                               (__bridge void *)self, (unsigned long)nSched,
@@ -2713,114 +2790,132 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
                          (((uintptr_t)pointer & (pageSz - 1)) == 0) &&
                          ((length & (pageSz - 1)) == 0);
     bool triedAlias = false;
+    int writable = -1; // -1 unknown, 0 read-only, 1 writable (avoid duplicate mach_vm_region scans)
+    Xm2vBuffer *reusableFallback = nullptr;
     // Only import caller memory directly via VK_EXT_external_memory_host when the
     // caller supplies a deallocator (transferring exclusive ownership until dealloc).
     // With deallocator == nil, callers such as CoreAnimation can unmap `pointer`
     // while in-flight command buffers are still executing in lavapipe (causing
     // EXC_BAD_ACCESS in util_copy_box).
-    if (!sForceNoCopyFallback && deallocator && callerAligned && xcmRangeIsFullyWritable(pointer, length)) {
-        triedAlias = true;
-        Xm2vBuffer *ab = xm2v_buffer_new_page_aligned(gXm2vDevice, length, opts, pointer);
-        if (ab) {
-            void *gpuPtr = xm2v_buffer_contents(ab);
-            if (gpuPtr && (((uintptr_t)gpuPtr & (pageSz - 1)) == 0)) {
-                kern_return_t kr = KERN_SUCCESS;
-                vm_prot_t curProt = 0;
-                if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
-                    XcmBuffer *buf = [[XcmBuffer alloc] initWithHandle:ab device:self options:opts];
-                    if (buf) {
-                        buf->_fallbackPtr = pointer;
-                        buf->_fallbackLen = length;
-                        buf->_fallbackDeallocator = [deallocator copy];
-                        buf->_fallbackAliased = YES;
-                        xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
-                        uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (n == 1) {
-                            os_log_info(OS_LOG_DEFAULT,
-                                        "XnuCpuMetal: newBufferWithBytesNoCopy using mach_vm_remap physical-page aliasing (page=%zu)",
-                                        pageSz);
+    if (!sForceNoCopyFallback && deallocator && callerAligned) {
+        writable = xcmRangeIsFullyWritable(pointer, length) ? 1 : 0;
+        if (writable) {
+            triedAlias = true;
+            Xm2vBuffer *ab = xm2v_buffer_new_page_aligned(gXm2vDevice, length, opts, pointer);
+            if (ab) {
+                void *gpuPtr = xm2v_buffer_contents(ab);
+                if (gpuPtr && (((uintptr_t)gpuPtr & (pageSz - 1)) == 0)) {
+                    kern_return_t kr = KERN_SUCCESS;
+                    vm_prot_t curProt = 0;
+                    if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
+                        XcmBuffer *buf = [[XcmBuffer alloc] initWithHandle:ab device:self options:opts];
+                        if (buf) {
+                            buf->_fallbackPtr = pointer;
+                            buf->_fallbackLen = length;
+                            buf->_fallbackDeallocator = [deallocator copy];
+                            buf->_fallbackAliased = YES;
+                            xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
+                            uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (n == 1) {
+                                os_log_info(OS_LOG_DEFAULT,
+                                            "XnuCpuMetal: newBufferWithBytesNoCopy using mach_vm_remap physical-page aliasing (page=%zu)",
+                                            pageSz);
+                            }
+                            xcmMaybeLogNoCopyStats();
+                            return buf;
                         }
-                        xcmMaybeLogNoCopyStats();
-                        return buf;
+                    } else {
+                        uint64_t n = gNoCopyFallbackRemapErr.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (n <= 10 || (n % 256) == 0) {
+                            os_log_info(OS_LOG_DEFAULT,
+                                        "XnuCpuMetal: NoCopy mach_vm_remap failed (kr=%d curProt=0x%x count=%llu ptr=%p len=%lu gpu=%p), using bounded fallback",
+                                        kr, curProt, (unsigned long long)n, pointer, (unsigned long)length, gpuPtr);
+                        }
                     }
                 }
+                // Keep `ab` so the fallback path below reuses it instead of doing a second GPU allocation + copy.
+                reusableFallback = ab;
             }
-            xm2v_buffer_release(ab);
         }
     }
     void *ctx = (!sForceNoCopyFallback && deallocator) ? (__bridge_retained void *)[deallocator copy] : nullptr;
     Xm2vBuffer *b = (sForceNoCopyFallback || !deallocator) ? nullptr :
         xm2v_buffer_new_no_copy_dealloc(gXm2vDevice, pointer, length, opts,
                                         ctx ? xcmBufferDeallocCallback : nullptr, ctx);
-    if (!b) {
-        if (ctx) (void)(__bridge_transfer id)ctx;
-        b = callerAligned
+    if (b) {
+        if (reusableFallback) xm2v_buffer_release(reusableFallback);
+        return [[XcmBuffer alloc] initWithHandle:b device:self options:opts];
+    }
+    if (ctx) (void)(__bridge_transfer id)ctx;
+    // Only allocate a dedicated Placement heap when aliasing with a deallocator; deallocator == nil
+    // never aliases and should sub-allocate from Metal2Vulkan's pooled buffer heap instead of
+    // creating a dedicated VkDeviceMemory + DRM blob + kernel pin per buffer.
+    b = reusableFallback ? reusableFallback :
+        ((deallocator && callerAligned)
             ? xm2v_buffer_new_page_aligned(gXm2vDevice, length, opts, pointer)
-            : xm2v_buffer_new(gXm2vDevice, length, opts, pointer);
-        if (!b) return nil;
-        XcmBuffer *buf = [[XcmBuffer alloc] initWithHandle:b device:self options:opts];
-        if (!buf) return nil;
-        buf->_fallbackPtr = pointer;
-        buf->_fallbackLen = length;
-        if (deallocator) buf->_fallbackDeallocator = [deallocator copy];
+            : xm2v_buffer_new(gXm2vDevice, length, opts, pointer));
+    if (!b) return nil;
+    XcmBuffer *buf = [[XcmBuffer alloc] initWithHandle:b device:self options:opts];
+    if (!buf) { xm2v_buffer_release(b); return nil; }
+    buf->_fallbackPtr = pointer;
+    buf->_fallbackLen = length;
+    if (deallocator) buf->_fallbackDeallocator = [deallocator copy];
 
-        // True zero-copy physical-page aliasing: only when caller supplies a deallocator
-        // (transferring exclusive VA ownership until dealloc). With deallocator == nil,
-        // callers such as CoreAnimation can unmap `pointer` concurrently with async
-        // buffer release, which would cause VM_FLAGS_OVERWRITE in dealloc to hit
-        // EXC_GUARD / GUARD_TYPE_VIRT_MEMORY / DEALLOC_GAP or clobber a reused VA.
-        void *gpuPtr = xm2v_buffer_contents(b);
-        bool aligned = callerAligned &&
-                       (gpuPtr != nullptr) &&
-                       (((uintptr_t)gpuPtr & (pageSz - 1)) == 0);
-        if (!deallocator) {
-            gNoCopyFallbackNoDeallocator.fetch_add(1, std::memory_order_relaxed);
-            xcmAtomicMax(gNoCopyMaxNoDeallocLen, (uint64_t)length);
-            if (aligned && !xcmRangeIsFullyWritable(pointer, length)) {
-                buf->_fallbackReadOnly = YES;
-                gNoCopyFallbackReadOnly.fetch_add(1, std::memory_order_relaxed);
+    // True zero-copy physical-page aliasing: only when caller supplies a deallocator
+    // (transferring exclusive VA ownership until dealloc). With deallocator == nil,
+    // callers such as CoreAnimation can unmap `pointer` concurrently with async
+    // buffer release, which would cause VM_FLAGS_OVERWRITE in dealloc to hit
+    // EXC_GUARD / GUARD_TYPE_VIRT_MEMORY / DEALLOC_GAP or clobber a reused VA.
+    void *gpuPtr = xm2v_buffer_contents(b);
+    bool aligned = callerAligned &&
+                   (gpuPtr != nullptr) &&
+                   (((uintptr_t)gpuPtr & (pageSz - 1)) == 0);
+    if (!deallocator) {
+        gNoCopyFallbackNoDeallocator.fetch_add(1, std::memory_order_relaxed);
+        xcmAtomicMax(gNoCopyMaxNoDeallocLen, (uint64_t)length);
+        if (callerAligned && !xcmRangeIsFullyWritable(pointer, length)) {
+            buf->_fallbackReadOnly = YES;
+            gNoCopyFallbackReadOnly.fetch_add(1, std::memory_order_relaxed);
+        }
+        xcmMaybeLogNoCopyStats();
+    } else if (!aligned) {
+        uint64_t n = gNoCopyFallbackUnaligned.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 256) == 0) {
+            os_log_info(OS_LOG_DEFAULT,
+                        "XnuCpuMetal: NoCopy alias skipped (unaligned, count=%llu ptr=%p len=%lu gpu=%p page=%zu)",
+                        (unsigned long long)n, pointer, (unsigned long)length, gpuPtr, pageSz);
+        }
+    } else if (writable == 0 || (writable < 0 && !xcmRangeIsFullyWritable(pointer, length))) {
+        buf->_fallbackReadOnly = YES;
+        uint64_t n = gNoCopyFallbackReadOnly.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 256) == 0) {
+            os_log_info(OS_LOG_DEFAULT,
+                        "XnuCpuMetal: NoCopy alias skipped (read-only mapping, count=%llu ptr=%p len=%lu)",
+                        (unsigned long long)n, pointer, (unsigned long)length);
+        }
+    } else if (!triedAlias) {
+        kern_return_t kr = KERN_SUCCESS;
+        vm_prot_t curProt = 0;
+        if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
+            buf->_fallbackAliased = YES;
+            xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
+            uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n == 1) {
+                os_log_info(OS_LOG_DEFAULT,
+                            "XnuCpuMetal: newBufferWithBytesNoCopy using mach_vm_remap physical-page aliasing (page=%zu)",
+                            pageSz);
             }
             xcmMaybeLogNoCopyStats();
-        } else if (!aligned) {
-            uint64_t n = gNoCopyFallbackUnaligned.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n <= 5 || (n % 256) == 0) {
+        } else {
+            uint64_t n = gNoCopyFallbackRemapErr.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 10 || (n % 256) == 0) {
                 os_log_info(OS_LOG_DEFAULT,
-                            "XnuCpuMetal: NoCopy alias skipped (unaligned, count=%llu ptr=%p len=%lu gpu=%p page=%zu)",
-                            (unsigned long long)n, pointer, (unsigned long)length, gpuPtr, pageSz);
-            }
-        } else if (!xcmRangeIsFullyWritable(pointer, length)) {
-            buf->_fallbackReadOnly = YES;
-            uint64_t n = gNoCopyFallbackReadOnly.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n <= 5 || (n % 256) == 0) {
-                os_log_info(OS_LOG_DEFAULT,
-                            "XnuCpuMetal: NoCopy alias skipped (read-only mapping, count=%llu ptr=%p len=%lu)",
-                            (unsigned long long)n, pointer, (unsigned long)length);
-            }
-        } else if (!triedAlias) {
-            kern_return_t kr = KERN_SUCCESS;
-            vm_prot_t curProt = 0;
-            if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
-                buf->_fallbackAliased = YES;
-                xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
-                uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n == 1) {
-                    os_log_info(OS_LOG_DEFAULT,
-                                "XnuCpuMetal: newBufferWithBytesNoCopy using mach_vm_remap physical-page aliasing (page=%zu)",
-                                pageSz);
-                }
-                xcmMaybeLogNoCopyStats();
-            } else {
-                uint64_t n = gNoCopyFallbackRemapErr.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n <= 10 || (n % 256) == 0) {
-                    os_log_info(OS_LOG_DEFAULT,
-                                "XnuCpuMetal: NoCopy mach_vm_remap failed (kr=%d curProt=0x%x count=%llu ptr=%p len=%lu gpu=%p), using bounded fallback",
-                                kr, curProt, (unsigned long long)n, pointer, (unsigned long)length, gpuPtr);
-                }
+                            "XnuCpuMetal: NoCopy mach_vm_remap failed (kr=%d curProt=0x%x count=%llu ptr=%p len=%lu gpu=%p), using bounded fallback",
+                            kr, curProt, (unsigned long long)n, pointer, (unsigned long)length, gpuPtr);
             }
         }
-        return buf;
     }
-    return [[XcmBuffer alloc] initWithHandle:b device:self options:opts];
+    return buf;
 }
 static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     if (!gXm2vDevice || !desc) return nil;
@@ -2959,7 +3054,8 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
         CFRetain(surface);
         tex->_iosurface = surface;
         tex->_iosurfacePlane = plane;
-        [tex syncFromIOSurfaceIfNeeded];
+        // Defer syncFromIOSurfaceIfNeeded until the first read/load/copy so render targets
+        // cleared with MTLLoadActionClear skip a wasted full-surface CPU->GPU upload.
     }
     return tex;
 }
