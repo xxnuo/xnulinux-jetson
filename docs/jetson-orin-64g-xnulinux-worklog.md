@@ -228,3 +228,38 @@ fki: xnu: no L1 table for the top window
 ![Orin Milestone 2 Multi-App Desktop](images/orin-macos-m2-apps.jpg)
 
 ![Thor Milestone 2 Multi-App Desktop](images/thor-macos-m2-apps.jpg)
+
+---
+
+## 14. 本地显示器直出、Selkies 远程桌面与体验调优（2026-11-28）
+
+为实现物理显示器直接全屏体验 macOS 桌面并完善浏览器端低延迟远程访问，在不中断双机现网环境的前提下完成本地显示接管、机型身份持久化、Orin 拖动卡顿治理及 Selkies（方案 A）HTTPS 清晰度调优：
+
+### 14.1 物理显示器全屏接管（[xnu-display.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-display.sh)、[xnu-sdl-viewer.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c)）
+- **独立裸 Xorg 全屏服务（提交 `5020e53`）**：[xnu-display.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-display.sh) 提供 `start|stop|restart|status|stop-all`，停止 `gdm3` 与 `xnu-stream` 后通过 `systemd-run` 在 `Xorg :0 vt1` 全屏无边框运行 `xnu-sdl-viewer`（自动识别 `user.slice` `AllowedCPUs` 绑核、每 2 秒巡检 DRM 连接状态实现热插拔 `xrandr --auto` 重排）；`stop` 可立即恢复 Ubuntu `gdm3` 而不中止后台 `xnu.ko`。
+- **WM-less 几何与原生 `1920x1080` 修复（提交 `e11c93a`）**：修复裸 Xorg 无窗口管理器下按帧缓冲尺寸创建 `2560x1600+-320+-260` 窗口导致的裁切黑边——全屏前通过 `SDL_GetDesktopDisplayMode` 读取显示器分辨率并强制 `SDL_SetWindowPosition(0, 0)` + `SDL_SetWindowSize`；同时针对当前 `mac-work.img` 下 `2560x1600` 仅绘制左上角 `1280x800` 区域的问题，双机切换至原生 **`1920x1080`**，Orin 实测 `xwininfo` 为 `1920x1080+0+0` 且 100% 铺满画面。
+- **鼠标指针可见性修复（提交 `e440e58`）**：因 [XnuDisplay.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisplay/XnuDisplay.cpp) 的 Layer 1 硬件光标未合成进 `/dev/xnu-fb`，移除 `-nocursor` 与 `SDL_ShowCursor(0)` 并以 `xsetroot -cursor_name left_ptr` 保持与 `EV_ABS` 1:1 对齐的宿主箭头光标。
+
+### 14.2 机型身份持久化
+- 在两机 `/var/tmp/xnu-identity.conf` 持久化写入 `XNU_PRODUCT_NAME`，并在模块参数 `/sys/module/xnu/parameters/product_name` 实测生效：
+  - **Jetson AGX Orin 64G (`gpu`)**：`LazyCat AI Pod X3`
+  - **Jetson AGX Thor 128G (`thor1-2`)**：`LazyCat AI Pod X5 T5000`
+
+### 14.3 Orin 拖动卡顿根因排查与优化（提交 `0640144`）
+- **定位到的三项宿主机瓶颈**：
+  1. 重启后未锁定频率，Orin GPU 降至 **`306 MHz`**（峰值 `1300.5 MHz` 的 23.5%）、`cpu1`/`cpu2` 降至 **`729.6 MHz`**；
+  2. 旧版 `xnu-sdl-viewer` 每秒 60 次无条件整帧上传 `8.3 MB` 纹理并高频透传未合并的 `SDL_MOUSEMOTION`，单核占用达 **`76.7%`**；
+  3. `CPUS=10` 仅留 2 个宿主核给 `virgl`/`Xorg`/`viewer`/`selkies` 争抢。
+- **优化措施与前后对比**：
+  - 执行 `sudo jetson_clocks` 锁定 Orin **GPU `1300.5 MHz`、CPU `2201.6 MHz`**；
+  - [xnu-sdl-viewer.c](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c) 引入影子缓冲脏行 `memcmp` 扫描与局部 `SDL_UpdateTexture`、静止跳过重绘及 2 ms 事件轮询合并：`xnu-sdl-viewer` CPU 占用从 **`76.7%` 降至 `10.4%`**（Thor `6.7%`）；
+  - Orin 改用 **`CPUS=9`**（宿主保留 `0-2` 三核）；`XnuDisplay` 平均等帧像素耗时由 **`17.9 ms` 降至 `7.0 ms`**（瞬时峰值由 `12–20 FPS` 提升至 **`32 FPS`**）。
+- **剩余动效瓶颈记录**：Orin 上 macOS 27 复杂透明动效受限于“Metal → `metal2vulkan` → Hostcall → 4 线程 `virglrenderer` Venus”单核命令翻译开销、Stage 1 每帧 8.3 MB CPU 拷贝，以及 [XnuDisplay.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisplay/XnuDisplay.cpp) 桌面/光标层交替时持续刷 `XnuDisplay: swap layers ...` 日志的小 Bug（开启 macOS“降低透明度”可显著缓解）。
+
+### 14.4 Selkies 方案 A 远程桌面与 HTTPS/画质调优（提交 `1de9840`、`595e0aa`）
+- **部署与架构（[xnu-selkies.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-selkies.sh)）**：在双机 `~/venvs/selkies` 安装 `selkies==2.2.1` + `pixelflux==2.2.3` + `pcmflux==2.2.1`，直接附着 `DISPLAY=:0` 并桥接 `xnu-audio-recv.py`（UDP `47130` → PipeWire）；无头 Thor 自动 `xrandr --fb 1920x1080` + `XMoveResizeWindow` 至 `1920x1080+0+0`。
+- **双机编码器与开销实测（均绑定 `HOSTCPUS`）**：
+  - **Orin (`https://192.168.1.107:8080/`)**：`pixelflux` 启用 **Tegra V4L2 硬件 H.264**（`USE_CPU=false`），推流期间 `selkies` CPU **`8.4%`**（空闲 `4.9%`），4.01s 实测 `4.78 Mbps`。
+  - **Thor (`https://192.168.1.198:8080/`)**：因 `pixelflux 2.2.3` 在 T264 上 Tegra V4L2 探测失败（`os error 22`），脚本探测后自动回退单线程 `x264`（`USE_CPU=true`），推流 CPU **`13.1%`**（空闲 `3.4%`），4.02s 实测 `2.90 Mbps`。
+- **HTTPS 与清晰度修正**：自动生成含本机 IP SAN 的自签名证书并开启 `--enable-https=true` 解决浏览器 WebCodecs 安全上下文报错（双端 `curl -skI` 返回 `HTTP/1.1 200 OK`）；千兆内网调优为 `BITRATE=25000,2000-100000`、`VIDEO_MAX_QP=24`、`VIDEO_MIN_QP=10`、`VIDEO_CRF=16,5-40`、`VIDEO_FULLCOLOR=true`、`CONGESTION_CONTROL=false`。
+- **方案 A vs 方案 B 评估结论**：Orin 在 1080p60 下方案 A 已走 Tegra V4L2 硬编，CPU 与延迟开销（~1 帧、`8.4%` CPU）很小；若后续需在 Thor 消除软编瓶颈或推送 `2560x1600@60` HiDPI，再实施直读 `/dev/xnu-fb` → GStreamer `nvv4l2h264enc` 的方案 B。

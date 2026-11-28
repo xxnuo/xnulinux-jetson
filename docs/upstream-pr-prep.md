@@ -92,6 +92,12 @@
 - **涉及文件**：`fki-ko/{fki_hostcall.c,fki_common.c}`、`gpu/xnu-drm/xnudrmd_virgl.c`、`gpu/xnu-m2v-remote/`、`kexts/{XnuDisk,XnuDisplay,XnuEthernet}/`、`scripts/{vm-net-up.sh,xnulinux-boot.sh}`、`tools/hosted/{darwin-bench.c,vk-ai-probe.c,xnu-sdl-viewer.c,xnu-evdev-forward.py,xnu-audio/}`
 - **拆分建议**：拆分为“FKI 忙等与缓冲池”、“Jumbo MTU 与 NetworkManager”、“XnuDisplay/XnuEthernet/XnuDisk”、“`tools/hosted/` 外设与基准工具”独立提交。
 
+### PR 11：Milestone 1–3 与本地/远程桌面生态工具（可按主题继续拆分）
+
+- **涉及提交**：`cfeee5d`、`bc26932`、`a93ef4f`、`b224b3d`、`5020e53`、`e11c93a`、`e440e58`、`0640144`、`1de9840`、`595e0aa`
+- **涉及文件**：`fki-ko/{fki.h,fki_common.c,fki_hostcall.c}`、`xnu-ko/xnu_main.c`、`gpu/xnu-drm/{Makefile,xnudrmd.c,xnudrmd_virgl.c}`、`gpu/xnu-cpu-metal/`、`kexts/{XnuDisplay,XnuDisk,XnuEthernet,XnuInput}/`、`scripts/{xnulinux-boot.sh,xnu-tune-host.sh}`、`tools/hosted/{Makefile,xnu-sdl-viewer.c,xnu-stream-server.c,xnu-display.sh,xnu-selkies.sh,xnu-clip-sync.py,xnu-share.sh,xnu-nvdec-bridge.sh,dmabuf-scanout-probe.c,xnu-ai-bridge/,xnu-audio/}`
+- **核心改进**：零拷贝 `/dev/xnu-fb`、2560x1600 HiDPI 与 1000 Hz HID 输入、持久 `en0` MAC、8 槽 SHM Hostcall 池、4 线程 `xnudrmd`、`O_DIRECT` 零拷贝 `XnuDisk`、`metal2vulkan` `copy_in_untagged` 修复、cpuset/workqueue 强隔离防 Tegra WDT、裸 Xorg 全屏显示接管 `xnu-display.sh`、脏行增量更新 `xnu-sdl-viewer` 及 HTTPS Selkies 远程桌面脚本 `xnu-selkies.sh`。
+
 ## 3. 提 PR 前统一检查清单
 
 1. **分支隔离**：从最新 `upstream/main` 为每个 PR 创建独立分支，仅 `cherry-pick` 对应文件改动，不包含 `docs/jetson-orin-64g-xnulinux-worklog.md`、`docs/images/{orin,thor}-*.jpg`、`docs/upstream-pr-prep.md` 与 `.gitignore`。
