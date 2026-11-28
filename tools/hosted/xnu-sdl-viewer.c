@@ -41,6 +41,7 @@ struct xnu_fb_info {
 #define SDL_TEXTUREACCESS_STREAMING   1
 
 #define SDL_QUIT                      0x100u
+#define SDL_WINDOWEVENT               0x200u
 #define SDL_KEYDOWN                   0x300u
 #define SDL_KEYUP                     0x301u
 #define SDL_MOUSEMOTION               0x400u
@@ -144,6 +145,10 @@ struct sdl_display_mode {
 	int w, h;
 	int refresh_rate;
 	void *driverdata;
+};
+
+struct sdl_rect {
+	int x, y, w, h;
 };
 
 struct sdl_api {
@@ -332,6 +337,33 @@ static void release_held_mods(struct viewer_input *vi)
 		write_events(&vi->in_fd, vi->in_path, rel, n);
 	}
 	vi->held_mods = 0;
+}
+
+static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
+			 int *has_abs, int abs_x, int abs_y,
+			 int32_t *rel_dx, int32_t *rel_dy)
+{
+	struct xnu_ev out[4];
+	size_t n = 0;
+
+	if (*rel_dx || *rel_dy) {
+		if (*rel_dx)
+			out[n++] = (struct xnu_ev){ EV_REL, REL_X, *rel_dx };
+		if (*rel_dy)
+			out[n++] = (struct xnu_ev){ EV_REL, REL_Y, *rel_dy };
+		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		write_events(&vi->in_fd, vi->in_path, out, n);
+		*rel_dx = 0;
+		*rel_dy = 0;
+		n = 0;
+	}
+	if (*has_abs) {
+		out[n++] = (struct xnu_ev){ EV_ABS, ABS_X, scale_coord(abs_x, coord_w) };
+		out[n++] = (struct xnu_ev){ EV_ABS, ABS_Y, scale_coord(abs_y, coord_h) };
+		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		write_events(&vi->in_fd, vi->in_path, out, n);
+		*has_abs = 0;
+	}
 }
 
 static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, int coord_w, int coord_h,
@@ -677,59 +709,135 @@ int main(int argc, char **argv)
 		.held_mods = 0,
 	};
 	const uint32_t period_ms = (uint32_t)(1000 / fps);
+	uint32_t next_frame_ms = sdl.GetTicks();
+	uint8_t *shadow = NULL;
+	size_t shadow_bytes = 0;
+	int force_full = 1;
 
 	while (!g_stop) {
-		uint32_t t0 = sdl.GetTicks();
 		int coord_w = width, coord_h = height;
 		get_coord_space(&sdl, win, ren, width, height, &coord_w, &coord_h);
 
+		int has_abs = 0, abs_x = 0, abs_y = 0;
+		int32_t rel_dx = 0, rel_dy = 0;
 		union sdl_event ev;
 		while (sdl.PollEvent(&ev)) {
 			if (ev.type == SDL_QUIT) {
 				g_stop = 1;
 				break;
 			}
+			if (ev.type == SDL_WINDOWEVENT) {
+				force_full = 1;
+				continue;
+			}
+			if (ev.type == SDL_MOUSEMOTION) {
+				if (vi.rel_grab) {
+					rel_dx += ev_i32(&ev, 28);
+					rel_dy += ev_i32(&ev, 32);
+				} else {
+					abs_x = ev_i32(&ev, 20);
+					abs_y = ev_i32(&ev, 24);
+					has_abs = 1;
+				}
+				continue;
+			}
+			flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
 			handle_event(&sdl, &ev, coord_w, coord_h, &vi);
 		}
+		flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
 		if (g_stop)
 			break;
 
-		if (is_dev_fb && fb_fd >= 0 && ioctl(fb_fd, XNU_FB_GET_INFO, &fb_info) == 0 && fb_info.size > 0) {
-			uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
-			if ((size_t)fb_info.size != fb_map_bytes) {
-				if (fb_map) {
-					munmap(fb_map, fb_map_bytes);
-					fb_map = NULL;
+		uint32_t now = sdl.GetTicks();
+		if ((int32_t)(now - next_frame_ms) >= 0) {
+			next_frame_ms = now + period_ms;
+
+			if (is_dev_fb && fb_fd >= 0 && ioctl(fb_fd, XNU_FB_GET_INFO, &fb_info) == 0 && fb_info.size > 0) {
+				uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
+				if ((size_t)fb_info.size != fb_map_bytes) {
+					if (fb_map) {
+						munmap(fb_map, fb_map_bytes);
+						fb_map = NULL;
+					}
+					fb_map_bytes = (size_t)fb_info.size;
+					force_full = 1;
 				}
-				fb_map_bytes = (size_t)fb_info.size;
+				fb_stride = new_stride;
+				if (!user_width && !user_height && fb_info.width > 0 && fb_info.height > 0 &&
+				    ((int)fb_info.width != width || (int)fb_info.height != height)) {
+					width = (int)fb_info.width;
+					height = (int)fb_info.height;
+					void *new_tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+									  SDL_TEXTUREACCESS_STREAMING, width, height);
+					if (new_tex) {
+						sdl.DestroyTexture(tex);
+						tex = new_tex;
+						sdl.RenderSetLogicalSize(ren, width, height);
+						force_full = 1;
+					}
+				}
 			}
-			fb_stride = new_stride;
-			if (!user_width && !user_height && fb_info.width > 0 && fb_info.height > 0 &&
-			    ((int)fb_info.width != width || (int)fb_info.height != height)) {
-				width = (int)fb_info.width;
-				height = (int)fb_info.height;
-				void *new_tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
-								  SDL_TEXTUREACCESS_STREAMING, width, height);
-				if (new_tex) {
-					sdl.DestroyTexture(tex);
-					tex = new_tex;
-					sdl.RenderSetLogicalSize(ren, width, height);
+
+			refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
+			if (fb_map && fb_map_bytes >= (size_t)height * (size_t)fb_stride) {
+				if (shadow_bytes != fb_map_bytes) {
+					uint8_t *ns = realloc(shadow, fb_map_bytes);
+					if (ns) {
+						shadow = ns;
+						shadow_bytes = fb_map_bytes;
+					} else {
+						free(shadow);
+						shadow = NULL;
+						shadow_bytes = 0;
+					}
+					force_full = 1;
+				}
+
+				const size_t row_bytes = (size_t)width * 4u;
+				int y_min = height, y_max = -1;
+				if (force_full || !shadow) {
+					y_min = 0;
+					y_max = height - 1;
+				} else {
+					const uint8_t *src = (const uint8_t *)fb_map;
+					for (int y = 0; y < height; y++) {
+						size_t off = (size_t)y * (size_t)fb_stride;
+						if (memcmp(src + off, shadow + off, row_bytes) != 0) {
+							if (y < y_min)
+								y_min = y;
+							y_max = y;
+						}
+					}
+				}
+
+				if (y_min <= y_max) {
+					const uint8_t *src = (const uint8_t *)fb_map;
+					if (shadow) {
+						for (int y = y_min; y <= y_max; y++) {
+							size_t off = (size_t)y * (size_t)fb_stride;
+							memcpy(shadow + off, src + off, row_bytes);
+						}
+					}
+					struct sdl_rect rect = { 0, y_min, width, y_max - y_min + 1 };
+					sdl.UpdateTexture(tex, &rect, src + (size_t)y_min * (size_t)fb_stride,
+							  (int)fb_stride);
+					sdl.RenderClear(ren);
+					sdl.RenderCopy(ren, tex, NULL, NULL);
+					sdl.RenderPresent(ren);
+					force_full = 0;
 				}
 			}
 		}
 
-		refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
-		sdl.RenderClear(ren);
-		if (fb_map && fb_map_bytes >= (size_t)height * (size_t)fb_stride) {
-			sdl.UpdateTexture(tex, NULL, fb_map, (int)fb_stride);
-			sdl.RenderCopy(ren, tex, NULL, NULL);
-		}
-		sdl.RenderPresent(ren);
-
-		uint32_t elapsed = sdl.GetTicks() - t0;
-		if (elapsed < period_ms)
-			sdl.Delay(period_ms - elapsed);
+		now = sdl.GetTicks();
+		int32_t rem = (int32_t)(next_frame_ms - now);
+		if (rem > 2)
+			rem = 2;
+		if (rem > 0)
+			sdl.Delay((uint32_t)rem);
 	}
+
+	free(shadow);
 
 	if (fb_map)
 		munmap(fb_map, fb_map_bytes);

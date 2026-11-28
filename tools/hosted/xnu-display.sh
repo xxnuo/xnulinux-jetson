@@ -9,7 +9,10 @@ VIEWER="${VIEWER:-$SCRIPT_DIR/xnu-sdl-viewer}"
 FB_PATH="${FB_PATH:-/dev/xnu-fb}"
 INPUT_PATH="${INPUT_PATH:-/var/tmp/xnu-input}"
 FPS="${FPS:-60}"
-HOSTCPUS="${HOSTCPUS:-0,1}"
+if [ -z "${HOSTCPUS:-}" ]; then
+	HOSTCPUS=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
+	HOSTCPUS=${HOSTCPUS:-0,1}
+fi
 VIEWER_USER="${VIEWER_USER:-nvidia}"
 XINITRC="/run/xnu-display-xinitrc"
 
