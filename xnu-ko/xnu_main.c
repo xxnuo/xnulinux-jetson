@@ -9,12 +9,14 @@
  *        module through linux64_hook (the interface: linux64_abi.h).
  */
 #include <linux/module.h>
+#ifdef __KERNEL__
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#endif
 #include "../fki-ko/fki.h"
 #include "xrt.h"
 #include "macho.h"
@@ -163,6 +165,7 @@ static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its L
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * (u64_t)fb_height * 4ULL : 0ULL)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
 
+#ifdef __KERNEL__
 struct xnu_fb_info {
 	__u32 width;
 	__u32 height;
@@ -172,6 +175,7 @@ struct xnu_fb_info {
 	__u64 seq;
 };
 #define XNU_FB_GET_INFO _IOR('F', 1, struct xnu_fb_info)
+#endif
 /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
 static char *hostdisk;
 static int hostdisk_rw;
@@ -1864,6 +1868,7 @@ static int monitor_fn(void *arg)
 
 /* The framebuffer to fb_dump every fb_dump_ms (a host thread: plain Linux context, XNU keeps running on its CPU). */
 static void *fb_thread;
+#ifdef __KERNEL__
 static atomic64_t fb_seq = ATOMIC64_INIT(0);
 static atomic64_t fb_sample_hash = ATOMIC64_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(fb_wait);
@@ -1910,6 +1915,7 @@ static void xnu_fb_check_seq(void)
 		wake_up_interruptible(&fb_wait);
 	}
 }
+#endif
 
 static int fb_fn(void *arg)
 {
@@ -1921,14 +1927,17 @@ static int fb_fn(void *arg)
 		fki_msleep(ms > 0 ? ms : 200);
 		if (READ_ONCE(fb_dump_ms) > 0 && !fki_thread_should_stop()) {
 			fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+#ifdef __KERNEL__
 			atomic64_inc(&fb_seq);
 			wake_up_interruptible(&fb_wait);
+#endif
 		}
 	}
 	fki_file_close(f);
 	return 0;
 }
 
+#ifdef __KERNEL__
 static void xnu_fb_vma_open(struct vm_area_struct *vma)
 {
 	(void)vma;
@@ -2113,6 +2122,10 @@ static void xnu_fb_deregister(void)
 		wait_event_timeout(xnu_fb_close_wait, atomic_read(&xnu_fb_users) == 0, 5 * HZ);
 	}
 }
+#else
+static inline void xnu_fb_register(void) {}
+static inline void xnu_fb_deregister(void) {}
+#endif
 
 /*
  * Pure EL0 load-time binary patching:
@@ -2784,6 +2797,10 @@ static int run_m2b(void)
 	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
+	if (want >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb with the image and the boot data is more than XNU takes, by (bytes)", want - XNU_MEM_MAX + 1);
+		return -22;
+	}
 	int err = fki_contig_alloc(want, &img.region);
 	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
 	logkv("xnu: contiguous DRAM at phys", img.region.pa);
@@ -2843,6 +2860,10 @@ static int run_m2b_el0(void)
 	u64_t overhead = image_off + image_size + 0x60000 + BOOT_EXTRA;
 	if (overhead < image_off || ram_bytes > (~0ULL) - overhead) { logs("xnu: ram_mb overflow"); return -22; }
 	u64_t want = overhead + ram_bytes;
+	if (want >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb with the image and the boot data is more than XNU takes, by (bytes)", want - XNU_MEM_MAX + 1);
+		return -22;
+	}
 	/*
 	 * All of DRAM goes below the kernel (LINUX64_EL0_APERTURE_VA: XNU's physical aperture, the host's permanent
 	 * linear mapping in 2 MiB frames), so that it takes none of the room after the kernel's link address, which

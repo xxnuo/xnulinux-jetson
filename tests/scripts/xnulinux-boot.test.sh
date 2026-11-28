@@ -167,8 +167,10 @@ boot; boot stop
 check "fki.ko not loaded at the start: loaded with its boot unit's carve-out, not the default one" \
   called '^insmod fki-ko/fki.ko carve_base=0x400000000 carve_mb=4060'
 FKI=no host; boot; boot stop
+EXP_CARVE='carve_base=0 carve_mb=0'
+grep -qw 'mem=' /proc/cmdline && EXP_CARVE='carve_base=0x200000000 carve_mb=8156'
 check '... and with the default one where there is no such unit (and the start goes on)' \
-  [ "$(grep -c '^insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
+  [ "$(grep -c "^insmod fki-ko/fki.ko $EXP_CARVE" "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
 
 # ---- the installer
 host; : > "$T/sudo-asks"

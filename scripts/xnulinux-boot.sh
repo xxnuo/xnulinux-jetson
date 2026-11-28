@@ -240,11 +240,26 @@ if [ -n "$HOSTCPUS" ] && [ "$CPUS_ISOLATE" = 1 ]; then
   sudo systemctl set-property --runtime system.slice AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
   sudo systemctl set-property --runtime user.slice AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
 fi
-# XNU and host-service CPUs stay out of Linux's deep idle states: deep c7 wakeup on HOSTCPUS adds 3.5x GPU fence latency
-# (1.18 -> 0.33 ms on Orin), while stop/collect() re-enables state[1-9]* across all CPUs on exit.
-for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
-  [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true
-done
+# XNU and host-service CPUs stay out of Linux's deep idle states when GPU is active: deep c7 wakeup on HOSTCPUS adds 3.5x GPU fence latency
+# (1.18 -> 0.33 ms on Orin), while stop/collect() re-enables state[1-9]* across all CPUs on exit. Without active GPU (or override),
+# keep only XNU's own CPUs out of deep idle.
+if [ "${CPUIDLE_DISABLE_ALL:-0}" = 1 ] || [ "$GPU" = remote ] || { [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; }; then
+  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
+    [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true
+  done
+else
+  XCPUS_IDLE=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true)
+  if [ -n "$XCPUS_IDLE" ]; then
+    IDLE_LIST=$(echo "$XCPUS_IDLE" | tr ',' '\n' | head -n "$CPUS")
+  else
+    IDLE_LIST=$(seq 0 $((CPUS - 1)))
+  fi
+  for c in $IDLE_LIST; do
+    for f in /sys/devices/system/cpu/cpu"$c"/cpuidle/state[1-9]*/disable; do
+      [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true
+    done
+  done
+fi
 # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
 # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
@@ -338,15 +353,15 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
     sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
-    sudo systemctl stop xnudrmd 2>/dev/null || true
     restore_host_cpus
+    sudo systemctl stop xnudrmd 2>/dev/null || true
     exit 1
   fi
   sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
   if [ $try = 9 ]; then
     echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
-    sudo systemctl stop xnudrmd 2>/dev/null || true
     restore_host_cpus
+    sudo systemctl stop xnudrmd 2>/dev/null || true
     exit 1
   fi
   echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
@@ -360,8 +375,8 @@ if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; the
   # must not end the script here, before the GPU bridge is stopped)
   { sudo dmesg | grep -a "fki: xnu: " | tail -3 | sed 's/^\[[^]]*\] */  /' >&2; } || true
   if [ $WAIT = 0 ]; then
-    sudo systemctl stop xnudrmd 2>/dev/null || true
     restore_host_cpus
+    sudo systemctl stop xnudrmd 2>/dev/null || true
     exit 1
   fi
   # --wait has said why as well, and goes on to keep the run's log and to end with 3, as for any run that ended

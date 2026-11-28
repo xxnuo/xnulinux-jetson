@@ -7,7 +7,7 @@ P=$(cd "$(dirname "$0")/.." && pwd)
 [ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf
 MODE=${CONSOLE_MODE:-}
 if [ -z "$MODE" ]; then
-  if [ "$(uname -s)" = Darwin ]; then
+  if [ "$(uname -s)" = Darwin ] || { [ ! -d /sys/module/xnu ] && [ -f "$P/../vm.ip" ]; }; then
     MODE=vm
   else
     MODE=local

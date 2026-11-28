@@ -78,6 +78,9 @@ static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is th
 static unsigned long kallsyms_addr;
 module_param(kallsyms_addr, ulong, 0444);
 
+static int allow_vhe = 1;
+module_param(allow_vhe, int, 0444);
+
 static int fki_resolve(void)
 {
 	static unsigned long (*lookup)(const char *);
@@ -953,8 +956,11 @@ int fki_arch_init(void)
 	 *   off on the first entry.
 	 */
 	if (is_kernel_in_hyp_mode()) {
-		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
-		return -ENODEV;
+		if (!allow_vhe) {
+			pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
+			return -ENODEV;
+		}
+		pr_info("fki: Linux runs at EL2 (VHE); allowing VHE EL1-alias execution (set allow_vhe=0 to refuse)\n");
 	}
 	if (!system_supports_address_auth()) {
 		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");

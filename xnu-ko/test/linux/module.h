@@ -13,5 +13,6 @@
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #define __always_inline inline __attribute__((always_inline))
+#define noinline __attribute__((noinline))
 void test_bug(void) __attribute__((noreturn));
 #define BUG() test_bug()
