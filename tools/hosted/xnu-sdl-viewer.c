@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Kernel UAPI for zero-copy /dev/xnu-fb. */
@@ -49,17 +50,27 @@ struct xnu_fb_info {
 #define SDL_MOUSEBUTTONUP             0x402u
 #define SDL_MOUSEWHEEL                0x403u
 
+#define SDL_WINDOWEVENT_EXPOSED       3u
+#define SDL_WINDOWEVENT_RESIZED       5u
+#define SDL_WINDOWEVENT_SIZE_CHANGED  6u
+#define SDL_WINDOWEVENT_FOCUS_LOST    13u
+
 #define SDL_BUTTON_LEFT               1
 #define SDL_BUTTON_MIDDLE             2
 #define SDL_BUTTON_RIGHT              3
 #define SDL_BUTTON_X1                 4
 #define SDL_BUTTON_X2                 5
 #define SDL_MOUSEWHEEL_FLIPPED        1u
+#define SDL_SCANCODE_F                9u
 #define SDL_SCANCODE_G                10u
 #define SDL_SCANCODE_LCTRL            224u
+#define SDL_SCANCODE_LSHIFT           225u
 #define SDL_SCANCODE_LALT             226u
+#define SDL_SCANCODE_LGUI             227u
 #define SDL_SCANCODE_RCTRL            228u
+#define SDL_SCANCODE_RSHIFT           229u
 #define SDL_SCANCODE_RALT             230u
+#define SDL_SCANCODE_RGUI             231u
 #define SDL_SCANCODE_AUDIOMUTE        262u
 #define KMOD_CTRL                     0x00c0u
 #define KMOD_ALT                      0x0300u
@@ -82,6 +93,10 @@ struct xnu_fb_info {
 #define BTN_SIDE   0x113u
 #define BTN_EXTRA  0x114u
 
+#define MAX_DIRTY_BANDS        8
+#define DIRTY_BAND_MERGE_GAP   16
+#define HOT_FRAMES_AFTER_EVENT 30
+
 struct xnu_ev {
 	uint16_t type;
 	uint16_t code;
@@ -92,6 +107,10 @@ _Static_assert(sizeof(struct xnu_ev) == 8, "xnu_ev must be 8 bytes");
 union sdl_event {
 	uint32_t type;
 	uint8_t padding[56];
+};
+
+struct sdl_version {
+	uint8_t major, minor, patch;
 };
 
 static inline uint32_t ev_u32(const union sdl_event *e, size_t off)
@@ -108,6 +127,13 @@ static inline int32_t ev_i32(const union sdl_event *e, size_t off)
 	return v;
 }
 
+static inline float ev_f32(const union sdl_event *e, size_t off)
+{
+	float v;
+	memcpy(&v, e->padding + off, sizeof(v));
+	return v;
+}
+
 static inline uint16_t ev_u16(const union sdl_event *e, size_t off)
 {
 	uint16_t v;
@@ -118,6 +144,13 @@ static inline uint16_t ev_u16(const union sdl_event *e, size_t off)
 static inline uint8_t ev_u8(const union sdl_event *e, size_t off)
 {
 	return e->padding[off];
+}
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 /* USB HID usage (SDL_Scancode 0..255) -> Linux KEY_* (< 0x100), matching kexts/XnuInput/XnuInput.cpp. */
@@ -156,17 +189,20 @@ struct sdl_api {
 	int (*Init)(uint32_t flags);
 	void (*Quit)(void);
 	const char *(*GetError)(void);
+	void (*GetVersion)(struct sdl_version *ver);
 	int (*GetDesktopDisplayMode)(int displayIndex, struct sdl_display_mode *mode);
 	void *(*CreateWindow)(const char *title, int x, int y, int w, int h, uint32_t flags);
 	void (*DestroyWindow)(void *window);
 	void (*GetWindowSize)(void *window, int *w, int *h);
 	void (*SetWindowPosition)(void *window, int x, int y);
 	void (*SetWindowSize)(void *window, int w, int h);
+	int (*SetWindowFullscreen)(void *window, uint32_t flags);
 	int (*SetHint)(const char *name, const char *value);
 	void *(*CreateRenderer)(void *window, int index, uint32_t flags);
 	void (*DestroyRenderer)(void *renderer);
 	int (*RenderSetLogicalSize)(void *renderer, int w, int h);
 	void (*RenderGetLogicalSize)(void *renderer, int *w, int *h);
+	int (*GetRendererOutputSize)(void *renderer, int *w, int *h);
 	void *(*CreateTexture)(void *renderer, uint32_t format, int access, int w, int h);
 	void (*DestroyTexture)(void *texture);
 	int (*UpdateTexture)(void *texture, const void *rect, const void *pixels, int pitch);
@@ -174,10 +210,13 @@ struct sdl_api {
 	int (*RenderCopy)(void *renderer, void *texture, const void *srcrect, const void *dstrect);
 	void (*RenderPresent)(void *renderer);
 	int (*PollEvent)(union sdl_event *event);
+	int (*WaitEventTimeout)(union sdl_event *event, int timeout);
 	int (*SetRelativeMouseMode)(int enabled);
 	int (*ShowCursor)(int toggle);
+	void (*EnableScreenSaver)(void);
 	uint32_t (*GetTicks)(void);
 	void (*Delay)(uint32_t ms);
+	int has_precise_wheel;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -228,11 +267,23 @@ static int load_sdl(struct sdl_api *s)
 	LOAD_SYM(GetTicks);
 	LOAD_SYM(Delay);
 #undef LOAD_SYM
+	*(void **)(&s->GetVersion) = dlsym(s->lib, "SDL_GetVersion");
 	*(void **)(&s->ShowCursor) = dlsym(s->lib, "SDL_ShowCursor");
 	*(void **)(&s->GetDesktopDisplayMode) = dlsym(s->lib, "SDL_GetDesktopDisplayMode");
 	*(void **)(&s->SetWindowPosition) = dlsym(s->lib, "SDL_SetWindowPosition");
 	*(void **)(&s->SetWindowSize) = dlsym(s->lib, "SDL_SetWindowSize");
+	*(void **)(&s->SetWindowFullscreen) = dlsym(s->lib, "SDL_SetWindowFullscreen");
 	*(void **)(&s->SetHint) = dlsym(s->lib, "SDL_SetHint");
+	*(void **)(&s->GetRendererOutputSize) = dlsym(s->lib, "SDL_GetRendererOutputSize");
+	*(void **)(&s->WaitEventTimeout) = dlsym(s->lib, "SDL_WaitEventTimeout");
+	*(void **)(&s->EnableScreenSaver) = dlsym(s->lib, "SDL_EnableScreenSaver");
+
+	if (s->GetVersion) {
+		struct sdl_version ver = {0};
+		s->GetVersion(&ver);
+		if (ver.major > 2 || (ver.major == 2 && (ver.minor > 0 || ver.patch >= 18)))
+			s->has_precise_wheel = 1;
+	}
 	return 0;
 }
 
@@ -278,8 +329,18 @@ static int32_t scale_coord(int32_t v, int dim)
 	return (int32_t)(((int64_t)v * 32767) / (dim - 1));
 }
 
-static uint16_t map_scancode(uint32_t sc)
+static uint16_t map_scancode(uint32_t sc, int swap_alt_cmd)
 {
+	if (swap_alt_cmd) {
+		if (sc == SDL_SCANCODE_LALT)
+			sc = SDL_SCANCODE_LGUI;
+		else if (sc == SDL_SCANCODE_LGUI)
+			sc = SDL_SCANCODE_LALT;
+		else if (sc == SDL_SCANCODE_RALT)
+			sc = SDL_SCANCODE_RGUI;
+		else if (sc == SDL_SCANCODE_RGUI)
+			sc = SDL_SCANCODE_RALT;
+	}
 	if (sc < 256u)
 		return hid_to_linux[sc];
 	if (sc == SDL_SCANCODE_AUDIOMUTE)
@@ -302,32 +363,33 @@ static uint16_t map_button(uint8_t btn)
 struct viewer_input {
 	int in_fd;
 	const char *in_path;
+	void *win;
+	int fullscreen;
 	int rel_grab;
 	int suppress_g_up;
-	uint8_t held_mods; /* bit 0: LCTRL, 1: RCTRL, 2: LALT, 3: RALT */
+	int suppress_f_up;
+	int swap_alt_cmd;
+	int natural_scroll;
+	float scroll_scale;
+	float wheel_acc_x;
+	float wheel_acc_y;
+	uint8_t held_mods; /* bits 0..7: LCTRL, LSHIFT, LALT, LGUI, RCTRL, RSHIFT, RALT, RGUI */
 };
 
 static uint8_t mod_bit(uint32_t sc)
 {
-	switch (sc) {
-	case SDL_SCANCODE_LCTRL: return 0x01;
-	case SDL_SCANCODE_RCTRL: return 0x02;
-	case SDL_SCANCODE_LALT:  return 0x04;
-	case SDL_SCANCODE_RALT:  return 0x08;
-	default:                 return 0;
-	}
+	if (sc >= SDL_SCANCODE_LCTRL && sc <= SDL_SCANCODE_RGUI)
+		return (uint8_t)(1u << (sc - SDL_SCANCODE_LCTRL));
+	return 0;
 }
 
 static void release_held_mods(struct viewer_input *vi)
 {
-	static const uint32_t mod_sc[4] = {
-		SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LALT, SDL_SCANCODE_RALT,
-	};
-	struct xnu_ev rel[5];
+	struct xnu_ev rel[9];
 	size_t n = 0;
-	for (size_t i = 0; i < 4; i++) {
+	for (uint32_t i = 0; i < 8u; i++) {
 		if (vi->held_mods & (1u << i)) {
-			uint16_t code = map_scancode(mod_sc[i]);
+			uint16_t code = map_scancode(SDL_SCANCODE_LCTRL + i, vi->swap_alt_cmd);
 			if (code)
 				rel[n++] = (struct xnu_ev){ EV_KEY, code, 0 };
 		}
@@ -410,13 +472,31 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		break;
 	}
 	case SDL_MOUSEWHEEL: {
-		int32_t wx = ev_i32(e, 16);
-		int32_t wy = ev_i32(e, 20);
+		float fx = (float)ev_i32(e, 16);
+		float fy = (float)ev_i32(e, 20);
 		uint32_t dir = ev_u32(e, 24);
-		if (dir == SDL_MOUSEWHEEL_FLIPPED) {
-			wx = -wx;
-			wy = -wy;
+		if (sdl->has_precise_wheel) {
+			float px = ev_f32(e, 28);
+			float py = ev_f32(e, 32);
+			if (px == px && px > -1000.0f && px < 1000.0f && (px != 0.0f || fx == 0.0f))
+				fx = px;
+			if (py == py && py > -1000.0f && py < 1000.0f && (py != 0.0f || fy == 0.0f))
+				fy = py;
 		}
+		if (dir == SDL_MOUSEWHEEL_FLIPPED) {
+			fx = -fx;
+			fy = -fy;
+		}
+		if (vi->natural_scroll) {
+			fx = -fx;
+			fy = -fy;
+		}
+		vi->wheel_acc_x += fx * vi->scroll_scale;
+		vi->wheel_acc_y += fy * vi->scroll_scale;
+		int32_t wx = (int32_t)vi->wheel_acc_x;
+		int32_t wy = (int32_t)vi->wheel_acc_y;
+		vi->wheel_acc_x -= (float)wx;
+		vi->wheel_acc_y -= (float)wy;
 		if (!wx && !wy)
 			return;
 		if (wy)
@@ -450,11 +530,24 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 			return;
 		}
 
+		if (down && sc == SDL_SCANCODE_F && (mod & KMOD_CTRL) && (mod & KMOD_ALT) &&
+		    sdl->SetWindowFullscreen && vi->win) {
+			release_held_mods(vi);
+			vi->fullscreen = !vi->fullscreen;
+			vi->suppress_f_up = 1;
+			sdl->SetWindowFullscreen(vi->win, vi->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+			return;
+		}
+		if (!down && sc == SDL_SCANCODE_F && vi->suppress_f_up) {
+			vi->suppress_f_up = 0;
+			return;
+		}
+
 		uint8_t mb = mod_bit(sc);
 		if (mb)
 			vi->held_mods = down ? (uint8_t)(vi->held_mods | mb) : (uint8_t)(vi->held_mods & ~mb);
 
-		uint16_t code = map_scancode(sc);
+		uint16_t code = map_scancode(sc, vi->swap_alt_cmd);
 		if (!code)
 			return;
 		out[n++] = (struct xnu_ev){ EV_KEY, code, down };
@@ -539,16 +632,107 @@ static void refresh_fb_map(const char *fb_path, int is_dev_fb, size_t *fb_map_by
 	}
 }
 
+struct dirty_band {
+	int y0, y1; /* inclusive row range */
+	int x0, x1; /* pixel range [x0, x1) */
+};
+
+/* Return 1 if row differs and write tight [x0, x1) changed pixel range, else 0. */
+static int row_diff_bounds(const uint8_t *src, const uint8_t *dst, int width, int *x0_out, int *x1_out)
+{
+	const size_t row_bytes = (size_t)width * 4u;
+	if (memcmp(src, dst, row_bytes) == 0)
+		return 0;
+
+	const uint64_t *s64 = (const uint64_t *)src;
+	const uint64_t *d64 = (const uint64_t *)dst;
+	int words = width / 2;
+	int lo = 0;
+	while (lo < words && s64[lo] == d64[lo])
+		lo++;
+	int hi = words;
+	while (hi > lo && s64[hi - 1] == d64[hi - 1])
+		hi--;
+
+	int x0 = lo * 2;
+	int x1 = hi * 2;
+	if ((width & 1) && memcmp(src + (size_t)(width - 1) * 4u, dst + (size_t)(width - 1) * 4u, 4u) != 0) {
+		if (lo == words)
+			x0 = width - 1;
+		x1 = width;
+	}
+	if (x0 >= x1) {
+		x0 = 0;
+		x1 = width;
+	}
+	*x0_out = x0;
+	*x1_out = x1;
+	return 1;
+}
+
+static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width, int height,
+			    uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
+{
+	int nbands = 0;
+	for (int y = 0; y < height; y++) {
+		size_t off = (size_t)y * (size_t)stride;
+		int x0 = 0, x1 = 0;
+		if (!row_diff_bounds(src + off, shadow + off, width, &x0, &x1))
+			continue;
+		if (nbands > 0 && y - bands[nbands - 1].y1 <= DIRTY_BAND_MERGE_GAP) {
+			struct dirty_band *b = &bands[nbands - 1];
+			b->y1 = y;
+			if (x0 < b->x0)
+				b->x0 = x0;
+			if (x1 > b->x1)
+				b->x1 = x1;
+		} else if (nbands < MAX_DIRTY_BANDS) {
+			bands[nbands++] = (struct dirty_band){ y, y, x0, x1 };
+		} else {
+			/* Collapse into last band if too fragmented. */
+			struct dirty_band *b = &bands[MAX_DIRTY_BANDS - 1];
+			b->y1 = y;
+			if (x0 < b->x0)
+				b->x0 = x0;
+			if (x1 > b->x1)
+				b->x1 = x1;
+		}
+	}
+	return nbands;
+}
+
+static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width, int height,
+			    uint32_t stride, int phase)
+{
+	const size_t row_bytes = (size_t)width * 4u;
+	for (int y = phase; y < height; y += 4) {
+		size_t off = (size_t)y * (size_t)stride;
+		if (memcmp(src + off, shadow + off, row_bytes) != 0)
+			return 1;
+	}
+	return 0;
+}
+
+static int env_truthy(const char *name)
+{
+	const char *v = getenv(name);
+	return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+}
+
 static void usage(const char *argv0)
 {
 	printf("Usage: %s [OPTIONS]\n"
-	       "  --fb PATH       Framebuffer device/dump (default: /dev/xnu-fb, fallback: $FB_DUMP or /dev/shm/xnu-fb.raw)\n"
-	       "  --input PATH    Input event file (default: $INPUT_IN or /var/tmp/xnu-input)\n"
-	       "  --width N       Framebuffer width in pixels (default: auto or 1280)\n"
-	       "  --height N      Framebuffer height in pixels (default: auto or 800)\n"
-	       "  --fps N         Target refresh rate in Hz (default: 60)\n"
-	       "  --fullscreen    Open in desktop fullscreen mode (for Orin HDMI)\n"
-	       "  -h, --help      Show this help\n",
+	       "  --fb PATH          Framebuffer device/dump (default: /dev/xnu-fb, fallback: $FB_DUMP or /dev/shm/xnu-fb.raw)\n"
+	       "  --input PATH       Input event file (default: $INPUT_IN or /var/tmp/xnu-input)\n"
+	       "  --width N          Framebuffer width in pixels (default: auto or 1280)\n"
+	       "  --height N         Framebuffer height in pixels (default: auto or 800)\n"
+	       "  --fps N            Target refresh rate in Hz (default: 60)\n"
+	       "  --fullscreen       Open in desktop fullscreen mode (for Orin HDMI)\n"
+	       "  --swap-alt-cmd     Swap Alt and Super/Command keys for macOS ergonomics (or $XNU_SWAP_ALT_CMD=1)\n"
+	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
+	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"
+	       "  --scale-quality Q  SDL render scale quality: 0=nearest, 1=linear, 2=best (default: 1 or $XNU_SCALE_QUALITY)\n"
+	       "  -h, --help         Show this help\n",
 	       argv0);
 }
 
@@ -558,11 +742,18 @@ int main(int argc, char **argv)
 	const char *fallback_fb = (env_fb && env_fb[0]) ? env_fb : "/dev/shm/xnu-fb.raw";
 	const char *fb_path = NULL;
 	const char *in_path = getenv("INPUT_IN");
+	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
+	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
 	int width = 1280, height = 800, fps = 60, fullscreen = 0;
 	int user_fb = 0, user_width = 0, user_height = 0;
+	int swap_alt_cmd = env_truthy("XNU_SWAP_ALT_CMD");
+	int natural_scroll = env_truthy("XNU_NATURAL_SCROLL");
+	float scroll_scale = (env_scroll && env_scroll[0]) ? (float)atof(env_scroll) : 1.0f;
 
 	if (!in_path || !in_path[0])
 		in_path = "/var/tmp/xnu-input";
+	if (!scale_quality || !scale_quality[0])
+		scale_quality = "1";
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -570,6 +761,14 @@ int main(int argc, char **argv)
 			return 0;
 		} else if (!strcmp(argv[i], "--fullscreen")) {
 			fullscreen = 1;
+		} else if (!strcmp(argv[i], "--swap-alt-cmd")) {
+			swap_alt_cmd = 1;
+		} else if (!strcmp(argv[i], "--natural-scroll")) {
+			natural_scroll = 1;
+		} else if (!strcmp(argv[i], "--scroll-scale") && i + 1 < argc) {
+			scroll_scale = (float)atof(argv[++i]);
+		} else if (!strcmp(argv[i], "--scale-quality") && i + 1 < argc) {
+			scale_quality = argv[++i];
 		} else if (!strcmp(argv[i], "--fb") && i + 1 < argc) {
 			fb_path = argv[++i];
 			user_fb = 1;
@@ -594,6 +793,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "invalid geometry/fps: %dx%d @ %d Hz\n", width, height, fps);
 		return 2;
 	}
+	if (!(scroll_scale > 0.05f && scroll_scale <= 20.0f))
+		scroll_scale = 1.0f;
 
 	int fb_fd = -1;
 	int is_dev_fb = 0;
@@ -642,14 +843,23 @@ int main(int argc, char **argv)
 	struct sdl_api sdl = {0};
 	if (load_sdl(&sdl) < 0)
 		return 1;
+
+	/*
+	 * Prevent SDL2 from inhibiting org.gnome.ScreenSaver over D-Bus every 30 s
+	 * (bare Xorg has no GNOME Shell and DPMS/blanking is already disabled via xset).
+	 */
+	if (sdl.SetHint) {
+		sdl.SetHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
+		sdl.SetHint("SDL_RENDER_SCALE_QUALITY", scale_quality);
+	}
+
 	if (sdl.Init(SDL_INIT_VIDEO) != 0) {
 		fprintf(stderr, "SDL_Init: %s\n", sdl.GetError());
 		dlclose(sdl.lib);
 		return 1;
 	}
-
-	if (sdl.SetHint)
-		sdl.SetHint("SDL_RENDER_SCALE_QUALITY", "1");
+	if (sdl.EnableScreenSaver)
+		sdl.EnableScreenSaver();
 
 	int win_x = SDL_WINDOWPOS_UNDEFINED, win_y = SDL_WINDOWPOS_UNDEFINED;
 	int win_w = width, win_h = height;
@@ -704,32 +914,68 @@ int main(int argc, char **argv)
 	struct viewer_input vi = {
 		.in_fd = open_input(in_path),
 		.in_path = in_path,
+		.win = win,
+		.fullscreen = fullscreen,
 		.rel_grab = 0,
 		.suppress_g_up = 0,
+		.suppress_f_up = 0,
+		.swap_alt_cmd = swap_alt_cmd,
+		.natural_scroll = natural_scroll,
+		.scroll_scale = scroll_scale,
+		.wheel_acc_x = 0.0f,
+		.wheel_acc_y = 0.0f,
 		.held_mods = 0,
 	};
-	const uint32_t period_ms = (uint32_t)(1000 / fps);
-	uint32_t next_frame_ms = sdl.GetTicks();
+
+	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
+	uint64_t next_frame_ns = monotonic_ns();
+	uint64_t last_seq = fb_info.seq;
 	uint8_t *shadow = NULL;
 	size_t shadow_bytes = 0;
 	int force_full = 1;
+	int hot_frames = HOT_FRAMES_AFTER_EVENT;
+	int idle_phase = 0;
+	int coord_w = width, coord_h = height;
+	int need_coord_refresh = 1;
+	int has_pending_ev = 0;
+	union sdl_event pending_ev;
 
 	while (!g_stop) {
-		int coord_w = width, coord_h = height;
-		get_coord_space(&sdl, win, ren, width, height, &coord_w, &coord_h);
+		if (need_coord_refresh) {
+			get_coord_space(&sdl, win, ren, width, height, &coord_w, &coord_h);
+			need_coord_refresh = 0;
+		}
 
 		int has_abs = 0, abs_x = 0, abs_y = 0;
 		int32_t rel_dx = 0, rel_dy = 0;
+		int got_input = 0;
 		union sdl_event ev;
-		while (sdl.PollEvent(&ev)) {
+		for (;;) {
+			if (has_pending_ev) {
+				ev = pending_ev;
+				has_pending_ev = 0;
+			} else if (!sdl.PollEvent(&ev)) {
+				break;
+			}
 			if (ev.type == SDL_QUIT) {
 				g_stop = 1;
 				break;
 			}
 			if (ev.type == SDL_WINDOWEVENT) {
-				force_full = 1;
+				uint8_t wev = ev_u8(&ev, 12);
+				if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
+					flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
+					release_held_mods(&vi);
+				}
+				if (wev == SDL_WINDOWEVENT_EXPOSED ||
+				    wev == SDL_WINDOWEVENT_RESIZED ||
+				    wev == SDL_WINDOWEVENT_SIZE_CHANGED) {
+					force_full = 1;
+					need_coord_refresh = 1;
+				}
 				continue;
 			}
+			got_input = 1;
 			if (ev.type == SDL_MOUSEMOTION) {
 				if (vi.rel_grab) {
 					rel_dx += ev_i32(&ev, 28);
@@ -745,14 +991,24 @@ int main(int argc, char **argv)
 			handle_event(&sdl, &ev, coord_w, coord_h, &vi);
 		}
 		flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
+		if (got_input)
+			hot_frames = HOT_FRAMES_AFTER_EVENT;
 		if (g_stop)
 			break;
 
-		uint32_t now = sdl.GetTicks();
-		if ((int32_t)(now - next_frame_ms) >= 0) {
-			next_frame_ms = now + period_ms;
+		uint64_t now = monotonic_ns();
+		if (now >= next_frame_ns) {
+			next_frame_ns += period_ns;
+			if (now >= next_frame_ns + period_ns)
+				next_frame_ns = now + period_ns;
 
+			int seq_changed = 0;
 			if (is_dev_fb && fb_fd >= 0 && ioctl(fb_fd, XNU_FB_GET_INFO, &fb_info) == 0 && fb_info.size > 0) {
+				if (fb_info.seq != last_seq) {
+					last_seq = fb_info.seq;
+					seq_changed = 1;
+					hot_frames = HOT_FRAMES_AFTER_EVENT;
+				}
 				uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 				if ((size_t)fb_info.size != fb_map_bytes) {
 					if (fb_map) {
@@ -773,6 +1029,7 @@ int main(int argc, char **argv)
 						sdl.DestroyTexture(tex);
 						tex = new_tex;
 						sdl.RenderSetLogicalSize(ren, width, height);
+						need_coord_refresh = 1;
 						force_full = 1;
 					}
 				}
@@ -793,35 +1050,53 @@ int main(int argc, char **argv)
 					force_full = 1;
 				}
 
-				const size_t row_bytes = (size_t)width * 4u;
-				int y_min = height, y_max = -1;
+				const uint8_t *src = (const uint8_t *)fb_map;
+				struct dirty_band bands[MAX_DIRTY_BANDS];
+				int nbands = 0;
+
 				if (force_full || !shadow) {
-					y_min = 0;
-					y_max = height - 1;
+					bands[0] = (struct dirty_band){ 0, height - 1, 0, width };
+					nbands = 1;
+				} else if (hot_frames > 0 || seq_changed) {
+					nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
+					if (nbands > 0)
+						hot_frames = HOT_FRAMES_AFTER_EVENT;
+					else if (hot_frames > 0)
+						hot_frames--;
 				} else {
-					const uint8_t *src = (const uint8_t *)fb_map;
-					for (int y = 0; y < height; y++) {
-						size_t off = (size_t)y * (size_t)fb_stride;
-						if (memcmp(src + off, shadow + off, row_bytes) != 0) {
-							if (y < y_min)
-								y_min = y;
-							y_max = y;
-						}
+					/*
+					 * Idle mode: sample 1/4 of rows per tick (interleaved) to cut idle
+					 * memory bandwidth 4x. On any single changed pixel, promote immediately
+					 * to a full dirty-band scan in the same frame and re-arm 60 Hz hot scan.
+					 */
+					if (probe_idle_slice(src, shadow, width, height, fb_stride, idle_phase)) {
+						nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
+						hot_frames = HOT_FRAMES_AFTER_EVENT;
 					}
+					idle_phase = (idle_phase + 1) & 3;
 				}
 
-				if (y_min <= y_max) {
-					const uint8_t *src = (const uint8_t *)fb_map;
-					if (shadow) {
-						for (int y = y_min; y <= y_max; y++) {
-							size_t off = (size_t)y * (size_t)fb_stride;
-							memcpy(shadow + off, src + off, row_bytes);
+				if (nbands > 0) {
+					for (int bi = 0; bi < nbands; bi++) {
+						int y0 = bands[bi].y0;
+						int y1 = bands[bi].y1;
+						int x0 = bands[bi].x0;
+						int x1 = bands[bi].x1;
+						size_t span_bytes = (size_t)(x1 - x0) * 4u;
+						size_t x_byte = (size_t)x0 * 4u;
+						if (shadow) {
+							for (int y = y0; y <= y1; y++) {
+								size_t off = (size_t)y * (size_t)fb_stride + x_byte;
+								memcpy(shadow + off, src + off, span_bytes);
+							}
 						}
+						struct sdl_rect rect = { x0, y0, x1 - x0, y1 - y0 + 1 };
+						sdl.UpdateTexture(tex, &rect,
+								  src + (size_t)y0 * (size_t)fb_stride + x_byte,
+								  (int)fb_stride);
 					}
-					struct sdl_rect rect = { 0, y_min, width, y_max - y_min + 1 };
-					sdl.UpdateTexture(tex, &rect, src + (size_t)y_min * (size_t)fb_stride,
-							  (int)fb_stride);
-					sdl.RenderClear(ren);
+					if (force_full)
+						sdl.RenderClear(ren);
 					sdl.RenderCopy(ren, tex, NULL, NULL);
 					sdl.RenderPresent(ren);
 					force_full = 0;
@@ -829,14 +1104,25 @@ int main(int argc, char **argv)
 			}
 		}
 
-		now = sdl.GetTicks();
-		int32_t rem = (int32_t)(next_frame_ms - now);
-		if (rem > 2)
-			rem = 2;
-		if (rem > 0)
-			sdl.Delay((uint32_t)rem);
+		now = monotonic_ns();
+		if (now < next_frame_ns) {
+			uint64_t rem_ns = next_frame_ns - now;
+			int rem_ms = (int)(rem_ns / 1000000ULL);
+			if (sdl.WaitEventTimeout && rem_ms > 0) {
+				if (sdl.WaitEventTimeout(&pending_ev, rem_ms))
+					has_pending_ev = 1;
+			} else if (rem_ms > 0) {
+				if (rem_ms > 2)
+					rem_ms = 2;
+				sdl.Delay((uint32_t)rem_ms);
+			} else {
+				struct timespec ts = { 0, (long)rem_ns };
+				nanosleep(&ts, NULL);
+			}
+		}
 	}
 
+	release_held_mods(&vi);
 	free(shadow);
 
 	if (fb_map)

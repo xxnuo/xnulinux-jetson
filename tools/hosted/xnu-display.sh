@@ -9,6 +9,12 @@ VIEWER="${VIEWER:-$SCRIPT_DIR/xnu-sdl-viewer}"
 FB_PATH="${FB_PATH:-/dev/xnu-fb}"
 INPUT_PATH="${INPUT_PATH:-/var/tmp/xnu-input}"
 FPS="${FPS:-60}"
+HEADLESS_WIDTH="${HEADLESS_WIDTH:-1920}"
+HEADLESS_HEIGHT="${HEADLESS_HEIGHT:-1080}"
+SWAP_ALT_CMD="${SWAP_ALT_CMD:-0}"
+NATURAL_SCROLL="${NATURAL_SCROLL:-0}"
+SCROLL_SCALE="${SCROLL_SCALE:-1.0}"
+SCALE_QUALITY="${SCALE_QUALITY:-1}"
 if [ -z "${HOSTCPUS:-}" ]; then
 	HOSTCPUS=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
 	HOSTCPUS=${HOSTCPUS:-0,1}
@@ -24,6 +30,10 @@ Usage: $(basename "$0") <start|stop|restart|status|stop-all>
   restart   Restart xnu-display
   status    Show display, viewer, xnu/fki module, and DRM connector status
   stop-all  Stop xnu-display/xnu-stream, stop hosted macOS, and restore gdm3
+
+Environment overrides:
+  FPS=$FPS  HOSTCPUS=$HOSTCPUS  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT
+  SWAP_ALT_CMD=$SWAP_ALT_CMD  NATURAL_SCROLL=$NATURAL_SCROLL  SCROLL_SCALE=$SCROLL_SCALE  SCALE_QUALITY=$SCALE_QUALITY
 EOF
 }
 
@@ -74,6 +84,12 @@ VIEWER=$(printf '%q' "$VIEWER")
 FB_PATH=$(printf '%q' "$FB_PATH")
 INPUT_PATH=$(printf '%q' "$INPUT_PATH")
 FPS=$(printf '%q' "$FPS")
+HEADLESS_WIDTH=$(printf '%q' "$HEADLESS_WIDTH")
+HEADLESS_HEIGHT=$(printf '%q' "$HEADLESS_HEIGHT")
+SWAP_ALT_CMD=$(printf '%q' "$SWAP_ALT_CMD")
+NATURAL_SCROLL=$(printf '%q' "$NATURAL_SCROLL")
+SCROLL_SCALE=$(printf '%q' "$SCROLL_SCALE")
+SCALE_QUALITY=$(printf '%q' "$SCALE_QUALITY")
 VIEWER_USER=$(printf '%q' "$VIEWER_USER")
 EOF
 	sudo tee -a "$xinitrc_tmp" >/dev/null <<'EOF'
@@ -81,6 +97,11 @@ export DISPLAY=:0
 xset s off -dpms s noblank 2>/dev/null || true
 xsetroot -cursor_name left_ptr 2>/dev/null || true
 xrandr --auto 2>/dev/null || true
+# On headless boards (e.g. Thor), configure a full-size virtual framebuffer before
+# starting xnu-sdl-viewer so Xorg does not stay stuck at 8x8.
+if ! xrandr --query 2>/dev/null | grep -q ' connected'; then
+	xrandr --fb "${HEADLESS_WIDTH}x${HEADLESS_HEIGHT}" 2>/dev/null || true
+fi
 xhost +SI:localuser:"$VIEWER_USER" >/dev/null 2>&1 || true
 
 drm_state() {
@@ -103,7 +124,14 @@ trap cleanup TERM INT EXIT
 
 last_state="$(drm_state)"
 while [ "$stop_req" -eq 0 ]; do
-	sudo -u "$VIEWER_USER" env DISPLAY=:0 SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0 \
+	sudo -u "$VIEWER_USER" env \
+		DISPLAY=:0 \
+		SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0 \
+		SDL_VIDEO_ALLOW_SCREENSAVER=1 \
+		XNU_SWAP_ALT_CMD="$SWAP_ALT_CMD" \
+		XNU_NATURAL_SCROLL="$NATURAL_SCROLL" \
+		XNU_SCROLL_SCALE="$SCROLL_SCALE" \
+		XNU_SCALE_QUALITY="$SCALE_QUALITY" \
 		"$VIEWER" --fullscreen --fb "$FB_PATH" --input "$INPUT_PATH" --fps "$FPS" &
 	viewer_pid=$!
 
@@ -113,6 +141,9 @@ while [ "$stop_req" -eq 0 ]; do
 		if [ "$cur_state" != "$last_state" ]; then
 			last_state="$cur_state"
 			xrandr --auto 2>/dev/null || true
+			if ! xrandr --query 2>/dev/null | grep -q ' connected'; then
+				xrandr --fb "${HEADLESS_WIDTH}x${HEADLESS_HEIGHT}" 2>/dev/null || true
+			fi
 			kill "$viewer_pid" 2>/dev/null || true
 			break
 		fi
@@ -173,7 +204,7 @@ cmd_status() {
 	echo "fb:"
 	ls -la "$FB_PATH" 2>/dev/null | sed 's/^/  /' || echo "  missing: $FB_PATH"
 	echo "viewer:"
-	ps -o pid,psr,user,args -C xnu-sdl-viewer 2>/dev/null | sed 's/^/  /' || echo "  (not running)"
+	ps -o pid,psr,pcpu,user,args -C xnu-sdl-viewer 2>/dev/null | sed 's/^/  /' || echo "  (not running)"
 	echo "drm:"
 	drm_summary
 }
