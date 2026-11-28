@@ -32,6 +32,24 @@ if [ -f "$DISABLED_PLIST" ]; then
   /usr/libexec/PlistBuddy -c "Delete :com.apple.audio.coreaudiod" "$DISABLED_PLIST" >/dev/null 2>&1 || true
 fi
 
+# coreaudiod loads Apple's built-in BTAudioHALPlugin.driver, which connects to
+# com.apple.BTAudioHALPlugin.xpc (owned by com.apple.bluetoothd). If bluetoothd is
+# disabled in launchd, BTAudioHALPlugin retries bootstrap_look_up in a zero-delay
+# loop (~5,000/s), spinning launchd (~78% CPU) and coreaudiod (~44% CPU + ~900 MB RSS).
+# With bt-transport-override=10 (default in scripts/xnulinux-boot.sh), bluetoothd runs
+# on the virtual transport at ~0% CPU and keeps BTAudioHALPlugin completely idle.
+BOOTARGS_CUR=$(sysctl -n kern.bootargs 2>/dev/null || true)
+if [[ " $BOOTARGS_CUR " == *" bt-transport-override="* ]]; then
+  if [ -f "$DISABLED_PLIST" ]; then
+    /usr/libexec/PlistBuddy -c "Delete :com.apple.bluetoothd" "$DISABLED_PLIST" >/dev/null 2>&1 || true
+  fi
+  launchctl enable system/com.apple.bluetoothd >/dev/null 2>&1 || true
+  launchctl kickstart -k system/com.apple.bluetoothd >/dev/null 2>&1 || \
+    launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.bluetoothd.plist >/dev/null 2>&1 || true
+else
+  echo "warning: bt-transport-override=10 not in kern.bootargs; if com.apple.bluetoothd is disabled, BTAudioHALPlugin may spin coreaudiod/launchd" >&2
+fi
+
 launchctl enable system/com.apple.audio.coreaudiod || true
 launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || \
   launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist

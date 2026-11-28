@@ -9,6 +9,7 @@ ACTION=""
 DO_UI=0
 DO_SPOTLIGHT=0
 DO_TELEMETRY=0
+DO_AUDIO_FIX=0
 DO_SSH=0
 DO_DEV=0
 AI_ENDPOINT="${AI_ENDPOINT:-http://192.168.77.1:11434}"
@@ -19,16 +20,18 @@ usage() {
 Usage: macos-dev-tune.sh <MODE> [OPTIONS]
 
 Modes:
-  --status       Inspect current macOS UI, Spotlight, SSH, and dev QoL settings
+  --status       Inspect current macOS UI, Spotlight, SSH, audio/BT, and dev QoL settings
   --apply        Apply selected tuning categories (defaults to --all if none specified)
   --revert       Revert UI, Spotlight, and key-repeat tuning back to macOS defaults
   -h, --help     Show this help
 
 Categories (for --apply / --revert):
-  --all          Enable --ui, --spotlight, --telemetry, and --dev
+  --all          Enable --ui, --spotlight, --telemetry, --audio-fix, and --dev
   --ui           Reduce Transparency/Motion, disable window animations, improve Finder UX
   --spotlight    Disable Spotlight indexing on virtual disks to prevent mds_stores I/O storms
   --telemetry    Disable crash reporter dialogs and noisy telemetry/unsupported LaunchDaemons
+  --audio-fix    Re-enable com.apple.bluetoothd (with bt-transport-override=10) so coreaudiod's
+                 BTAudioHALPlugin does not spin launchd+coreaudiod at ~120% guest CPU
   --ssh          Enable Remote Login (sshd) for direct SSH / VS Code Remote over 192.168.77.2
   --dev          Fast key repeat (VS Code/Vim), Homebrew PATH in ~/.zprofile, AI/share env helpers
 
@@ -42,10 +45,11 @@ while [ $# -gt 0 ]; do
     --status) ACTION=status ;;
     --apply) ACTION=apply ;;
     --revert) ACTION=revert ;;
-    --all) DO_UI=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_DEV=1 ;;
+    --all) DO_UI=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_AUDIO_FIX=1; DO_DEV=1 ;;
     --ui) DO_UI=1 ;;
     --spotlight) DO_SPOTLIGHT=1 ;;
     --telemetry) DO_TELEMETRY=1 ;;
+    --audio-fix) DO_AUDIO_FIX=1 ;;
     --ssh) DO_SSH=1 ;;
     --dev) DO_DEV=1 ;;
     --dry-run) DRY_RUN=1 ;;
@@ -56,8 +60,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$ACTION" ] || { usage >&2; exit 2; }
-if [ "$ACTION" != status ] && [ $((DO_UI + DO_SPOTLIGHT + DO_TELEMETRY + DO_SSH + DO_DEV)) -eq 0 ]; then
-  DO_UI=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_DEV=1
+if [ "$ACTION" != status ] && [ $((DO_UI + DO_SPOTLIGHT + DO_TELEMETRY + DO_AUDIO_FIX + DO_SSH + DO_DEV)) -eq 0 ]; then
+  DO_UI=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_AUDIO_FIX=1; DO_DEV=1
 fi
 
 run_cmd() {
@@ -104,6 +108,15 @@ cmd_status() {
       echo "  sshd: loaded"
     else
       echo "  sshd: stopped"
+    fi
+    echo "audio/bt:"
+    local ca_st="stopped" bt_st="stopped"
+    launchctl print system/com.apple.audio.coreaudiod >/dev/null 2>&1 && ca_st="loaded"
+    launchctl print system/com.apple.bluetoothd >/dev/null 2>&1 && bt_st="loaded"
+    echo "  coreaudiod: $ca_st"
+    echo "  bluetoothd: $bt_st"
+    if [ "$ca_st" = loaded ] && [ "$bt_st" != loaded ]; then
+      echo "  WARNING: coreaudiod loaded while bluetoothd stopped (run --apply --audio-fix to stop BTAudioHALPlugin spin)"
     fi
   else
     echo "  sshd: unknown"
@@ -165,10 +178,11 @@ apply_telemetry() {
   run_cmd defaults write com.apple.assistant.support "Assistant Enabled" -bool false
   if command -v launchctl >/dev/null 2>&1; then
     # Disable daemons that lack virtual hardware or crash-loop in hosted macOS.
+    # NOTE: Never disable com.apple.bluetoothd when coreaudiod is active — coreaudiod's
+    # BTAudioHALPlugin spins launchd+coreaudiod at ~5,000 RPCs/s if com.apple.BTAudioHALPlugin.xpc is missing.
     for svc in \
       com.apple.SubmitDiagInfo \
       com.apple.analyticsd \
-      com.apple.bluetoothd \
       com.apple.PerfPowerServices \
       com.apple.PerfPowerServicesExtended \
       com.apple.endpointsecurity.endpointsecurityd; do
@@ -177,6 +191,28 @@ apply_telemetry() {
     done
   fi
   echo "telemetry: quieted crash dialogs and unsupported background daemons"
+}
+
+apply_audio_fix() {
+  local bootargs disabled_plist="/private/var/db/com.apple.xpc.launchd/disabled.plist"
+  bootargs=$(sysctl -n kern.bootargs 2>/dev/null || true)
+  if [[ " $bootargs " != *" bt-transport-override="* ]]; then
+    echo "audio-fix: skipped (kern.bootargs lacks bt-transport-override=10)" >&2
+    return 0
+  fi
+  if [ -f "$disabled_plist" ] && [ -x /usr/libexec/PlistBuddy ]; then
+    run_root /usr/libexec/PlistBuddy -c "Delete :com.apple.bluetoothd" "$disabled_plist" >/dev/null 2>&1 || true
+  fi
+  if command -v launchctl >/dev/null 2>&1; then
+    run_root launchctl enable system/com.apple.bluetoothd 2>/dev/null || true
+    run_root launchctl kickstart -k system/com.apple.bluetoothd 2>/dev/null || \
+      run_root launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.bluetoothd.plist 2>/dev/null || true
+    # Restart coreaudiod if running so it drops any leaked XPC state and connects cleanly once.
+    if launchctl print system/com.apple.audio.coreaudiod >/dev/null 2>&1; then
+      run_root launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || true
+    fi
+  fi
+  echo "audio-fix: enabled com.apple.bluetoothd (virtual transport) to stop BTAudioHALPlugin/launchd spin"
 }
 
 apply_ssh() {
@@ -243,6 +279,7 @@ case "$ACTION" in
     [ "$DO_UI" = 1 ] && apply_ui
     [ "$DO_SPOTLIGHT" = 1 ] && apply_spotlight
     [ "$DO_TELEMETRY" = 1 ] && apply_telemetry
+    [ "$DO_AUDIO_FIX" = 1 ] && apply_audio_fix
     [ "$DO_SSH" = 1 ] && apply_ssh
     [ "$DO_DEV" = 1 ] && apply_dev
     ;;

@@ -86,17 +86,29 @@ check 'xnu-tune-host.sh thermal backoff sets hc_poll_us=0 and restores jetson_cl
 check 'xnu-tune-host.sh reports cpu_gov and jetson_clocks state' \
   grep -q 'cpu_gov=performance jetson_clocks=backed_off' "$T/tune.out"
 
-# ---- 4. macos-dev-tune.sh --dry-run and idempotent --dev
+# ---- 4. macos-dev-tune.sh --dry-run, --audio-fix, and idempotent --dev
 stub defaults < /dev/null
 stub mdutil < /dev/null
 stub launchctl < /dev/null
+stub sysctl <<'EOF'
+if [ "$*" = "-n kern.bootargs" ]; then echo "amfi_get_out_of_my_way=1 bt-transport-override=10"; fi
+EOF
 /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --all --ssh --dry-run > "$T/macos-dry.out" 2>&1; s=$?
 check 'macos-dev-tune.sh --dry-run --apply --all --ssh succeeds cleanly' \
   eval '[ "$s" = 0 ] && grep -q "reduceTransparency" "$T/macos-dry.out" && grep -q "mdutil" "$T/macos-dry.out" && grep -q "sshd" "$T/macos-dry.out"'
+check '... never disables com.apple.bluetoothd in telemetry (avoids BTAudioHALPlugin/launchd spin)' \
+  not grep -q 'launchctl disable system/com.apple.bluetoothd' "$T/macos-dry.out"
+check '... re-enables com.apple.bluetoothd in --audio-fix when bt-transport-override=10 is set' \
+  grep -q 'launchctl enable system/com.apple.bluetoothd' "$T/macos-dry.out"
 /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --dev > "$T/macos-dev.out" 2>&1
 /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --dev >> "$T/macos-dev.out" 2>&1
 check 'macos-dev-tune.sh --apply --dev updates ~/.zprofile idempotently' \
   [ "$(grep -c 'xnulinux-dev-env' "$HOME/.zprofile")" = 2 ]
+
+# enable-audio.sh syntax + bluetoothd companion check
+bash -n "$T/repo/tools/hosted/xnu-audio/enable-audio.sh"
+check 'enable-audio.sh passes bash -n and re-enables com.apple.bluetoothd with bt-transport-override' \
+  eval '[ $? = 0 ] && grep -q "launchctl enable system/com.apple.bluetoothd" "$T/repo/tools/hosted/xnu-audio/enable-audio.sh"'
 
 # ---- 5. xnu-audio-recv.py reconnect resilience & frame alignment
 stub pw-play <<'EOF'
