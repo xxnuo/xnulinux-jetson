@@ -5,17 +5,31 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-HOSTCPUS="${HOSTCPUS:-0,1}"
+if [ -z "${HOSTCPUS:-}" ]; then
+	HOSTCPUS=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
+	HOSTCPUS=${HOSTCPUS:-0,1}
+fi
 SELKIES_USER="${SELKIES_USER:-nvidia}"
 SELKIES_VENV="${SELKIES_VENV:-/home/$SELKIES_USER/venvs/selkies}"
 SELKIES_BIN="${SELKIES_BIN:-$SELKIES_VENV/bin/selkies}"
 DISPLAY_NUM="${DISPLAY_NUM:-:0}"
 PORT="${PORT:-8080}"
+ENABLE_HTTPS="${ENABLE_HTTPS:-true}"
+CERT_DIR="${CERT_DIR:-/home/$SELKIES_USER/.config/xnu-selkies}"
+HTTPS_CERT="${HTTPS_CERT:-$CERT_DIR/cert.pem}"
+HTTPS_KEY="${HTTPS_KEY:-$CERT_DIR/key.pem}"
+CERT_REGEN="${CERT_REGEN:-0}"
 MODE="${MODE:-websockets}"
 ENCODER="${ENCODER:-h264enc}"
 USE_CPU="${USE_CPU:-auto}"
 FPS="${FPS:-60}"
-BITRATE="${BITRATE:-8000}"
+BITRATE="${BITRATE:-25000,2000-100000}"
+VIDEO_CRF="${VIDEO_CRF:-16,5-40}"
+RATE_CONTROL_MODE="${RATE_CONTROL_MODE:-cbr}"
+VIDEO_MIN_QP="${VIDEO_MIN_QP:-10}"
+VIDEO_MAX_QP="${VIDEO_MAX_QP:-24}"
+VIDEO_FULLCOLOR="${VIDEO_FULLCOLOR:-true}"
+CONGESTION_CONTROL="${CONGESTION_CONTROL:-false}"
 HEADLESS_WIDTH="${HEADLESS_WIDTH:-1920}"
 HEADLESS_HEIGHT="${HEADLESS_HEIGHT:-1080}"
 AUDIO_ENABLED="${AUDIO_ENABLED:-true}"
@@ -26,17 +40,45 @@ UI_TITLE="${UI_TITLE:-xnulinux ($(hostname -s))}"
 RUN_SCRIPT="/run/xnu-selkies-run.sh"
 
 usage() {
+	local proto="http"
+	[ "$ENABLE_HTTPS" = "true" ] && proto="https"
 	cat <<EOF
 Usage: $(basename "$0") <start|stop|restart|status>
-  start     Attach Selkies to existing DISPLAY=$DISPLAY_NUM on port $PORT (CPUs $HOSTCPUS)
+  start     Attach Selkies to existing DISPLAY=$DISPLAY_NUM on ${proto}://0.0.0.0:$PORT (CPUs $HOSTCPUS)
   stop      Stop xnu-selkies.service (keeps xnu-display/hosted macOS running)
   restart   Restart xnu-selkies.service
-  status    Show xnu-selkies, display, CPU affinity, and xnu-display/xnudrmd status
+  status    Show xnu-selkies, URL, display, CPU affinity, and xnu-display/xnudrmd status
 
 Environment overrides:
-  HOSTCPUS=$HOSTCPUS  PORT=$PORT  MODE=$MODE  ENCODER=$ENCODER  USE_CPU=$USE_CPU  FPS=$FPS  BITRATE=$BITRATE
-  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT  AUDIO_BRIDGE=$AUDIO_BRIDGE
+  HOSTCPUS=$HOSTCPUS  PORT=$PORT  ENABLE_HTTPS=$ENABLE_HTTPS  MODE=$MODE  ENCODER=$ENCODER  USE_CPU=$USE_CPU
+  FPS=$FPS  BITRATE=$BITRATE  VIDEO_CRF=$VIDEO_CRF  RATE_CONTROL_MODE=$RATE_CONTROL_MODE
+  VIDEO_MIN_QP=$VIDEO_MIN_QP  VIDEO_MAX_QP=$VIDEO_MAX_QP  VIDEO_FULLCOLOR=$VIDEO_FULLCOLOR  CONGESTION_CONTROL=$CONGESTION_CONTROL
+  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT  AUDIO_BRIDGE=$AUDIO_BRIDGE  CERT_REGEN=$CERT_REGEN
 EOF
+}
+
+ensure_https_cert() {
+	[ "$ENABLE_HTTPS" = "true" ] || return 0
+	if [ "$CERT_REGEN" != "1" ] && [ -s "$HTTPS_CERT" ] && [ -s "$HTTPS_KEY" ]; then
+		return 0
+	fi
+	local host_short san ip
+	host_short=$(hostname -s)
+	san="DNS:${host_short},DNS:localhost,IP:127.0.0.1"
+	for ip in $(hostname -I 2>/dev/null || true); do
+		if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$ip" != "127.0.0.1" ]; then
+			san="${san},IP:${ip}"
+		fi
+	done
+	sudo mkdir -p "$CERT_DIR"
+	sudo chown "$SELKIES_USER:$SELKIES_USER" "$CERT_DIR"
+	sudo openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+		-subj "/CN=${host_short}" \
+		-addext "subjectAltName=${san}" \
+		-keyout "$HTTPS_KEY" -out "$HTTPS_CERT" >/dev/null 2>&1
+	sudo chown "$SELKIES_USER:$SELKIES_USER" "$HTTPS_KEY" "$HTTPS_CERT"
+	sudo chmod 0600 "$HTTPS_KEY"
+	sudo chmod 0644 "$HTTPS_CERT"
 }
 
 resolve_use_cpu() {
@@ -157,6 +199,7 @@ cmd_start() {
 	sudo systemctl reset-failed xnu-selkies 2>/dev/null || true
 
 	ensure_headless_display
+	ensure_https_cert
 
 	local use_cpu_resolved
 	use_cpu_resolved=$(resolve_use_cpu)
@@ -172,11 +215,20 @@ export PULSE_SERVER=$(printf '%q' "unix:/run/user/$selkies_uid/pulse/native")
 export DBUS_SESSION_BUS_ADDRESS=$(printf '%q' "unix:path=/run/user/$selkies_uid/bus")
 SELKIES_BIN=$(printf '%q' "$SELKIES_BIN")
 PORT=$(printf '%q' "$PORT")
+ENABLE_HTTPS=$(printf '%q' "$ENABLE_HTTPS")
+HTTPS_CERT=$(printf '%q' "$HTTPS_CERT")
+HTTPS_KEY=$(printf '%q' "$HTTPS_KEY")
 MODE=$(printf '%q' "$MODE")
 ENCODER=$(printf '%q' "$ENCODER")
 USE_CPU_FLAG=$(printf '%q' "$use_cpu_resolved")
 FPS=$(printf '%q' "$FPS")
 BITRATE=$(printf '%q' "$BITRATE")
+VIDEO_CRF=$(printf '%q' "$VIDEO_CRF")
+RATE_CONTROL_MODE=$(printf '%q' "$RATE_CONTROL_MODE")
+VIDEO_MIN_QP=$(printf '%q' "$VIDEO_MIN_QP")
+VIDEO_MAX_QP=$(printf '%q' "$VIDEO_MAX_QP")
+VIDEO_FULLCOLOR=$(printf '%q' "$VIDEO_FULLCOLOR")
+CONGESTION_CONTROL=$(printf '%q' "$CONGESTION_CONTROL")
 AUDIO_ENABLED=$(printf '%q' "$AUDIO_ENABLED")
 AUDIO_BRIDGE=$(printf '%q' "$AUDIO_BRIDGE")
 AUDIO_PORT=$(printf '%q' "$AUDIO_PORT")
@@ -200,9 +252,15 @@ if [ "$AUDIO_BRIDGE" = "1" ] && [ "$AUDIO_ENABLED" = "true" ] && [ -f "$AUDIO_RE
 	fi
 fi
 
+HTTPS_ARGS=(--enable-https=false)
+if [ "$ENABLE_HTTPS" = "true" ]; then
+	HTTPS_ARGS=(--enable-https=true --https-cert "$HTTPS_CERT" --https-key "$HTTPS_KEY")
+fi
+
 "$SELKIES_BIN" \
 	--public \
 	--port "$PORT" \
+	"${HTTPS_ARGS[@]}" \
 	--enable-basic-auth=false \
 	--enable-resize=false \
 	--mode "$MODE" \
@@ -211,7 +269,12 @@ fi
 	--cpu-encode-threading=false \
 	--framerate "$FPS" \
 	--video-bitrate "$BITRATE" \
-	--rate-control-mode cbr \
+	--video-crf "$VIDEO_CRF" \
+	--rate-control-mode "$RATE_CONTROL_MODE" \
+	--video-min-qp "$VIDEO_MIN_QP" \
+	--video-max-qp "$VIDEO_MAX_QP" \
+	--video-fullcolor="$VIDEO_FULLCOLOR" \
+	--congestion-control="$CONGESTION_CONTROL" \
 	--enable-clipboard=true \
 	--audio-enabled="$AUDIO_ENABLED" \
 	--audio-on-start="$AUDIO_ENABLED" \
@@ -266,6 +329,10 @@ cmd_status() {
 	ps -e -o pid,psr,pcpu,pmem,comm | awk 'NR==1 || /selkies|xnu-audio|pw-play|xnu-sdl-viewer/' | sed 's/^/  /'
 	echo "listen:"
 	ss -tln 2>/dev/null | grep -E ":${PORT}[[:space:]]" | sed 's/^/  /' || echo "  (not listening on :$PORT)"
+	local proto="http" host_ip
+	[ "$ENABLE_HTTPS" = "true" ] && proto="https"
+	host_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+	[ -n "$host_ip" ] && echo "url: ${proto}://${host_ip}:${PORT}/"
 	echo "display:"
 	DISPLAY="$DISPLAY_NUM" xrandr --query 2>/dev/null | grep -E 'Screen 0| connected' | sed 's/^/  /' || echo "  (DISPLAY=$DISPLAY_NUM unavailable)"
 	echo "modules:"
