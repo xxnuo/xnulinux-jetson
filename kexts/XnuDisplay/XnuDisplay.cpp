@@ -300,8 +300,10 @@ private:
     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
     uint64_t fPrepareNs, fReadNs, fConvertNs, fWriteNs;   // diagnostic: the parts of fCopyNs
     uint64_t fDirtyRowsTotal, fTotalRowsTotal;            // diagnostic: rows written vs scanned in BGRA dirty-row copy
+    uint64_t *fRowHash;                                   // per-row 64-bit hashes in cacheable DRAM (never read from WC fScanout)
+    uint64_t fRowHashCap;                                 // allocated entries in fRowHash
     uint64_t fScanoutWidth, fScanoutHeight;               // last copied BGRA geometry for dirty-row diffing
-    bool fScanoutSynced;                                  // true once fScanout holds a valid full BGRA frame
+    bool fScanoutSynced;                                  // true once fScanout + fRowHash hold a valid full BGRA frame
     // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn); readBytes of each row of an
     // unmapped descriptor was most of the copy's time.
     struct SurfaceMap {
@@ -477,6 +479,10 @@ void XnuDisplay::stop(IOService *provider)
     fCursorSurface = nullptr;
     OSSafeReleaseNULL(fScanoutMap);
     fScanout = nullptr;
+    if (fRowHash)
+        IOFree(fRowHash, fRowHashCap * sizeof(uint64_t));
+    fRowHash = nullptr;
+    fRowHashCap = 0;
     fScanoutSynced = false;
     fScanoutWidth = 0;
     fScanoutHeight = 0;
@@ -1192,6 +1198,35 @@ bool XnuDisplay::scanOut(IOSurface *surface)
     return true;
 }
 
+// Fast 4-lane integer-only row hash in cacheable DRAM (~8 KiB for 1080p, fits in L1D).
+// Avoids reading back from write-combining fScanout and avoids an 8 MiB shadow buffer copy.
+static inline uint64_t hashRow64(const uint8_t *row, uint64_t bytes)
+{
+    const uint64_t *p = reinterpret_cast<const uint64_t *>(row);
+    uint64_t n = bytes >> 3;
+    uint64_t a0 = 0x9e3779b97f4a7c15ULL, a1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t a2 = 0x94d049bb133111ebULL, a3 = 0xd6e8feb86659fd93ULL;
+    uint64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        a0 = (a0 + p[i + 0]) ^ (a0 >> 7);
+        a1 = (a1 + p[i + 1]) ^ (a1 >> 11);
+        a2 = (a2 + p[i + 2]) ^ (a2 >> 13);
+        a3 = (a3 + p[i + 3]) ^ (a3 >> 17);
+    }
+    for (; i < n; i++)
+        a0 = (a0 + p[i]) ^ (a0 >> 7);
+    if (bytes & 4) {
+        uint32_t tail = 0;
+        memcpy(&tail, row + (n << 3), 4);
+        a1 = (a1 + tail) ^ (a1 >> 11);
+    }
+    uint64_t h = a0 ^ (a1 * 0x9e3779b97f4a7c15ULL) ^ (a2 * 0xbf58476d1ce4e5b9ULL) ^ (a3 * 0x94d049bb133111ebULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
 void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
 {
     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
@@ -1266,52 +1301,48 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
     if (format == kFormatBGRA) {
         const uint64_t copyRowBytes = copyWidth * 4;
-        const bool canDiff = fScanoutSynced && fScanoutWidth == copyWidth && fScanoutHeight == copyHeight;
+        const uint8_t *srcBase = bytes + base;
         uint64_t dirtyRows = 0;
-        if (!canDiff) {
+        if (copyHeight > fRowHashCap) {
+            if (fRowHash)
+                IOFree(fRowHash, fRowHashCap * sizeof(uint64_t));
+            fRowHash = static_cast<uint64_t *>(IOMalloc(copyHeight * sizeof(uint64_t)));
+            fRowHashCap = fRowHash ? copyHeight : 0;
+            fScanoutSynced = false;
+        }
+        const bool canDiff = fRowHash && fScanoutSynced && fScanoutWidth == copyWidth && fScanoutHeight == copyHeight;
+        if (!fRowHash) {
+            // Fallback: write-only direct copy if hash table allocation failed.
             if (rowBytes == copyRowBytes && fVideo.v_rowBytes == copyRowBytes) {
-                memcpy(fScanout, bytes + base, copyRowBytes * copyHeight);
+                memcpy(fScanout, srcBase, copyRowBytes * copyHeight);
             } else {
                 for (uint64_t y = 0; y < copyHeight; y++)
-                    memcpy(fScanout + y * fVideo.v_rowBytes, bytes + base + y * rowBytes, copyRowBytes);
+                    memcpy(fScanout + y * fVideo.v_rowBytes, srcBase + y * rowBytes, copyRowBytes);
+            }
+            dirtyRows = copyHeight;
+            fScanoutSynced = false;
+        } else if (!canDiff) {
+            // Initial frame or geometry change: hash each row while hot in L1 and write to fScanout.
+            for (uint64_t y = 0; y < copyHeight; y++) {
+                const uint8_t *srcRow = srcBase + y * rowBytes;
+                fRowHash[y] = hashRow64(srcRow, copyRowBytes);
+                memcpy(fScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
             }
             dirtyRows = copyHeight;
             fScanoutWidth = copyWidth;
             fScanoutHeight = copyHeight;
             fScanoutSynced = true;
         } else {
-            // Dirty-row scanout copy: skip unchanged rows so partial UI updates (terminal typing,
-            // clock, blinking caret) avoid dirtying fScanout cache lines and cross-cluster traffic.
-            const uint8_t *srcBase = bytes + base;
-            uint64_t runStart = copyHeight;
-            const bool packed = (rowBytes == copyRowBytes && fVideo.v_rowBytes == copyRowBytes);
+            // Steady-state dirty-row copy: hash each row in cacheable DRAM (never read WC fScanout).
+            // Only changed rows are written to fScanout immediately while srcRow is still hot in L1D.
             for (uint64_t y = 0; y < copyHeight; y++) {
                 const uint8_t *srcRow = srcBase + y * rowBytes;
-                uint8_t *dstRow = fScanout + y * fVideo.v_rowBytes;
-                if (memcmp(dstRow, srcRow, copyRowBytes) != 0) {
-                    if (runStart == copyHeight)
-                        runStart = y;
-                } else if (runStart != copyHeight) {
-                    uint64_t runLen = y - runStart;
-                    if (packed) {
-                        memcpy(fScanout + runStart * copyRowBytes, srcBase + runStart * copyRowBytes, runLen * copyRowBytes);
-                    } else {
-                        for (uint64_t r = runStart; r < y; r++)
-                            memcpy(fScanout + r * fVideo.v_rowBytes, srcBase + r * rowBytes, copyRowBytes);
-                    }
-                    dirtyRows += runLen;
-                    runStart = copyHeight;
+                uint64_t h = hashRow64(srcRow, copyRowBytes);
+                if (h != fRowHash[y]) {
+                    fRowHash[y] = h;
+                    memcpy(fScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
+                    dirtyRows++;
                 }
-            }
-            if (runStart != copyHeight) {
-                uint64_t runLen = copyHeight - runStart;
-                if (packed) {
-                    memcpy(fScanout + runStart * copyRowBytes, srcBase + runStart * copyRowBytes, runLen * copyRowBytes);
-                } else {
-                    for (uint64_t r = runStart; r < copyHeight; r++)
-                        memcpy(fScanout + r * fVideo.v_rowBytes, srcBase + r * rowBytes, copyRowBytes);
-                }
-                dirtyRows += runLen;
             }
         }
         fDirtyRowsTotal += dirtyRows;
