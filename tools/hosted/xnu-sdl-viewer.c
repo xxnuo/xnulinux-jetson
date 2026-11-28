@@ -658,8 +658,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	sdl.RenderSetLogicalSize(ren, width, height);
-	if (fullscreen && sdl.ShowCursor)
-		sdl.ShowCursor(0);
 
 	void *tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
 	if (!tex) {
@@ -716,8 +714,6 @@ int main(int argc, char **argv)
 					sdl.DestroyTexture(tex);
 					tex = new_tex;
 					sdl.RenderSetLogicalSize(ren, width, height);
-					if (fullscreen && sdl.ShowCursor)
-						sdl.ShowCursor(0);
 				}
 			}
 		}

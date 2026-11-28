@@ -76,6 +76,7 @@ EOF
 	sudo tee -a "$xinitrc_tmp" >/dev/null <<'EOF'
 export DISPLAY=:0
 xset s off -dpms s noblank 2>/dev/null || true
+xsetroot -cursor_name left_ptr 2>/dev/null || true
 xrandr --auto 2>/dev/null || true
 xhost +SI:localuser:"$VIEWER_USER" >/dev/null 2>&1 || true
 
@@ -123,7 +124,7 @@ EOF
 	sudo mv -f "$xinitrc_tmp" "$XINITRC"
 
 	sudo systemd-run --unit xnu-display --collect -p CPUAffinity="$HOSTCPUS" -p Restart=no \
-		/usr/bin/xinit "$XINITRC" -- /usr/bin/Xorg :0 vt1 -nocursor -nolisten tcp -keeptty
+		/usr/bin/xinit "$XINITRC" -- /usr/bin/Xorg :0 vt1 -nolisten tcp -keeptty
 
 	local ok=0
 	for _ in $(seq 1 40); do
