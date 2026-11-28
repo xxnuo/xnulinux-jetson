@@ -4,21 +4,23 @@
 # DRM bridge (gpu/xnu-drm: libxnudrm in the driver, kexts/XnuDrm in the hosted kernel, xnudrmd on Linux). Patches as for
 # the Linux guest (patches/), plus libxnudrm copied into the tree. Also builds test/compute.c against it.
 # Output: $OUT/lib/libvulkan_virtio.dylib (universal arm64 + arm64e: the Metal plugin loads it into system processes and
-# into ordinary arm64 ones), $OUT/bin/venus-compute (arm64).
+# into ordinary arm64 ones), $OUT/bin/venus-compute (arm64) and its shader $OUT/bin/compute.spv.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MESA=26.3.1
 ARCHS=${ARCHS:-arm64 arm64e}
 VENUS_MARCH=${VENUS_MARCH:-armv8.2-a+aes+sha2+pauth}
-W=${W:-$HOME/w/venus-darwin}; OUT=${OUT:-$W/out}; mkdir -p "$W"; cd "$W"
+W=${W:-$HOME/w/venus-darwin}; mkdir -p "$W"; cd "$W"; W=$PWD; OUT=${OUT:-$W/out}	# W absolute: PATH and meson's --prefix below
+UV=$(command -v uv || true)	# before PATH is narrowed: uv's own installer puts it in ~/.local/bin
 export PATH=$W/venv/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # Mesa wants Python >= 3.10 (macOS ships 3.9): uv's own when there is uv, else Homebrew's
 if ! { [ -x venv/bin/meson ] && venv/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; }; then
   rm -rf venv
-  if command -v uv >/dev/null; then uv venv -q -p 3.13 venv && VIRTUAL_ENV=$W/venv uv pip install -q meson ninja mako pyyaml packaging
+  if [ -n "$UV" ]; then "$UV" venv -q -p 3.13 venv && VIRTUAL_ENV=$W/venv "$UV" pip install -q meson ninja mako pyyaml packaging
   else /opt/homebrew/bin/python3 -m venv venv && venv/bin/pip -q install meson ninja mako pyyaml packaging; fi
 fi
-[ -f mesa-$MESA.tar.xz ] || curl -sSLo mesa-$MESA.tar.xz https://archive.mesa3d.org/mesa-$MESA.tar.xz
+# (under another name until it is whole: an error page or a transfer cut short is not the tarball of the next run)
+[ -f mesa-$MESA.tar.xz ] || { curl -fsSLo mesa-$MESA.tar.xz.part https://archive.mesa3d.org/mesa-$MESA.tar.xz; mv mesa-$MESA.tar.xz.part mesa-$MESA.tar.xz; }
 rm -rf mesa && mkdir mesa && tar -C mesa --strip-components=1 -xf mesa-$MESA.tar.xz
 for p in "$HERE"/patches/*.patch; do patch -d mesa -p1 --no-backup-if-mismatch -s < "$p"; done
 mkdir -p mesa/src/virtio/vulkan/xnudrm
@@ -49,3 +51,6 @@ lipo -info "$OUT"/lib/libvulkan_virtio.dylib
 mkdir -p "$OUT"/bin
 # the test talks to the driver directly (no loader in the hosted system): vk_icdGetInstanceProcAddr
 /usr/bin/clang -arch arm64 -march="$VENUS_MARCH" -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
+# and its shader, which it takes as its argument (glslang: brew install glslang)
+if command -v glslangValidator >/dev/null; then glslangValidator -V "$HERE"/test/compute.comp -o "$OUT"/bin/compute.spv >/dev/null
+else echo "no glslangValidator: $OUT/bin/venus-compute needs compute.spv, made from $HERE/test/compute.comp (build-linux.sh makes one too)" >&2; fi

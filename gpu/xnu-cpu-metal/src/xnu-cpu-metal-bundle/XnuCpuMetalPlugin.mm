@@ -2713,8 +2713,11 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
                          (((uintptr_t)pointer & (pageSz - 1)) == 0) &&
                          ((length & (pageSz - 1)) == 0);
     bool triedAlias = false;
-    // When caller supplies a deallocator for page-aligned writable pages, try physical-page
-    // aliasing over direct coherent Vulkan memory first to avoid copied-host-pages degradation.
+    // Only import caller memory directly via VK_EXT_external_memory_host when the
+    // caller supplies a deallocator (transferring exclusive ownership until dealloc).
+    // With deallocator == nil, callers such as CoreAnimation can unmap `pointer`
+    // while in-flight command buffers are still executing in lavapipe (causing
+    // EXC_BAD_ACCESS in util_copy_box).
     if (!sForceNoCopyFallback && deallocator && callerAligned && xcmRangeIsFullyWritable(pointer, length)) {
         triedAlias = true;
         Xm2vBuffer *ab = xm2v_buffer_new_page_aligned(gXm2vDevice, length, opts, pointer);
@@ -2746,7 +2749,7 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
         }
     }
     void *ctx = (!sForceNoCopyFallback && deallocator) ? (__bridge_retained void *)[deallocator copy] : nullptr;
-    Xm2vBuffer *b = sForceNoCopyFallback ? nullptr :
+    Xm2vBuffer *b = (sForceNoCopyFallback || !deallocator) ? nullptr :
         xm2v_buffer_new_no_copy_dealloc(gXm2vDevice, pointer, length, opts,
                                         ctx ? xcmBufferDeallocCallback : nullptr, ctx);
     if (!b) {

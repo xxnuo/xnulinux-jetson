@@ -30,9 +30,11 @@
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
 #include <asm/neon.h>
+#include <asm/simd.h>
 #include <asm/stacktrace.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
+#include <asm/virt.h>
 
 unsigned long fki_caps(void)
 {
@@ -170,14 +172,14 @@ static __always_inline void keys_write(const struct fki_pac_keys *k)
 
 void fki_fpsimd_forget(void)
 {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
-	kernel_neon_begin();
-	kernel_neon_end();
-#else
+#ifdef scoped_ksimd	/* 6.19 on: kernel_neon_begin() takes the caller's buffer (the change that brought scoped_ksimd()) */
 	struct user_fpsimd_state scratch;	/* where Linux would save a kernel-mode state over a context switch: none here */
 
 	kernel_neon_begin(&scratch);
 	kernel_neon_end(&scratch);
+#else
+	kernel_neon_begin();
+	kernel_neon_end();
 #endif
 }
 
@@ -362,7 +364,8 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 		pr_err("fki: carve-out [%#lx, %#lx) overflows physical address space\n", base, end);
 		return -EINVAL;
 	}
-	if (p_efi_mem_type && p_efi_mem_type(base) >= 0) {
+	/* (-ENOTSUPP: there is no firmware map to ask. An address the map does not have is no memory at all.) */
+	if (p_efi_mem_type && p_efi_mem_type(base) != -ENOTSUPP) {
 		unsigned long a;
 
 		for (a = base; a < end; a += SZ_2M) {
@@ -941,6 +944,22 @@ int fki_arch_init(void)
 {
 	int cpu;
 
+	/*
+	 * Two hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
+	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
+	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
+	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
+	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
+	 *   off on the first entry.
+	 */
+	if (is_kernel_in_hyp_mode()) {
+		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
+		return -ENODEV;
+	}
+	if (!system_supports_address_auth()) {
+		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
+		return -ENODEV;
+	}
 	for_each_possible_cpu(cpu) {
 		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
 

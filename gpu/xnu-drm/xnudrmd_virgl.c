@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
@@ -73,12 +74,24 @@ static struct virgl_renderer_callbacks cbs = {
 
 int vg_init(void)
 {
+	const rlim_t want = VG_RES + 2 * VG_CLIENTS + 64;
+	struct rlimit rl;
 	const char *pd = getenv("XNUDRMD_PROBE_DMABUF");
-	int r = virgl_renderer_init(&cbs, VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL, &cbs);
 	uint32_t ver = 0, size = 0;
+	int r;
 
 	probe_dmabuf = (pd && pd[0] && strcmp(pd, "0") != 0);
 	probe_dmabuf_count = 0;
+	/*
+	 * Every resource is a descriptor here (its memory's) and every client two, and a service starts with 1024 of them.
+	 * Before the render server starts: its processes get the same, and there a Vulkan driver takes what it takes for
+	 * each allocation (lavapipe: three descriptors).
+	 */
+	if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < want) {
+		rl.rlim_cur = rl.rlim_max < want ? rl.rlim_max : want;
+		setrlimit(RLIMIT_NOFILE, &rl);
+	}
+	r = virgl_renderer_init(&cbs, VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL, &cbs);
 	if (r) { fprintf(stderr, "xnudrmd: virgl_renderer_init: %d\n", r); return -1; }
 	virgl_renderer_get_cap_set(CAPSET_VENUS, &ver, &size);
 	if (!size) { fprintf(stderr, "xnudrmd: virglrenderer has no Venus capset\n"); return -1; }
@@ -327,10 +340,11 @@ static inline void cpu_relax(void)
 #endif
 }
 
-static inline uint64_t ns_since(const struct timespec *t0, const struct timespec *now)
+static uint64_t now_ns(void)
 {
-	return (uint64_t)((int64_t)(now->tv_sec - t0->tv_sec) * 1000000000LL +
-	    (int64_t)(now->tv_nsec - t0->tv_nsec));
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000ull + t.tv_nsec;
 }
 
 /*
@@ -342,16 +356,15 @@ static int fence_wait(uint32_t c, uint32_t fid, uint64_t ns)
 {
 	uint64_t cap_ns = ns > 50000000ULL ? 50000000ULL : ns;	/* at most 50 ms per host call */
 	uint64_t serial = fences[fid].serial;
-	struct timespec t0, now;
+	uint64_t start_ns;
 
 	virgl_renderer_context_poll(c);
 	if (fences[fid].state == 2) return 0;
 	if (cap_ns == 0) return -XNUDRM_ETIME;
 
-	clock_gettime(CLOCK_MONOTONIC, &t0);
+	start_ns = now_ns();
 	for (;;) {
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		uint64_t elapsed = ns_since(&t0, &now);
+		uint64_t elapsed = now_ns() - start_ns;
 		if (elapsed >= cap_ns) return -XNUDRM_ETIME;
 
 		pthread_mutex_unlock(&vg_mu);

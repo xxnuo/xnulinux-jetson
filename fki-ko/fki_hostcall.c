@@ -91,6 +91,7 @@ struct hc_slot {
 	unsigned long len;
 	u64 seq;
 	int state;
+	int copying;	/* a read() or write() is copying out of or into this slot: the call does not end under it */
 	long result;
 };
 
@@ -151,6 +152,7 @@ static int hc_try_acquire_slot(int s_lo, int s_hi, int *slot_out, u64 *epoch_out
 		for (i = s_lo; i < s_hi; i++) {
 			if (hc_slots[i].state == HC_FREE) {
 				hc_slots[i].state = HC_RESERVED;
+				hc_slots[i].copying = 0;
 				*slot_out = i;
 				*epoch_out = hc_epoch;
 				ret = 0;
@@ -274,6 +276,11 @@ static void hc_call_body(void *p)
 		wait_event_timeout(s->done_wait, READ_ONCE(s->state) == HC_DONE || !READ_ONCE(hc_open), HC_TIMEOUT);
 
 	spin_lock(&hc_lock);
+	while (s->copying) {	/* the next call would fill s->buf under the service's copy, or its late reply would land on it */
+		spin_unlock(&hc_lock);
+		wait_event(s->done_wait, !READ_ONCE(s->copying));
+		spin_lock(&hc_lock);
+	}
 	if (s->state != HC_DONE) {
 		r = hc_open ? -ETIMEDOUT : -ENODEV;
 		if (s->state == HC_PENDING)
@@ -326,7 +333,7 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
 EXPORT_SYMBOL(fki_hostcall);
 
 static int hc_dequeue_slot(struct file *f, int *slot_out, u64 *seq_out, unsigned long *len_out,
-			   size_t max_payload, bool check_max)
+			   size_t max_payload, bool check_max, bool set_copying)
 {
 	int err, i;
 
@@ -363,6 +370,8 @@ static int hc_dequeue_slot(struct file *f, int *slot_out, u64 *seq_out, unsigned
 				return -EMSGSIZE;
 			}
 			s->state = HC_INFLIGHT;
+			if (set_copying)
+				s->copying = 1;
 			atomic_dec(&hc_pending_cnt);
 			hc_rr = (idx + 1) % HC_SLOTS;
 			*slot_out = idx;
@@ -375,6 +384,24 @@ static int hc_dequeue_slot(struct file *f, int *slot_out, u64 *seq_out, unsigned
 		if (f->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 	}
+}
+
+static void hc_read_finish(int idx, u64 seq, int err)
+{
+	struct hc_slot *s = &hc_slots[idx];
+	bool requeued = false;
+
+	spin_lock(&hc_lock);
+	s->copying = 0;
+	if (err && s->state == HC_INFLIGHT && s->seq == seq) {
+		s->state = HC_PENDING;
+		atomic_inc(&hc_pending_cnt);
+		requeued = true;
+	}
+	spin_unlock(&hc_lock);
+	wake_up(&s->done_wait);
+	if (requeued)
+		wake_up_interruptible(&hc_req_wait);
 }
 
 static void hc_requeue_slot(int idx, u64 seq)
@@ -399,15 +426,14 @@ static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
 
 	if (n < 8)
 		return -EINVAL;
-	err = hc_dequeue_slot(f, &idx, &seq, &slen, n - 8, true);
+	err = hc_dequeue_slot(f, &idx, &seq, &slen, n - 8, true, true);
 	if (err)
 		return err;
 	hdr = (seq << 4) | (u64)idx;
-	if (copy_to_user(buf, &hdr, 8) || copy_to_user(buf + 8, hc_slots[idx].buf, slen)) {
-		hc_requeue_slot(idx, seq);
-		return -EFAULT;
-	}
-	return 8 + slen;
+	if (copy_to_user(buf, &hdr, 8) || copy_to_user(buf + 8, hc_slots[idx].buf, slen))
+		err = -EFAULT;
+	hc_read_finish(idx, seq, err);
+	return err ? err : (ssize_t)(8 + slen);
 }
 
 /* The service: write() the reply, prefixed with the request's sequence+slot header. */
@@ -416,6 +442,7 @@ static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t
 	u64 hdr, seq;
 	u32 idx;
 	struct hc_slot *s;
+	int err = 0;
 
 	if (n < 8)
 		return -EINVAL;
@@ -430,27 +457,52 @@ static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t
 		return -EMSGSIZE;
 
 	spin_lock(&hc_lock);
-	if (s->state != HC_INFLIGHT || s->seq != seq) {
+	if (s->state != HC_INFLIGHT || s->seq != seq || s->copying) {
 		spin_unlock(&hc_lock);
 		return -ESTALE;		/* the call timed out meanwhile */
 	}
+	s->copying = 1;
 	spin_unlock(&hc_lock);
 
 	if (copy_from_user(s->buf, buf + 8, n - 8))
-		return -EFAULT;
+		err = -EFAULT;		/* no reply yet: the service may write it again */
 
 	spin_lock(&hc_lock);
-	if (s->state != HC_INFLIGHT || s->seq != seq) {
-		spin_unlock(&hc_lock);
-		return -ESTALE;
+	s->copying = 0;
+	if (!err) {
+		if (s->state != HC_INFLIGHT || s->seq != seq) {
+			err = -ESTALE;
+		} else {
+			s->len = n - 8;
+			s->result = 0;
+			smp_wmb();
+			WRITE_ONCE(s->state, HC_DONE);
+		}
 	}
-	s->len = n - 8;
-	s->result = 0;
-	smp_wmb();
-	WRITE_ONCE(s->state, HC_DONE);
 	spin_unlock(&hc_lock);
 	wake_up(&s->done_wait);
-	return n;
+	return err ? err : (ssize_t)n;
+}
+
+/*
+ * The page frame behind va in a device mapping (VM_IO, VM_PFNMAP), with mmap_lock held. The kernel's call for it changed
+ * within the kernels of one Ubuntu release (24.04: 6.8, then 6.11, 6.14, 6.17 and 7.0 as HWE kernels): follow_pfn() up
+ * to 6.11, follow_pfnmap_start() from 6.12 (6.14 has no follow_pfn() any more).
+ */
+static int hc_device_pfn(struct vm_area_struct *vma, unsigned long va, unsigned long *pfn)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+	struct follow_pfnmap_args args = { .vma = vma, .address = va };
+	int err = follow_pfnmap_start(&args);
+
+	if (err)
+		return err;
+	*pfn = args.pfn;
+	follow_pfnmap_end(&args);
+	return 0;
+#else
+	return follow_pfn(vma, va, pfn);
+#endif
 }
 
 static long hc_xlate_one(struct mm_struct *mm, unsigned long va, u64 *pa)
@@ -461,20 +513,12 @@ static long hc_xlate_one(struct mm_struct *mm, unsigned long va, u64 *pa)
 	if (!vma)
 		return -EFAULT;
 	if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
 		unsigned long pfn;
-		int err = follow_pfn(vma, va, &pfn);
+		int err = hc_device_pfn(vma, va, &pfn);
+
 		if (err)
 			return err;
 		*pa = (u64)pfn << PAGE_SHIFT;
-#else
-		struct follow_pfnmap_args args = { .vma = vma, .address = va };
-		int err = follow_pfnmap_start(&args);
-		if (err)
-			return err;
-		*pa = (u64)args.pfn << PAGE_SHIFT;
-		follow_pfnmap_end(&args);
-#endif
 		return 0;
 	}
 	if (get_user_pages_remote(mm, va, 1, FOLL_WRITE, &pg, NULL) != 1)
@@ -488,7 +532,8 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 {
 	struct xnu_hostcall_xlate a;
 	struct mm_struct *mm = current->mm;
-	unsigned long i, n;
+	unsigned long i, k, n;
+	u64 pa[64];
 	long err = 0;
 
 	if (copy_from_user(&a, ua, sizeof(a)))
@@ -498,14 +543,18 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 	n = a.len >> PAGE_SHIFT;
 	if (n > a.max)
 		return -E2BIG;
-	mmap_read_lock(mm);
-	for (i = 0; i < n && !err; i++) {
-		u64 pa;
-		err = hc_xlate_one(mm, a.va + (i << PAGE_SHIFT), &pa);
-		if (!err && put_user(pa, (u64 __user *)a.out + i))
+	/*
+	 * The answers leave with mmap_lock released: writing one may fault (an output array not in memory yet), the fault
+	 * takes mmap_lock again, and behind another thread that waits to write-lock it (an mmap()) that never returns.
+	 */
+	for (i = 0; i < n && !err; i += k) {
+		mmap_read_lock(mm);
+		for (k = 0; k < ARRAY_SIZE(pa) && i + k < n && !err; k++)
+			err = hc_xlate_one(mm, a.va + ((i + k) << PAGE_SHIFT), &pa[k]);
+		mmap_read_unlock(mm);
+		if (!err && copy_to_user((u64 __user *)a.out + i, pa, k * sizeof(*pa)))
 			err = -EFAULT;
 	}
-	mmap_read_unlock(mm);
 	return err;
 }
 
@@ -622,7 +671,7 @@ static long hc_ioctl_dequeue(struct file *f, struct xnu_hostcall_msg __user *ua)
 	err = hc_ensure_shm();
 	if (err)
 		return err;
-	err = hc_dequeue_slot(f, &idx, &seq, &slen, 0, false);
+	err = hc_dequeue_slot(f, &idx, &seq, &slen, 0, false, false);
 	if (err)
 		return err;
 	msg.slot = (u32)idx;
