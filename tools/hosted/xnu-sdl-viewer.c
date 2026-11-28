@@ -31,6 +31,7 @@ struct xnu_fb_info {
 #define SDL_INIT_VIDEO                0x00000020u
 #define SDL_WINDOWPOS_UNDEFINED       0x1fff0000
 #define SDL_WINDOW_SHOWN              0x00000004u
+#define SDL_WINDOW_BORDERLESS         0x00000010u
 #define SDL_WINDOW_RESIZABLE          0x00000020u
 #define SDL_WINDOW_FULLSCREEN_DESKTOP 0x00001001u
 #define SDL_WINDOW_ALLOW_HIGHDPI      0x00002000u
@@ -158,6 +159,7 @@ struct sdl_api {
 	void (*RenderPresent)(void *renderer);
 	int (*PollEvent)(union sdl_event *event);
 	int (*SetRelativeMouseMode)(int enabled);
+	int (*ShowCursor)(int toggle);
 	uint32_t (*GetTicks)(void);
 	void (*Delay)(uint32_t ms);
 };
@@ -210,6 +212,7 @@ static int load_sdl(struct sdl_api *s)
 	LOAD_SYM(GetTicks);
 	LOAD_SYM(Delay);
 #undef LOAD_SYM
+	*(void **)(&s->ShowCursor) = dlsym(s->lib, "SDL_ShowCursor");
 	return 0;
 }
 
@@ -599,7 +602,8 @@ int main(int argc, char **argv)
 	}
 
 	uint32_t win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI |
-			     (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE);
+			     (fullscreen ? (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS)
+					 : SDL_WINDOW_RESIZABLE);
 	void *win = sdl.CreateWindow("xnulinux", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
 				     width, height, win_flags);
 	if (!win) {
@@ -620,6 +624,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	sdl.RenderSetLogicalSize(ren, width, height);
+	if (fullscreen && sdl.ShowCursor)
+		sdl.ShowCursor(0);
 
 	void *tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
 	if (!tex) {
@@ -676,6 +682,8 @@ int main(int argc, char **argv)
 					sdl.DestroyTexture(tex);
 					tex = new_tex;
 					sdl.RenderSetLogicalSize(ren, width, height);
+					if (fullscreen && sdl.ShowCursor)
+						sdl.ShowCursor(0);
 				}
 			}
 		}
