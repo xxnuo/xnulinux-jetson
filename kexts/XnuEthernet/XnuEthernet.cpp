@@ -20,17 +20,22 @@
 #include <kern/thread.h>
 #include <net/ethernet.h>
 
-// bsd/kern/linux64_host.c (the xnulinux kernel patch): one frame to the host, the next frame from it (bytes, 0 when none waits).
+// bsd/kern/linux64_host.c (the xnulinux kernel patch): frames to/from the host and event-driven RX wakeup.
 extern "C" long linux64_net_send(const void *frame, unsigned long length);
 extern "C" long linux64_net_recv(void *buffer, unsigned long size);
+extern "C" long linux64_net_recv_batch(void *buffer, unsigned long size);
+extern "C" unsigned int linux64_net_pending(void);
+extern "C" void linux64_net_wake(void);
+extern "C" void linux64_net_wait(uint32_t timeout_ms);
 
 namespace {
 constexpr unsigned frameBytes = 9018;       // jumbo frame up to 9000 MTU + 14-byte header + 4-byte FCS/VLAN headroom
 constexpr unsigned frameBufBytes = frameBytes + 64;
+constexpr unsigned rxBatchBufBytes = 65536; // 64 KiB RX batch buffer (~42 1500B frames or ~7 jumbo frames per upcall)
 constexpr unsigned rxBatchMax = 512;
-constexpr unsigned burstPollUs = 5, burstPollRounds = 40;    // 200 us active RX micro-poll burst
-constexpr unsigned microPollUs = 25, microPollRounds = 16;   // +400 us tail micro-poll
-constexpr unsigned fastPollMs = 1, idlePollMs = 10, fastPollTicks = 1000;   // 1 ms polls for a second after any traffic
+constexpr unsigned burstPollUs = 5, burstPollRounds = 40;    // 200 us zero-upcall active RX micro-poll burst
+constexpr unsigned microPollUs = 20, microPollRounds = 15;   // +300 us zero-upcall tail micro-poll
+constexpr unsigned fastPollMs = 2, idlePollMs = 50, fastPollTicks = 250;   // event-woken sleep; 50 ms idle safety fallback
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 }
 
@@ -41,10 +46,12 @@ class XnuEthernet : public IOEthernetController {
     IONetworkStats *fStats = nullptr;   // the interface's counts of packets and errors sent: the driver keeps them (netstat's Opkts, Oerrs)
     IOEthernetAddress fAddress = {{0x02, 0x58, 0x4e, 0x55, 0x00, 0x01}};   // locally administered, "XNU" (the kernel's en0 had it)
     IOLock *fTxLock = nullptr;
-    uint8_t *fTx = nullptr, *fRx = nullptr;
+    uint8_t *fTx = nullptr, *fRx = nullptr, *fRxBatch = nullptr;
     volatile bool fEnabled = false, fActive = false;
+    bool fBatchSupported = true;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
+    void deliverFrame(const uint8_t *data, unsigned length);
     unsigned pollReceive();
     static void pollThread(void *self, wait_result_t);
 
@@ -75,7 +82,8 @@ bool XnuEthernet::start(IOService *provider)
     fTxLock = IOLockAlloc();
     fTx = static_cast<uint8_t *>(IOMallocData(frameBufBytes));
     fRx = static_cast<uint8_t *>(IOMallocData(frameBufBytes));
-    if (!fTxLock || !fTx || !fRx)
+    fRxBatch = static_cast<uint8_t *>(IOMallocData(rxBatchBufBytes));
+    if (!fTxLock || !fTx || !fRx || !fRxBatch)
         return false;
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), linkSpeed);
@@ -138,6 +146,10 @@ void XnuEthernet::free()
         IOFreeData(fRx, frameBufBytes);
         fRx = nullptr;
     }
+    if (fRxBatch) {
+        IOFreeData(fRxBatch, rxBatchBufBytes);
+        fRxBatch = nullptr;
+    }
     if (fTxLock)
         IOLockFree(fTxLock);
     fTxLock = nullptr;
@@ -188,11 +200,16 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
         freePacket(packet);
         return kIOReturnOutputSuccess;
     }
-    IOLockLock(fTxLock);
-    long sent = mbuf_copydata(packet, 0, length, fTx) == 0 ? linux64_net_send(fTx, length) : 0;
+    long sent = 0;
+    if (mbuf_next(packet) == nullptr && mbuf_len(packet) >= length) {
+        sent = linux64_net_send(mbuf_data(packet), length);
+    } else {
+        IOLockLock(fTxLock);
+        sent = mbuf_copydata(packet, 0, length, fTx) == 0 ? linux64_net_send(fTx, length) : 0;
+        IOLockUnlock(fTxLock);
+    }
     if (fStats)   // with no output queue the interface takes the output counts from here (IONetworkInterface::if_output)
-        ++(sent > 0 ? fStats->outputPackets : fStats->outputErrors);
-    IOLockUnlock(fTxLock);
+        __atomic_fetch_add(sent > 0 ? &fStats->outputPackets : &fStats->outputErrors, 1u, __ATOMIC_RELAXED);
     freePacket(packet);
     if (sent <= 0) {
         ++fTxDrops;
@@ -200,7 +217,26 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
     }
     ++fTxPackets;
     fActive = true;
+    linux64_net_wake();
     return kIOReturnOutputSuccess;
+}
+
+void XnuEthernet::deliverFrame(const uint8_t *data, unsigned length)
+{
+    mbuf_t packet = nullptr;
+    int copied = -1;
+    if (fEnabled && fInterface && length >= ETHER_HDR_LEN && length <= frameBytes &&
+        (packet = allocatePacket(static_cast<UInt32>(length))) &&
+        (copied = mbuf_copyback(packet, 0, static_cast<size_t>(length), data, MBUF_DONTWAIT)) == 0) {
+        fInterface->inputPacket(packet, static_cast<UInt32>(length));
+        ++fRxPackets;
+    } else {
+        if (packet)
+            freePacket(packet);
+        if (++fRxDrops <= 3 && fEnabled)   // frames before the interface is enabled (boot) are dropped as expected
+            IOLog("XnuEthernet: frame of %u bytes dropped (packet %p, copyback %d)\n", length, packet, copied);
+    }
+    fActive = true;
 }
 
 // Takes every frame the host has queued and hands it to the interface. One thread only, so the interface's inputPacket calls are
@@ -208,28 +244,44 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
 unsigned XnuEthernet::pollReceive()
 {
     unsigned count = 0;
+    if (fBatchSupported) {
+        if (!linux64_net_pending())
+            return 0;
+        while (count < rxBatchMax) {
+            long bytes = linux64_net_recv_batch(fRxBatch, rxBatchBufBytes);
+            if (bytes == -38) {
+                fBatchSupported = false;
+                break;
+            }
+            if (bytes <= 0)
+                return count;
+            size_t pos = 0;
+            while (pos + 4 <= static_cast<size_t>(bytes)) {
+                uint32_t flen = 0;
+                memcpy(&flen, fRxBatch + pos, sizeof(flen));
+                size_t step = 4 + ((static_cast<size_t>(flen) + 3u) & ~3u);
+                if (flen < ETHER_HDR_LEN || pos + step > static_cast<size_t>(bytes))
+                    break;
+                deliverFrame(fRxBatch + pos + 4, flen);
+                ++count;
+                pos += step;
+            }
+            if (!linux64_net_pending())
+                return count;
+        }
+        if (fBatchSupported)
+            return count;
+    }
     for (; count < rxBatchMax; count++) {
         long length = linux64_net_recv(fRx, frameBufBytes);
         if (length < ETHER_HDR_LEN)
             break;
-        mbuf_t packet = nullptr;
-        int copied = -1;
-        if (fEnabled && fInterface && length <= frameBytes && (packet = allocatePacket(static_cast<UInt32>(length))) &&
-            (copied = mbuf_copyback(packet, 0, static_cast<size_t>(length), fRx, MBUF_DONTWAIT)) == 0) {
-            fInterface->inputPacket(packet, static_cast<UInt32>(length));
-            ++fRxPackets;
-        } else {
-            if (packet)
-                freePacket(packet);
-            if (++fRxDrops <= 3 && fEnabled)   // frames before the interface is enabled (boot) are dropped as expected
-                IOLog("XnuEthernet: frame of %ld bytes dropped (packet %p, copyback %d)\n", length, packet, copied);
-        }
-        fActive = true;
+        deliverFrame(fRx, static_cast<unsigned>(length));
     }
     return count;
 }
 
-// Adaptive micro-poll (5 us x 40 = 200 us burst, then 25 us x 16 = 400 us) on active traffic, then 1 ms for a second, 10 ms idle.
+// Event-driven RX thread: zero-upcall micro-poll on active bursts, then race-free linux64_net_wait() woken on TX or host RX.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
@@ -256,7 +308,11 @@ void XnuEthernet::pollThread(void *self, wait_result_t)
         }
         if (quiet < fastPollTicks)
             ++quiet;
-        IOSleep(quiet < fastPollTicks ? fastPollMs : idlePollMs);
+        unsigned sleepMs = quiet < fastPollTicks ? fastPollMs : idlePollMs;
+        if (ethernet->fBatchSupported)
+            linux64_net_wait(sleepMs);
+        else
+            IOSleep(sleepMs);
     }
 }
 

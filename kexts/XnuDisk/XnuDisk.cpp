@@ -17,17 +17,26 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorage.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <kern/thread.h>
 
+struct XnuDiskSgEnt {
+    uint64_t pa;
+    uint64_t len;
+};
+
 extern "C" uint64_t linux64_disk_size(void);
 extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+extern "C" long linux64_disk_rw_sg(int write, const XnuDiskSgEnt *ents, uint32_t nents, unsigned long length, unsigned long offset);
+extern "C" long linux64_disk_discard(unsigned long offset, unsigned long length);
 
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
 constexpr unsigned kBounceSlots = 32;        // concurrent bounce slots for parallel disk I/O across CPUs
+constexpr unsigned kSgMaxEnts = 64;          // physical scatter-gather segments per zero-copy upcall
 }
 
 class XnuDisk : public IOBlockStorageDevice {
@@ -37,6 +46,7 @@ class XnuDisk : public IOBlockStorageDevice {
     uint8_t *fBounce[kBounceSlots] = {};
     unsigned fNumSlots = 0;
     uint32_t fBusyMask = 0;
+    volatile bool fSgSupported = true;
     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
 
     int acquireBounceSlot();
@@ -73,6 +83,7 @@ public:
     IOReturn getWriteCacheState(bool *enabled) override { *enabled = false; return kIOReturnSuccess; }
     IOReturn setWriteCacheState(bool) override { return kIOReturnSuccess; }
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override { return kIOReturnSuccess; }
+    IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions options = 0) override;
     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *attributes,
                               IOStorageCompletion *completion) override;
 };
@@ -130,6 +141,11 @@ bool XnuDisk::start(IOService *provider)
     }
     OSSafeReleaseNULL(protocol);
     OSSafeReleaseNULL(device);
+    if (OSDictionary *features = OSDictionary::withCapacity(1)) {
+        features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
+        setProperty(kIOStorageFeaturesKey, features);
+        features->release();
+    }
     /*
      * The disk is published once the IOBSD resource is (bsd_init's IOKitBSDInit publishes it, then waits for the root
      * disk). Published earlier, it can deadlock the boot: APFS starts the first container's volumes holding its lock and
@@ -201,6 +217,22 @@ void XnuDisk::releaseBounceSlot(unsigned slot)
     IOLockUnlock(fLock);
 }
 
+IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
+{
+    if (!extents || extentsCount == 0)
+        return kIOReturnSuccess;
+    for (UInt32 i = 0; i < extentsCount; i++) {
+        UInt64 start = extents[i].blockStart;
+        UInt64 count = extents[i].blockCount;
+        if (count == 0)
+            continue;
+        if (start > fBlocks || count > fBlocks - start)
+            return kIOReturnBadArgument;
+        linux64_disk_discard(start * fBlockSize, count * fBlockSize);
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *,
                                    IOStorageCompletion *completion)
 {
@@ -212,30 +244,77 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
     }
     bool write = buffer->getDirection() == kIODirectionOut;
     IOByteCount total = nblks * fBlockSize, done = 0;
+    UInt64 baseOff = block * fBlockSize;
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
-        int slot = acquireBounceSlot();
-        uint8_t *bounce = fBounce[slot];
-        while (done < total) {
-            IOByteCount piece = total - done < kBounce ? total - done : kBounce;
-            if (write && buffer->readBytes(done, bounce, piece) != piece) {
-                status = kIOReturnIOError;
-                break;
+        // Zero-copy physical scatter-gather fast path: bypasses XnuDisk bounce memcpy & host AT page walks.
+        if (fSgSupported && ((baseOff | total) & 4095u) == 0) {
+            while (done < total) {
+                XnuDiskSgEnt ents[kSgMaxEnts];
+                uint32_t nents = 0;
+                IOByteCount chunk = 0;
+                IOByteCount maxChunk = total - done < kBounce ? total - done : kBounce;
+                bool sgOk = true;
+                while (chunk < maxChunk && nents < kSgMaxEnts) {
+                    IOByteCount segLen = 0;
+                    addr64_t pa = buffer->getPhysicalSegment(done + chunk, &segLen, kIOMemoryMapperNone);
+                    if (pa == 0 || segLen == 0) {
+                        sgOk = false;
+                        break;
+                    }
+                    if (segLen > maxChunk - chunk)
+                        segLen = maxChunk - chunk;
+                    if (((pa | segLen) & 4095u) != 0) {
+                        sgOk = false;
+                        break;
+                    }
+                    ents[nents].pa = pa;
+                    ents[nents].len = segLen;
+                    ++nents;
+                    chunk += segLen;
+                }
+                if (!sgOk || nents == 0)
+                    break;
+                long moved = linux64_disk_rw_sg(write, ents, nents, chunk, baseOff + done);
+                if (moved == -38) {
+                    fSgSupported = false;
+                    break;
+                }
+                if (moved == -22)
+                    break;
+                if (moved != (long)chunk) {
+                    IOLog("XnuDisk: sg %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read",
+                          (UInt64)chunk, block + done / fBlockSize, moved);
+                    status = kIOReturnIOError;
+                    break;
+                }
+                done += chunk;
             }
-            long moved = linux64_disk_rw(write, bounce, piece, block * fBlockSize + done);
-            if (moved != (long)piece) {
-                IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
-                      block + done / fBlockSize, moved);
-                status = kIOReturnIOError;
-                break;
-            }
-            if (!write && buffer->writeBytes(done, bounce, piece) != piece) {
-                status = kIOReturnIOError;
-                break;
-            }
-            done += piece;
         }
-        releaseBounceSlot(static_cast<unsigned>(slot));
+        if (status == kIOReturnSuccess && done < total) {
+            int slot = acquireBounceSlot();
+            uint8_t *bounce = fBounce[slot];
+            while (done < total) {
+                IOByteCount piece = total - done < kBounce ? total - done : kBounce;
+                if (write && buffer->readBytes(done, bounce, piece) != piece) {
+                    status = kIOReturnIOError;
+                    break;
+                }
+                long moved = linux64_disk_rw(write, bounce, piece, baseOff + done);
+                if (moved != (long)piece) {
+                    IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
+                          block + done / fBlockSize, moved);
+                    status = kIOReturnIOError;
+                    break;
+                }
+                if (!write && buffer->writeBytes(done, bounce, piece) != piece) {
+                    status = kIOReturnIOError;
+                    break;
+                }
+                done += piece;
+            }
+            releaseBounceSlot(static_cast<unsigned>(slot));
+        }
         buffer->complete();
     }
     IOStorage::complete(completion, status, status == kIOReturnSuccess ? total : done);

@@ -25,7 +25,7 @@ enum : uint16_t {
 enum class Kind : uint8_t { keyboard, tablet, mouse };
 constexpr unsigned pollFastMs = 1;
 constexpr unsigned pollIdleMs = 4;
-constexpr unsigned pollIdleThreshold = 50; // ~50 ms of 1 ms polls without events -> back off to 4 ms
+constexpr unsigned pollIdleThreshold = 500; // ~500 ms of 1 ms polls after input -> back off to 4 ms
 
 // usb_kbd_keycode of Linux (drivers/hid/usbhid/usbkbd.c): HID usage -> Linux key code; inverted at start (DroidVMInput's table).
 const uint8_t hidToLinux[256] = {
@@ -144,19 +144,21 @@ class XnuInput : public IOService {
   OSDeclareDefaultStructors(XnuInput)
 
   XnuHIDDevice *fKeyboard = nullptr, *fTablet = nullptr, *fMouse = nullptr;
+  IOBufferMemoryDescriptor *fKbdReport = nullptr, *fTabletReport = nullptr, *fMouseReport = nullptr;
   uint8_t fModifiers = 0, fKeys[6] = {}, fLastKeyboard[8] = {};
   int32_t fX = 0, fY = 0, fRelX = 0, fRelY = 0, fWheel = 0, fHWheel = 0;
   uint8_t fButtons = 0, fLastTablet[7] = {}, fLastMouse[7] = {};
-  bool fFirstTablet = true, fFirstMouse = true, fUseMouse = false;
-  Event fEvents[64];
+  bool fFirstTablet = true, fFirstMouse = true, fUseMouse = false, fPendingMotion = false;
+  Event fEvents[128];
 
   XnuHIDDevice *makeDevice(Kind kind);
-  void event(const Event &e);
+  void event(const Event &e, bool batchTail);
   void report();
   static void pollThread(void *self, wait_result_t);
 
 public:
   bool start(IOService *provider) override;
+  void free() override;
 };
 
 OSDefineMetaClassAndStructors(XnuInput, IOService)
@@ -189,10 +191,16 @@ bool XnuInput::start(IOService *provider)
   fKeyboard = makeDevice(Kind::keyboard);
   fTablet = makeDevice(Kind::tablet);
   fMouse = makeDevice(Kind::mouse);
-  if (!fKeyboard || !fTablet || !fMouse) {
+  fKbdReport = IOBufferMemoryDescriptor::withCapacity(8, kIODirectionNone);
+  fTabletReport = IOBufferMemoryDescriptor::withCapacity(7, kIODirectionNone);
+  fMouseReport = IOBufferMemoryDescriptor::withCapacity(7, kIODirectionNone);
+  if (!fKeyboard || !fTablet || !fMouse || !fKbdReport || !fTabletReport || !fMouseReport) {
     IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p, mouse %p)\n", fKeyboard, fTablet, fMouse);
     return false;
   }
+  fKbdReport->setLength(8);
+  fTabletReport->setLength(7);
+  fMouseReport->setLength(7);
   registerService();
   thread_t thread;
   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
@@ -202,16 +210,40 @@ bool XnuInput::start(IOService *provider)
   return true;
 }
 
-void XnuInput::event(const Event &e)
+void XnuInput::free()
+{
+  OSSafeReleaseNULL(fKbdReport);
+  OSSafeReleaseNULL(fTabletReport);
+  OSSafeReleaseNULL(fMouseReport);
+  IOService::free();
+}
+
+void XnuInput::event(const Event &e, bool batchTail)
 {
   if (e.type == evSyn) {
-    if (e.code == synReport)
-      report();
+    if (e.code == synReport) {
+      // Coalesce intermediate pure-pointer-motion frames within a single read batch; flush immediately on keys/buttons/wheel or batch end.
+      uint8_t kbdCur[8] = {fModifiers, 0};
+      memcpy(kbdCur + 2, fKeys, sizeof(fKeys));
+      bool discreteChange = fFirstTablet || fFirstMouse || fWheel != 0 || fHWheel != 0 ||
+                            memcmp(kbdCur, fLastKeyboard, sizeof(kbdCur)) != 0 ||
+                            ((fUseMouse ? fLastMouse[0] : fLastTablet[0]) != fButtons);
+      if (batchTail || discreteChange) {
+        fPendingMotion = false;
+        report();
+      } else {
+        fPendingMotion = true;
+      }
+    }
     return;
   }
   if (e.type == evKey && e.code < 0x100) {
     if (e.value == 2)   // autorepeat: the event system repeats on its own
       return;
+    if (fPendingMotion) {
+      fPendingMotion = false;
+      report();
+    }
     uint8_t usage = linuxToHid[e.code];
     if (usage >= 0xe0) {
       uint8_t mask = static_cast<uint8_t>(1 << (usage - 0xe0));
@@ -233,8 +265,13 @@ void XnuInput::event(const Event &e)
                  : e.code == btnSide   ? 0x08
                  : e.code == btnExtra  ? 0x10
                                        : 0;
-    if (mask)
+    if (mask) {
+      if (fPendingMotion) {
+        fPendingMotion = false;
+        report();
+      }
       fButtons = e.value ? (fButtons | mask) : (fButtons & ~mask);
+    }
   } else if (e.type == evAbs) {
     fUseMouse = false;
     if (e.code == absX)
@@ -256,17 +293,15 @@ void XnuInput::event(const Event &e)
   }
 }
 
-// At the end of a frame: a report from each device whose state changed.
+// At the end of a frame: a report from each device whose state changed, reusing pre-allocated descriptors.
 void XnuInput::report()
 {
   uint8_t keyboard[8] = {fModifiers, 0};
   memcpy(keyboard + 2, fKeys, sizeof(fKeys));
   if (memcmp(keyboard, fLastKeyboard, sizeof(keyboard))) {
     memcpy(fLastKeyboard, keyboard, sizeof(keyboard));
-    if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(keyboard, sizeof(keyboard), kIODirectionNone)) {
-      fKeyboard->handleReport(r);
-      r->release();
-    }
+    memcpy(fKbdReport->getBytesNoCopy(), keyboard, sizeof(keyboard));
+    fKeyboard->handleReport(fKbdReport);
   }
 
   uint16_t x = clamp15(fX), y = clamp15(fY);
@@ -289,10 +324,8 @@ void XnuInput::report()
   if (fFirstTablet || tabletWheel || tabletHWheel || memcmp(tablet, fLastTablet, sizeof(tablet))) {
     fFirstTablet = false;
     memcpy(fLastTablet, tablet, sizeof(tablet));
-    if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(tablet, sizeof(tablet), kIODirectionNone)) {
-      fTablet->handleReport(r);
-      r->release();
-    }
+    memcpy(fTabletReport->getBytesNoCopy(), tablet, sizeof(tablet));
+    fTablet->handleReport(fTabletReport);
   }
 
   uint8_t mouseButtons = fUseMouse ? fButtons : 0;
@@ -308,10 +341,8 @@ void XnuInput::report()
   if (fFirstMouse || rx || ry || mouseWheel || mouseHWheel || memcmp(mouse, fLastMouse, sizeof(mouse))) {
     fFirstMouse = false;
     memcpy(fLastMouse, mouse, sizeof(mouse));
-    if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(mouse, sizeof(mouse), kIODirectionNone)) {
-      fMouse->handleReport(r);
-      r->release();
-    }
+    memcpy(fMouseReport->getBytesNoCopy(), mouse, sizeof(mouse));
+    fMouse->handleReport(fMouseReport);
   }
 }
 
@@ -322,8 +353,13 @@ void XnuInput::pollThread(void *self, wait_result_t)
   for (;;) {
     long bytes = linux64_input_read(input->fEvents, sizeof(input->fEvents));
     if (bytes > 0) {
-      for (long i = 0; i + 8 <= bytes; i += 8)
-        input->event(input->fEvents[i / 8]);
+      long count = bytes / 8;
+      for (long i = 0; i < count; i++)
+        input->event(input->fEvents[i], i == count - 1);
+      if (input->fPendingMotion) {
+        input->fPendingMotion = false;
+        input->report();
+      }
       idlePolls = 0;
     } else if (idlePolls < pollIdleThreshold) {
       idlePolls++;
