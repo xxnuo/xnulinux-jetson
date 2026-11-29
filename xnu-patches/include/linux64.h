@@ -147,6 +147,103 @@ void linux64_spin_relax(void);
 /* osfmk/kern/sched_prim.c: every thread's state and saved frames to the host log (on the host's request) */
 void linux64_dump_threads(void);
 
+#ifdef LINUX64_SPARSE_MAGIC
+/*
+ * Sparse 2 MiB XPA <-> HPA demand-allocated shared memory (sparse_mem=1).
+ * linux64_sparse_hdr is populated by xnu.ko before arm_init; linux64_sparse_mem stays 0 when
+ * sparse_mem=0 so every hot path is a single predicted not-taken branch.
+ */
+extern struct linux64_sparse_hdr *linux64_sparse_hdr;
+extern unsigned int linux64_sparse_mem;
+
+/* osfmk/arm/arm_init.c: cold-miss populate slow path and external C entry points for asm */
+__UINT64_TYPE__ linux64_sparse_populate_slow(__UINT64_TYPE__ pa);
+__UINT64_TYPE__ linux64_hpa_to_xpa_asm(__UINT64_TYPE__ hpa);
+__UINT64_TYPE__ linux64_physmap_preflight_populate(__UINT64_TYPE__ va);
+/* osfmk/arm64/arm_vm_init.c: software ptov_table reverse lookup for unpopulated sparse physmap */
+__UINT64_TYPE__ linux64_physmap_vtop(__UINT64_TYPE__ va);
+
+static inline __INT64_TYPE__
+linux64_mem_populate(__UINT64_TYPE__ xpa_2m)
+{
+	__INT64_TYPE__ err = -38;
+	linux64_call2((enum linux64_call)LINUX64_CALL_MEM_POPULATE,
+	    (unsigned long)(xpa_2m & ~LINUX64_SPARSE_CHUNK_MASK),
+	    (unsigned long)&err);
+	return err;
+}
+
+static inline __INT64_TYPE__
+linux64_mem_release(__UINT64_TYPE__ xpa_2m)
+{
+	__INT64_TYPE__ err = -38;
+	linux64_call2((enum linux64_call)LINUX64_CALL_MEM_RELEASE,
+	    (unsigned long)(xpa_2m & ~LINUX64_SPARSE_CHUNK_MASK),
+	    (unsigned long)&err);
+	return err;
+}
+
+static inline __UINT64_TYPE__
+linux64_xpa_to_hpa_nopop(__UINT64_TYPE__ pa)
+{
+	if (__builtin_expect(!linux64_sparse_mem, 1)) {
+		return pa;
+	}
+	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
+	__UINT64_TYPE__ off = pa - hdr->xpa_base;
+	if (__builtin_expect(off >= hdr->total_size, 0)) {
+		return pa;
+	}
+	const __UINT64_TYPE__ *tab = (const __UINT64_TYPE__ *)(unsigned long)hdr->xpa_to_hpa_va;
+	__UINT64_TYPE__ hpa = __atomic_load_n(&tab[off >> LINUX64_SPARSE_SHIFT], __ATOMIC_ACQUIRE);
+	if (__builtin_expect(hpa == 0, 0)) {
+		return 0;
+	}
+	return hpa | (pa & LINUX64_SPARSE_CHUNK_MASK);
+}
+
+static inline __UINT64_TYPE__
+linux64_xpa_to_hpa_populate(__UINT64_TYPE__ pa)
+{
+	if (__builtin_expect(!linux64_sparse_mem, 1)) {
+		return pa;
+	}
+	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
+	__UINT64_TYPE__ off = pa - hdr->xpa_base;
+	if (__builtin_expect(off >= hdr->total_size, 0)) {
+		return pa;
+	}
+	const __UINT64_TYPE__ *tab = (const __UINT64_TYPE__ *)(unsigned long)hdr->xpa_to_hpa_va;
+	__UINT64_TYPE__ hpa = __atomic_load_n(&tab[off >> LINUX64_SPARSE_SHIFT], __ATOMIC_ACQUIRE);
+	if (__builtin_expect(hpa != 0, 1)) {
+		return hpa | (pa & LINUX64_SPARSE_CHUNK_MASK);
+	}
+	return linux64_sparse_populate_slow(pa);
+}
+
+static inline __UINT64_TYPE__
+linux64_hpa_to_xpa(__UINT64_TYPE__ hpa)
+{
+	if (__builtin_expect(!linux64_sparse_mem, 1)) {
+		return hpa;
+	}
+	if (__builtin_expect(hpa == 0, 0)) {
+		return 0;
+	}
+	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
+	__UINT64_TYPE__ hc = (hpa >> LINUX64_SPARSE_SHIFT) - hdr->hpa_base_chunk;
+	if (__builtin_expect(hc < (__UINT64_TYPE__)hdr->hpa_num_chunks, 1)) {
+		const __UINT32_TYPE__ *rtab = (const __UINT32_TYPE__ *)(unsigned long)hdr->hpa_to_xpa_va;
+		__UINT32_TYPE__ xc = __atomic_load_n(&rtab[hc], __ATOMIC_ACQUIRE);
+		if (__builtin_expect(xc != LINUX64_SPARSE_NONE, 1)) {
+			return hdr->xpa_base + ((__UINT64_TYPE__)xc << LINUX64_SPARSE_SHIFT) +
+			    (hpa & LINUX64_SPARSE_CHUNK_MASK);
+		}
+	}
+	return hpa;
+}
+#endif /* LINUX64_SPARSE_MAGIC */
+
 #ifdef __cplusplus
 }
 #endif

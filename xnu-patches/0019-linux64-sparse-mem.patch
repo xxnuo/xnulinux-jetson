@@ -1,0 +1,690 @@
+From: xnulinux
+Subject: [PATCH] linux64: 2 MiB sparse XPA<->HPA translation and demand-allocated physmap
+
+Translate XNU synthetic physical addresses (XPA) to/from Linux host physical
+addresses (HPA) at 2 MiB granularity when linux64_sparse_mem is enabled.
+When sparse_mem=0 (linux64_sparse_mem == 0), every hot path is a single
+predicted not-taken branch with identical behavior.
+---
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6c10f36..45430ee 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -239,6 +239,72 @@ unsigned int linux64_host_abi_version;
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+ unsigned long linux64_dbg[LINUX64_NCOUNTERS];
++struct linux64_sparse_hdr *linux64_sparse_hdr;
++unsigned int linux64_sparse_mem;
++
++uint64_t
++linux64_sparse_populate_slow(uint64_t pa)
++{
++	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
++	uint64_t off = pa - hdr->xpa_base;
++	uint64_t idx = off >> LINUX64_SPARSE_SHIFT;
++	uint64_t xpa_2m = pa & ~LINUX64_SPARSE_CHUNK_MASK;
++	int64_t err = linux64_mem_populate(xpa_2m);
++	const uint64_t *tab = (const uint64_t *)(uintptr_t)hdr->xpa_to_hpa_va;
++	uint64_t hpa = __atomic_load_n(&tab[idx], __ATOMIC_ACQUIRE);
++
++	if (__improbable(err != 0 || hpa == 0)) {
++		panic("linux64_sparse: MEM_POPULATE failed xpa=0x%llx err=%lld hpa=0x%llx",
++		    (unsigned long long)xpa_2m, (long long)err, (unsigned long long)hpa);
++	}
++	return hpa | (pa & LINUX64_SPARSE_CHUNK_MASK);
++}
++
++uint64_t
++linux64_hpa_to_xpa_asm(uint64_t hpa)
++{
++	return linux64_hpa_to_xpa(hpa);
++}
++
++uint64_t
++linux64_physmap_preflight_populate(uint64_t va)
++{
++	if (!linux64_sparse_mem) {
++		return 0;
++	}
++	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
++	uint64_t pm_va = hdr->physmap_main_va;
++	uint64_t pm_len = hdr->physmap_main_len;
++	if (pm_len == 0 || va < pm_va || (va - pm_va) >= pm_len) {
++		return 0;
++	}
++	uint64_t xpa = hdr->physmap_main_pa + (va - pm_va);
++	uint64_t off = xpa - hdr->xpa_base;
++	if (off >= hdr->total_size) {
++		return 0;
++	}
++	const uint64_t *tab = (const uint64_t *)(uintptr_t)hdr->xpa_to_hpa_va;
++	if (__atomic_load_n(&tab[off >> LINUX64_SPARSE_SHIFT], __ATOMIC_ACQUIRE) == 0) {
++		if (linux64_mem_populate(xpa & ~LINUX64_SPARSE_CHUNK_MASK) != 0) {
++			return 0;
++		}
++	}
++	uint64_t daif, par;
++	__asm__ volatile (
++		"mrs %0, DAIF\n"
++		"msr DAIFSet, %3\n"
++		"at s1e1w, %2\n"
++		"isb sy\n"
++		"mrs %1, PAR_EL1\n"
++		"msr DAIF, %0\n"
++		: "=&r"(daif), "=&r"(par)
++		: "r"(va), "i"(DAIFSC_STANDARD_DISABLE)
++		: "memory");
++	if (par & 1ULL) {
++		return 0;
++	}
++	return linux64_hpa_to_xpa((par & 0x0000fffffffff000ULL) | (va & 0xfffULL));
++}
+ 
+ void linux64_el0_icache_flush(unsigned long va, unsigned long size);
+ void
+@@ -412,6 +478,14 @@ arm_init(
+ 		panic("LINUX64_ABI_VERSION handshake failed: host=%u kernel=%u",
+ 		    linux64_host_abi_version, LINUX64_ABI_VERSION);
+ 	}
++	if (linux64_sparse_hdr != NULL &&
++	    linux64_sparse_hdr->magic == LINUX64_SPARSE_MAGIC) {
++		if (linux64_sparse_hdr->version != LINUX64_SPARSE_VERSION) {
++			panic("LINUX64 sparse header version mismatch: host=%u kernel=%u",
++			    linux64_sparse_hdr->version, LINUX64_SPARSE_VERSION);
++		}
++		linux64_sparse_mem = 1;
++	}
+ 
+ 	arm_static_if_init(args);
+ 	port_crumb = 102;
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 2fb18d3..3d824dd 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2156,13 +2156,12 @@ pmap_map_bd_with_options(
+ 	}
+ 
+ 	/* not cacheable and not buffered */
+-	pt_entry_t tmplate = pa_to_pte(start)
+-	    | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_NX | ARM_PTE_PNX
++	pt_entry_t attr_bits = ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_NX | ARM_PTE_PNX
+ 	    | ARM_PTE_AP((prot & VM_PROT_WRITE) ? AP_RWNA : AP_RONA)
+ 	    | mem_attr;
+ 
+ #if __ARM_KERNEL_PROTECT__
+-	tmplate |= ARM_PTE_NG;
++	attr_bits |= ARM_PTE_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
+ 	vm_map_address_t vaddr = virt;
+@@ -2174,11 +2173,10 @@ pmap_map_bd_with_options(
+ 		}
+ 
+ 		/**
+-		 * For every iteration, the paddr encoded in tmplate is incrementing,
+-		 * but we always start with the original AP bits defined at the top
+-		 * of the function in tmplate and only modify the AP bits in the pte
+-		 * variable.
++		 * Translate each page individually so XPA -> HPA stays valid across
++		 * 2 MiB sparse chunk boundaries, starting from attr_bits each iteration.
+ 		 */
++		pt_entry_t tmplate = pa_to_pte(paddr) | attr_bits;
+ 		pt_entry_t pte;
+ #if XNU_MONITOR
+ 		if (!pa_valid(paddr)) {
+@@ -2204,7 +2202,6 @@ pmap_map_bd_with_options(
+ 			}
+ 		}
+ 
+-		pte_increment_pa(tmplate);
+ 		vaddr += PAGE_SIZE;
+ 		paddr += PAGE_SIZE;
+ 	}
+@@ -3337,7 +3334,7 @@ pmap_create_options_internal(
+ 	for (i = 0; i < tte_index_max; i++) {
+ 		p->hw_tte[i] = ARM_TTE_TYPE_FAULT;
+ 	}
+-	p->hw_tte[0] = (p->ttep & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++	p->hw_tte[0] = pa_to_tte(p->ttep) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 
+ 	FLUSH_PTE();
+ root_ready:
+@@ -3534,7 +3531,7 @@ pmap_deallocate_all_leaf_tts(pmap_t pmap, tt_entry_t * first_ttep, unsigned leve
+ 		/* Must be valid, type table */
+ 		if (level < pt_attr_twig_level(pt_attr)) {
+ 			/* If we haven't reached the twig level, recurse to the next level. */
+-			pmap_deallocate_all_leaf_tts(pmap, (tt_entry_t *)phystokv((tte) & ARM_TTE_TABLE_MASK), level + 1);
++			pmap_deallocate_all_leaf_tts(pmap, (tt_entry_t *)phystokv(tte_to_pa(tte)), level + 1);
+ 		}
+ 
+ 		/* Remove the TTE. */
+@@ -7941,6 +7938,13 @@ kvtophys(vm_offset_t va)
+ 		return pa;
+ 	}
+ 
++	if (__improbable(linux64_sparse_mem && va >= physmap_base && va < physmap_end)) {
++		pa = (pmap_paddr_t)linux64_physmap_vtop((uint64_t)va);
++		if (pa) {
++			return pa;
++		}
++	}
++
+ 	/* If the MMU can't find the mapping, then manually walk the page tables. */
+ 	return pmap_vtophys(kernel_pmap, va);
+ }
+@@ -8008,10 +8012,11 @@ pmap_vtophys(
+ 		/* This detects both leaf entries and intermediate block mappings. */
+ 		if ((tte & type_mask) == type_block) {
+ 			pa = ((tte & ARM_TTE_PA_MASK & ~offmask) | (va & offmask));
++			pa = (pmap_paddr_t)linux64_hpa_to_xpa(pa);
+ 			break;
+ 		}
+ 
+-		ttp = (tt_entry_t*)phystokv(tte & ARM_TTE_TABLE_MASK);
++		ttp = (tt_entry_t*)phystokv(tte_to_pa(tte));
+ 	}
+ 
+ 	return pa;
+@@ -8123,7 +8128,7 @@ pmap_expand(
+ 				pmap_init_pte_page(pmap, (pt_entry_t *) tt_p, v, ttlevel + 1, FALSE);
+ 				pa = kvtophys_nofail((vm_offset_t)tt_p);
+ 				tte_p = pmap_ttne(pmap, ttlevel, v);
+-				*tte_p = (pa & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++				*tte_p = pa_to_tte(pa) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 				PMAP_TRACE(4 + ttlevel, PMAP_CODE(PMAP__TTE), VM_KERNEL_ADDRHIDE(pmap), VM_KERNEL_ADDRHIDE(v & ~pt_attr_ln_offmask(pt_attr, ttlevel)),
+ 				    VM_KERNEL_ADDRHIDE((v & ~pt_attr_ln_offmask(pt_attr, ttlevel)) + pt_attr_ln_size(pt_attr, ttlevel)), *tte_p);
+ 				pa = 0x0ULL;
+@@ -8931,7 +8936,7 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
+ 
+ 
+ 	if (pmap != kernel_pmap) {
+-		set_mmu_ttb((pmap->hw_ttep & TTBR_BADDR_MASK) | (((uint64_t)pmap->hw_asid) << TTBR_ASID_SHIFT));
++		set_mmu_ttb((pa_to_tte(pmap->hw_ttep) & TTBR_BADDR_MASK) | (((uint64_t)pmap->hw_asid) << TTBR_ASID_SHIFT));
+ 	} else if (!pmap_user_ttb_is_clear()) {
+ 		pmap_clear_user_ttb_internal();
+ 	}
+@@ -8940,7 +8945,7 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
+ MARK_AS_PMAP_TEXT void
+ pmap_clear_user_ttb_internal(void)
+ {
+-	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
++	set_mmu_ttb(pa_to_tte(invalid_ttep) & TTBR_BADDR_MASK);
+ }
+ 
+ void
+@@ -10274,7 +10279,7 @@ pmap_trim_range(
+ 			continue;
+ 		}
+ 
+-		tt2e_start = &((tt_entry_t*) phystokv(tt1e & ARM_TTE_TABLE_MASK))[0];
++		tt2e_start = &((tt_entry_t*) phystokv(tte_to_pa(tt1e)))[0];
+ 		tt2e_end = &tt2e_start[pt_attr_page_size(pt_attr) / sizeof(*tt2e_start)];
+ 
+ 		for (tt2e_p = tt2e_start; tt2e_p < tt2e_end; tt2e_p++) {
+@@ -12442,7 +12447,7 @@ pmap_update_tt3e(
+ 	}
+ 
+ 	pte = *ptep;
+-	pte = tte_to_pa(pte) | template;
++	pte = (pte & ARM_PTE_PAGE_MASK) | template;
+ 	write_pte_strong(ptep, pte);
+ }
+ 
+@@ -15807,7 +15812,7 @@ pmap_dump_page_tables_recurse(pmap_t pmap,
+ 				    ttp, cur_level, bufp, buf_end);
+ 			}
+ 
+-			const tt_entry_t *next_tt = (const tt_entry_t*)phystokv(tte & ARM_TTE_TABLE_MASK);
++			const tt_entry_t *next_tt = (const tt_entry_t*)phystokv(tte_to_pa(tte));
+ 
+ 			kern_return_t recurse_result = pmap_dump_page_tables_recurse(pmap, next_tt, cur_level + 1,
+ 			    level_mask, current_va, buf_start, buf_end, bytes_copied);
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 26eaaea..fd4f521 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -53,6 +53,7 @@
+ #include <arm/pmap_public.h>
+ #include <kern/ast.h>
+ #include <mach/arm/thread_status.h>
++#include <linux64/linux64.h>
+ 
+ #if defined(__arm64__)
+ #include <arm64/tlb.h>
+@@ -311,11 +312,29 @@ extern pmap_paddr_t mmu_uvtop(vm_offset_t va);
+ #define ttel1num(a)         ((a & ARM_TTE_L1_MASK) >> ARM_TT_L1_SHIFT)
+ #define ttel2num(a)         ((a & ARM_TTE_L2_MASK) >> ARM_TT_L2_SHIFT)
+ 
+-#define pa_to_tte(a)        ((a) & ARM_TTE_TABLE_MASK)
+-#define tte_to_pa(p)        ((p) & ARM_TTE_TABLE_MASK)
++static inline tt_entry_t
++pa_to_tte(pmap_paddr_t a)
++{
++	return (tt_entry_t)(linux64_xpa_to_hpa_populate(a) & ARM_TTE_TABLE_MASK);
++}
++
++static inline pmap_paddr_t
++tte_to_pa(tt_entry_t p)
++{
++	return (pmap_paddr_t)linux64_hpa_to_xpa(p & ARM_TTE_TABLE_MASK);
++}
+ 
+-#define pa_to_pte(a)        ((a) & ARM_PTE_PAGE_MASK)
+-#define pte_to_pa(p)        ((p) & ARM_PTE_PAGE_MASK)
++static inline pt_entry_t
++pa_to_pte(pmap_paddr_t a)
++{
++	return (pt_entry_t)(linux64_xpa_to_hpa_populate(a) & ARM_PTE_PAGE_MASK);
++}
++
++static inline pmap_paddr_t
++pte_to_pa(pt_entry_t p)
++{
++	return (pmap_paddr_t)linux64_hpa_to_xpa(p & ARM_PTE_PAGE_MASK);
++}
+ #define pte_to_ap(p)        (((p) & ARM_PTE_APMASK) >> ARM_PTE_APSHIFT)
+ #define pte_increment_pa(p) ((p) += ptoa(1))
+ 
+diff --git a/osfmk/arm/pmap/pmap_pt_geometry.h b/osfmk/arm/pmap/pmap_pt_geometry.h
+index aaff3fb..95fe49a 100644
+--- a/osfmk/arm/pmap/pmap_pt_geometry.h
++++ b/osfmk/arm/pmap/pmap_pt_geometry.h
+@@ -651,7 +651,7 @@ pmap_ttne(pmap_t pmap, unsigned int target_level, vm_map_address_t addr)
+ 			return TT_ENTRY_NULL;
+ 		}
+ 
+-		table_ttep = (tt_entry_t*)phystokv(tte & ARM_TTE_TABLE_MASK);
++		table_ttep = (tt_entry_t*)phystokv(tte_to_pa(tte));
+ 	}
+ 
+ 	return ttep;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 808a969..f1d1a32 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -425,6 +425,17 @@ linux64_el0_ptov_vtop(vm_offset_t va)
+ 	return 0;
+ }
+ 
++uint64_t
++linux64_physmap_vtop(uint64_t va)
++{
++	for (size_t i = 0; (i < PTOV_TABLE_SIZE) && (ptov_table[i].len != 0); i++) {
++		if ((va >= ptov_table[i].va) && (va < (ptov_table[i].va + ptov_table[i].len))) {
++			return (uint64_t)(va - ptov_table[i].va) + ptov_table[i].pa;
++		}
++	}
++	return 0;
++}
++
+ vm_map_address_t
+ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ {
+@@ -533,7 +544,7 @@ dump_kva_l2(vm_offset_t tt_base, tt_entry_t *tt, int indent, uint64_t *rosz_out,
+ 
+ 	for (i = 0; i < TTE_PGENTRIES; i++) {
+ 		int tte_type = tt[i] & ARM_TTE_TYPE_MASK;
+-		cur = tt[i] & ARM_TTE_TABLE_MASK;
++		cur = tte_to_pa(tt[i]);
+ 
+ 		if (tt_static) {
+ 			/* addresses mapped by this entry are static if it is a block mapping,
+@@ -598,7 +609,7 @@ dump_kva_space()
+ 			continue;
+ 		}
+ 
+-		cur = cpu_tte[i] & ARM_TTE_TABLE_MASK;
++		cur = tte_to_pa(cpu_tte[i]);
+ 		start = (uint64_t)i << ARM_TT_L1_SHIFT;
+ 		start = start + kva_base;
+ 		end = start + (ARM_TT_L1_SIZE - 1);
+@@ -660,14 +671,13 @@ arm_vm_map(tt_entry_t * root_ttp, vm_offset_t vaddr, pt_entry_t pte)
+ 	if (l1_tte == ARM_TTE_EMPTY) {
+ 		ptpage = alloc_ptpage(TRUE);
+ 		bzero((void *)ptpage, ARM_PGBYTES);
+-		l1_tte = kvtophys(ptpage);
+-		l1_tte &= ARM_TTE_TABLE_MASK;
++		l1_tte = pa_to_tte(kvtophys(ptpage));
+ 		l1_tte |= ARM_TTE_VALID | ARM_TTE_TYPE_TABLE | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA);
+ 		*l1_ttep = l1_tte;
+ 		ptpage = 0;
+ 	}
+ 
+-	ttp = (tt_entry_t *)phystokv(l1_tte & ARM_TTE_TABLE_MASK);
++	ttp = (tt_entry_t *)phystokv(tte_to_pa(l1_tte));
+ 
+ 	l2_ttep = ttp + ((vaddr & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 	l2_tte = *l2_ttep;
+@@ -675,14 +685,13 @@ arm_vm_map(tt_entry_t * root_ttp, vm_offset_t vaddr, pt_entry_t pte)
+ 	if (l2_tte == ARM_TTE_EMPTY) {
+ 		ptpage = alloc_ptpage(TRUE);
+ 		bzero((void *)ptpage, ARM_PGBYTES);
+-		l2_tte = kvtophys(ptpage);
+-		l2_tte &= ARM_TTE_TABLE_MASK;
++		l2_tte = pa_to_tte(kvtophys(ptpage));
+ 		l2_tte |= ARM_TTE_VALID | ARM_TTE_TYPE_TABLE;
+ 		*l2_ttep = l2_tte;
+ 		ptpage = 0;
+ 	}
+ 
+-	ttp = (tt_entry_t *)phystokv(l2_tte & ARM_TTE_TABLE_MASK);
++	ttp = (tt_entry_t *)phystokv(tte_to_pa(l2_tte));
+ 
+ 	ptep = ttp + ((vaddr & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT);
+ 	cpte = *ptep;
+@@ -765,7 +774,7 @@ arm_vm_kernel_pte(vm_offset_t vaddr)
+ 		return pte;
+ 	}
+ 
+-	ttp = (tt_entry_t *)phystokv(tte & ARM_TTE_TABLE_MASK);
++	ttp = (tt_entry_t *)phystokv(tte_to_pa(tte));
+ 	ttep = ttp + ((vaddr & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 	tte = *ttep;
+ 
+@@ -780,7 +789,7 @@ arm_vm_kernel_pte(vm_offset_t vaddr)
+ 		return pte;
+ 	}
+ 
+-	ttp = (tt_entry_t *)phystokv(tte & ARM_TTE_TABLE_MASK);
++	ttp = (tt_entry_t *)phystokv(tte_to_pa(tte));
+ 
+ 	ptep = ttp + ((vaddr & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT);
+ 	pte = *ptep;
+@@ -896,7 +905,7 @@ arm_replace_identity_map(void)
+ 	tte1 = &l1_ptp_virt[L1_TABLE_T1_INDEX(paddr, TCR_EL1_BOOT)];
+ 
+ 	l2_ptp_virt = L2_TABLE_VA(tte1);
+-	l2_ptp_phys = (*tte1) & ARM_TTE_TABLE_MASK;
++	l2_ptp_phys = tte_to_pa(*tte1);
+ 	tte2 = &l2_ptp_virt[L2_TABLE_INDEX(paddr)];
+ 
+ 	l3_ptp_virt = (pt_entry_t *)alloc_ptpage(TRUE);
+@@ -909,12 +918,12 @@ arm_replace_identity_map(void)
+ 	 */
+ 
+ 	bzero(l1_ptp_virt, ARM_PGBYTES);
+-	*tte1 = ARM_TTE_BOOT_TABLE | (l2_ptp_phys & ARM_TTE_TABLE_MASK);
++	*tte1 = ARM_TTE_BOOT_TABLE | pa_to_tte(l2_ptp_phys);
+ 
+ 	bzero(l2_ptp_virt, ARM_PGBYTES);
+-	*tte2 = ARM_TTE_BOOT_TABLE | (l3_ptp_phys & ARM_TTE_TABLE_MASK);
++	*tte2 = ARM_TTE_BOOT_TABLE | pa_to_tte(l3_ptp_phys);
+ 
+-	*ptep = (paddr & ARM_PTE_MASK) |
++	*ptep = pa_to_pte(paddr) |
+ 	    ARM_PTE_TYPE_VALID |
+ 	    ARM_PTE_SH(SH_OUTER_MEMORY) |
+ 	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) |
+@@ -1052,7 +1061,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 
+ 		if (ARM_TTE_TYPE_TABLE == (tmplate & ARM_TTE_TYPE_MASK)) {
+ 			/* pick up the existing page table. */
+-			ppte = (pt_entry_t *)phystokv((tmplate & ARM_TTE_TABLE_MASK));
++			ppte = (pt_entry_t *)phystokv(tte_to_pa(tmplate));
+ 		} else {
+ 			// TTE must be reincarnated with page level mappings.
+ 
+@@ -1080,7 +1089,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		/* Apply the desired protections to the specified page range */
+ 		for (i = 0; i <= (ARM_TT_L3_INDEX_MASK >> ARM_TT_L3_SHIFT); i++) {
+ 			if ((start <= va) && (va < rounded_end)) {
+-				ptmp = pa | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE_VALID;
++				ptmp = pa_to_pte(pa) | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE_VALID;
+ 				ptmp = ptmp | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
+ 				ptmp = ptmp | ARM_PTE_AP(pte_prot_APX);
+ 				ptmp = ptmp | ARM_PTE_NX;
+@@ -1173,20 +1182,32 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 			tte2 = arm_kva_to_tte(align_start);
+ 
+ 			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
+-				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+-				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
+-				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
+-				    | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
++				if (linux64_sparse_mem && pa >= gPhysBase + linux64_sparse_hdr->head_size) {
++					*tte2 = ARM_TTE_EMPTY;
++				} else {
++					pmap_paddr_t hpa = pa;
++					if (linux64_sparse_mem) {
++						hpa = linux64_xpa_to_hpa_nopop(pa);
++						if (__improbable(hpa == 0)) {
++							panic("linux64_sparse: unpopulated boot-head chunk pa=0x%llx",
++							    (unsigned long long)pa);
++						}
++					}
++					tmplate = (hpa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
++					    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
++					    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
++					    | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
+ 
+ #if __ARM_KERNEL_PROTECT__
+-				tmplate = tmplate | ARM_TTE_BLOCK_NG;
++					tmplate = tmplate | ARM_TTE_BLOCK_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+-				if (tte_prot_XN) {
+-					tmplate = tmplate | ARM_TTE_BLOCK_PNX;
+-				}
++					if (tte_prot_XN) {
++						tmplate = tmplate | ARM_TTE_BLOCK_PNX;
++					}
+ 
+-				update_or_defer_tte(tte2, tmplate, pa, (vm_map_address_t)tte2 & ~ARM_TT_L2_OFFMASK,
+-				    granule, deferred_ttep_pair, deferred_tte_pair);
++					update_or_defer_tte(tte2, tmplate, pa, (vm_map_address_t)tte2 & ~ARM_TT_L2_OFFMASK,
++					    granule, deferred_ttep_pair, deferred_tte_pair);
++				}
+ 			}
+ 		}
+ 		align_start += ARM_TT_L2_SIZE;
+@@ -1867,7 +1888,7 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 		if (*l1_tte == ARM_TTE_EMPTY) {
+ 			/* Allocate a page and setup L1 Table TTE in L1 */
+ 			ptpage_vaddr = alloc_ptpage(static_map);
+-			*l1_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
++			*l1_tte = pa_to_tte(kvtophys(ptpage_vaddr)) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
+ 			bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+ 		}
+ 
+@@ -1952,6 +1973,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	// Slide the physical aperture to a random page-aligned location within the slide range
+ 	port_crumb = 50;
+ 	uint64_t physmap_slide = early_random() & ARM64_PHYSMAP_SLIDE_MASK & ~((uint64_t)PAGE_MASK);
++	if (linux64_sparse_mem) {
++		physmap_slide &= ~ARM_TT_L2_OFFMASK;
++	}
+ 	assert(physmap_slide < ARM64_PHYSMAP_SLIDE_RANGE);
+ 	port_crumb = 51;
+ 
+@@ -2272,9 +2296,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	va_l1 = va_l2 = LOW_GLOBAL_BASE_ADDRESS;
+ 	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
+-	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
++	cpu_l2_tte = ((tt_entry_t *) phystokv(tte_to_pa(*cpu_l1_tte))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 	ptpage_vaddr = alloc_ptpage(TRUE);
+-	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
++	*cpu_l2_tte = pa_to_tte(kvtophys(ptpage_vaddr)) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
+ 	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+ 
+ 	/*
+@@ -2309,6 +2333,45 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	{
+ 		if (linux64_hook) {
+ 			if (!linux64_el0) {
++				if (linux64_sparse_mem) {
++					struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
++					uint64_t sparse_start = gPhysBase + hdr->head_size;
++					uint64_t pm_pa = 0, pm_va = 0, pm_len = 0;
++
++					for (size_t i = 0; (i < PTOV_TABLE_SIZE) && (ptov_table[i].len != 0); i++) {
++						uint64_t e_pa = ptov_table[i].pa;
++						uint64_t e_va = ptov_table[i].va;
++						uint64_t e_len = ptov_table[i].len;
++
++						if (e_pa <= sparse_start && (e_pa + e_len) > sparse_start) {
++							uint64_t a_pa = (e_pa + ARM_TT_L2_OFFMASK) & ~ARM_TT_L2_OFFMASK;
++							uint64_t a_va = e_va + (a_pa - e_pa);
++							uint64_t a_end = (e_pa + e_len) & ~ARM_TT_L2_OFFMASK;
++
++							assert((a_va & ARM_TT_L2_OFFMASK) == 0);
++							if (a_end > a_pa) {
++								pm_pa = a_pa;
++								pm_va = a_va;
++								pm_len = a_end - a_pa;
++							}
++							break;
++						}
++					}
++
++					uint64_t l2_attrs = ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_AF
++					    | ARM_TTE_BLOCK_NX | ARM_TTE_BLOCK_AP(AP_RWNA)
++					    | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
++					    | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK)
++					    | ARM_TTE_BLOCK_PNX;
++#if __ARM_KERNEL_PROTECT__
++					l2_attrs |= ARM_TTE_BLOCK_NG;
++#endif /* __ARM_KERNEL_PROTECT__ */
++					hdr->physmap_main_pa = pm_pa;
++					hdr->physmap_main_va = pm_va;
++					hdr->physmap_main_len = pm_len;
++					hdr->physmap_l2_attrs = l2_attrs;
++					__builtin_arm_dsb(DSB_ISHST);
++				}
+ 				/*
+ 				 * LINUX64 (xnulinux): TTBR1 is Linux's. The host installs XNU's kernel L1 entries
+ 				 * (the kernel VA range only) into Linux's top-level L1 table; TTBR0 stays Linux's.
+@@ -2440,11 +2503,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		dynamic_memory_begin += ARM_TT_L2_SIZE;
+ 		cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(ctrr_test_page, TCR_EL1_BOOT);
+ 		assert((*cpu_l1_tte) & ARM_TTE_VALID);
+-		cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((ctrr_test_page & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
++		cpu_l2_tte = ((tt_entry_t *) phystokv(tte_to_pa(*cpu_l1_tte))) + ((ctrr_test_page & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 		assert((*cpu_l2_tte) == ARM_TTE_EMPTY);
+ 		new_tte = (tt_entry_t *)alloc_ptpage(FALSE);
+ 		bzero(new_tte, ARM_PGBYTES);
+-		*cpu_l2_tte = (kvtophys((vm_offset_t)new_tte) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++		*cpu_l2_tte = pa_to_tte(kvtophys((vm_offset_t)new_tte)) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 	}
+ #endif /* (defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)) && defined(CONFIG_XNUPOST) */
+ #if XNU_MONITOR
+@@ -2487,7 +2550,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 			va_l2_end = MIN((va_l1 & ~ARM_TT_L1_OFFMASK) + ARM_TT_L1_SIZE, va_l1_end);
+ 		}
+ 
+-		cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
++		cpu_l2_tte = ((tt_entry_t *) phystokv(tte_to_pa(*cpu_l1_tte))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 
+ 		while (va_l2 < va_l2_end) {
+ 			pt_entry_t *    ptp;
+@@ -2549,7 +2612,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 			va_l2_end = MIN((va_l1 & ~ARM_TT_L1_OFFMASK) + ARM_TT_L1_SIZE, va_l1_end);
+ 		}
+ 
+-		cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
++		cpu_l2_tte = ((tt_entry_t *) phystokv(tte_to_pa(*cpu_l1_tte))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 
+ 		while (va_l2 < va_l2_end) {
+ 			pt_entry_t *    ptp;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 43d9a5c..df2e87e 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -482,6 +482,11 @@ get_mmu_ttb(void)
+ 		return 0;
+ 	}
+ 	MRS(value, "TTBR0_EL1");
++	if (__improbable(linux64_sparse_mem)) {
++		uint64_t asid_bits = value & ~TTBR_BADDR_MASK;
++		uint64_t baddr = linux64_hpa_to_xpa(value & TTBR_BADDR_MASK);
++		value = asid_bits | (baddr & TTBR_BADDR_MASK);
++	}
+ 	return value;
+ }
+ 
+@@ -2121,7 +2126,7 @@ ml_static_protect(
+ 				break;
+ 			}
+ 
+-			pte_p = (pt_entry_t *)&((tt_entry_t*)(phystokv((*tte2) & ARM_TTE_TABLE_MASK)))[(((vaddr_cur) & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT)];
++			pte_p = (pt_entry_t *)&((tt_entry_t*)(phystokv(tte_to_pa(*tte2))))[(((vaddr_cur) & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT)];
+ 			ptmp = *pte_p;
+ 
+ 			if ((ptmp & ARM_PTE_HINT_MASK) && ((ptmp & (ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK)) != arm_prot)) {
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 94ae456..abcc6b5 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -448,6 +448,11 @@ LEXT(mmu_kvtop)
+ 	tbnz	x1, #0, L_mmu_kvtop_invalid					// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+ 	and		x0, x1, #0x0000ffffffffffff					// Clear non-address bits 
++	adrp	x9, _linux64_sparse_mem@PAGE
++	ldr		w9, [x9, _linux64_sparse_mem@PAGEOFF]
++	cbz		w9, 1f
++	b		EXT(linux64_hpa_to_xpa_asm)
++1:
+ 	ret
+ L_mmu_kvtop_invalid:
+ 	mov		x0, #0										// Return invalid
+@@ -475,6 +480,11 @@ LEXT(mmu_uvtop)
+ 	tbnz	x1, #0, L_mmu_uvtop_invalid					// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+ 	and		x0, x1, #0x0000ffffffffffff					// Clear non-address bits 
++	adrp	x9, _linux64_sparse_mem@PAGE
++	ldr		w9, [x9, _linux64_sparse_mem@PAGEOFF]
++	cbz		w9, 1f
++	b		EXT(linux64_hpa_to_xpa_asm)
++1:
+ 	ret
+ L_mmu_uvtop_invalid:
+ 	mov		x0, #0										// Return invalid
+@@ -502,8 +512,18 @@ LEXT(mmu_kvtop_wpreflight)
+ 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+ 	and		x0, x1, #0x0000ffffffffffff					// Clear non-address bits
++	adrp	x9, _linux64_sparse_mem@PAGE
++	ldr		w9, [x9, _linux64_sparse_mem@PAGEOFF]
++	cbz		w9, 1f
++	b		EXT(linux64_hpa_to_xpa_asm)
++1:
+ 	ret
+ L_mmu_kvtop_wpreflight_invalid:
++	adrp	x9, _linux64_sparse_mem@PAGE
++	ldr		w9, [x9, _linux64_sparse_mem@PAGEOFF]
++	cbz		w9, 2f
++	b		EXT(linux64_physmap_preflight_populate)
++2:
+ 	mov		x0, #0										// Return invalid
+ 	ret
+ 
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 8492d15..bd086af 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1950,8 +1950,8 @@
+ #define L2_TABLE_INDEX(va) (((va) & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT)
+ #define L3_TABLE_INDEX(va) (((va) & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT)
+ 
+-#define L2_TABLE_VA(tte)  ((tt_entry_t*) phystokv((*(tte)) & ARM_TTE_TABLE_MASK))
+-#define L3_TABLE_VA(tte2) ((pt_entry_t*) phystokv((*(tte2)) & ARM_TTE_TABLE_MASK))
++#define L2_TABLE_VA(tte)  ((tt_entry_t*) phystokv(tte_to_pa(*(tte))))
++#define L3_TABLE_VA(tte2) ((pt_entry_t*) phystokv(tte_to_pa(*(tte2))))
+ 
+ /*
+  *  L2 Translation table
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index f66dfba..8616ffc 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -988,8 +988,8 @@ ptep_get_pmap(const pt_entry_t *ptep)
+ static inline pt_desc_t *
+ tte_get_ptd(const tt_entry_t tte)
+ {
+-	const vm_offset_t pt_base_va = (vm_offset_t)(tte & ~((tt_entry_t)PAGE_MASK));
+-	pv_entry_t **pvh = pai_to_pvh(pa_index(pt_base_va));
++	const pmap_paddr_t pt_base_pa = tte_to_pa(tte) & ~((pmap_paddr_t)PAGE_MASK);
++	pv_entry_t **pvh = pai_to_pvh(pa_index(pt_base_pa));
+ 
+ 	if (__improbable(!pvh_test_type(pvh, PVH_TYPE_PTDP))) {
+ 		panic("%s: invalid PV head 0x%llx for TTE 0x%llx", __func__, (uint64_t)(*pvh), (uint64_t)tte);
