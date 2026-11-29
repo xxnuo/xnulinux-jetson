@@ -12,9 +12,11 @@
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/pfn.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -618,6 +620,194 @@ int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len) { return -EOPNOT
 EXPORT_SYMBOL(fki_utcb_fpu_read);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -EOPNOTSUPP; }
 EXPORT_SYMBOL(fki_utcb_fpu_write);
+
+/* ---- Scheme B: 2 MiB sparse memory primitives ---- */
+
+struct fki_ram_bounds_ctx {
+	u64 min_pa;
+	u64 max_pa;
+	bool found;
+};
+
+static int fki_ram_bounds_cb(struct resource *res, void *arg)
+{
+	struct fki_ram_bounds_ctx *b = arg;
+
+	if (res->end < res->start)
+		return 0;
+	if (!b->found) {
+		b->min_pa = res->start;
+		b->max_pa = res->end;
+		b->found = true;
+	} else {
+		if (res->start < b->min_pa)
+			b->min_pa = res->start;
+		if (res->end > b->max_pa)
+			b->max_pa = res->end;
+	}
+	return 0;
+}
+
+int fki_ram_bounds(fki_u64 *min_pa, fki_u64 *max_pa)
+{
+	struct fki_ram_bounds_ctx b = {};
+
+	if (!min_pa || !max_pa)
+		return -EINVAL;
+	walk_iomem_res_desc(IORES_DESC_NONE, IORESOURCE_SYSTEM_RAM | IORESOURCE_BUSY,
+			    0, ~0ULL, &b, fki_ram_bounds_cb);
+	if (!b.found)
+		return -ENOENT;
+	*min_pa = b.min_pa;
+	*max_pa = b.max_pa;
+	return 0;
+}
+EXPORT_SYMBOL(fki_ram_bounds);
+
+struct fki_chunk2m_args {
+	struct page *pg;
+	gfp_t gfp;
+};
+
+static void fki_chunk2m_alloc_atomic_body(void *p)
+{
+	struct fki_chunk2m_args *a = p;
+	unsigned int order = get_order(SZ_2M);
+	struct page *pg = alloc_pages(a->gfp, order);
+
+	if (pg) {
+		if (page_to_phys(pg) & (SZ_2M - 1)) {
+			__free_pages(pg, order);
+			pg = NULL;
+		} else {
+			split_page(pg, order);
+		}
+	}
+	a->pg = pg;
+}
+
+static void fki_chunk2m_alloc_sleep_body(void *p)
+{
+	struct fki_chunk2m_args *a = p;
+	unsigned int order = get_order(SZ_2M);
+	struct page *pg;
+
+	local_irq_enable();
+	preempt_enable();
+	pg = alloc_pages(a->gfp, order);
+	if (pg) {
+		if (page_to_phys(pg) & (SZ_2M - 1)) {
+			__free_pages(pg, order);
+			pg = NULL;
+		} else {
+			split_page(pg, order);
+		}
+	}
+	preempt_disable();
+	local_irq_disable();
+	a->pg = pg;
+}
+
+static void fki_chunk2m_free_body(void *p)
+{
+	struct page *pg = p;
+	unsigned long i, nr = 1UL << get_order(SZ_2M);
+
+	for (i = 0; i < nr; i++)
+		__free_page(pg + i);
+}
+
+int fki_chunk2m_alloc(fki_u64 *pa_out, void **va_out, void **handle_out, int atomic)
+{
+	struct fki_chunk2m_args a = { .pg = NULL };
+	unsigned int order = get_order(SZ_2M);
+	bool in_foreign = irqs_disabled() || in_atomic();
+
+	if (!pa_out || !va_out || !handle_out)
+		return -EINVAL;
+	if (atomic) {
+		/* Pure non-blocking freelist pop: NO kswapd wakeups, NO direct reclaim, NO compaction, NO __GFP_COMP. */
+		a.gfp = __GFP_ZERO | __GFP_NOWARN;
+		fki_arch_linux_runs(fki_chunk2m_alloc_atomic_body, &a);
+	} else {
+		a.gfp = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL;
+		if (in_foreign) {
+			fki_linux_runs_ext(fki_chunk2m_alloc_sleep_body, &a);
+		} else {
+			struct page *pg = alloc_pages(a.gfp, order);
+
+			if (pg) {
+				if (page_to_phys(pg) & (SZ_2M - 1)) {
+					__free_pages(pg, order);
+					pg = NULL;
+				} else {
+					split_page(pg, order);
+				}
+			}
+			a.pg = pg;
+		}
+	}
+	if (!a.pg)
+		return -ENOMEM;
+	*pa_out = page_to_phys(a.pg);
+	*va_out = page_address(a.pg);
+	*handle_out = a.pg;
+	return 0;
+}
+EXPORT_SYMBOL(fki_chunk2m_alloc);
+
+void fki_chunk2m_free(void *handle, int in_foreign)
+{
+	if (!handle)
+		return;
+	if (in_foreign)
+		fki_arch_linux_runs(fki_chunk2m_free_body, handle);
+	else
+		fki_chunk2m_free_body(handle);
+}
+EXPORT_SYMBOL(fki_chunk2m_free);
+
+void *fki_phys_to_virt(fki_u64 pa)
+{
+	if (!pfn_valid(PHYS_PFN(pa)))
+		return NULL;
+	return phys_to_virt(pa);
+}
+EXPORT_SYMBOL(fki_phys_to_virt);
+
+void fki_tlbi_va_all(unsigned long va)
+{
+	dsb(ishst);
+	__tlbi(vaae1is, __TLBI_VADDR(va, 0));
+	dsb(ish);
+	isb();
+}
+EXPORT_SYMBOL(fki_tlbi_va_all);
+
+struct fki_mem_info_args {
+	fki_u64 total_bytes;
+	fki_u64 avail_bytes;
+};
+
+static void fki_mem_info_body(void *p)
+{
+	struct fki_mem_info_args *a = p;
+
+	a->total_bytes = (fki_u64)totalram_pages() << PAGE_SHIFT;
+	a->avail_bytes = (fki_u64)si_mem_available() << PAGE_SHIFT;
+}
+
+void fki_mem_info(fki_u64 *total_bytes, fki_u64 *avail_bytes)
+{
+	struct fki_mem_info_args a = {};
+
+	fki_arch_linux_runs(fki_mem_info_body, &a);
+	if (total_bytes)
+		*total_bytes = a.total_bytes;
+	if (avail_bytes)
+		*avail_bytes = a.avail_bytes;
+}
+EXPORT_SYMBOL(fki_mem_info);
 
 /* ---- arch init / exit ---- */
 

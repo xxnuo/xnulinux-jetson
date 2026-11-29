@@ -2570,6 +2570,55 @@ int fki_utcb_fpu_write(void *utcb_ptr, const void *buf, unsigned long len)
 }
 EXPORT_SYMBOL(fki_utcb_fpu_write);
 
+/* ---- Scheme B sparse memory stubs (unsupported on EL0 L4H backend) ---- */
+
+int fki_ram_bounds(fki_u64 *min_pa, fki_u64 *max_pa)
+{
+	(void)min_pa;
+	(void)max_pa;
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(fki_ram_bounds);
+
+int fki_chunk2m_alloc(fki_u64 *pa_out, void **va_out, void **handle_out, int atomic)
+{
+	(void)pa_out;
+	(void)va_out;
+	(void)handle_out;
+	(void)atomic;
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(fki_chunk2m_alloc);
+
+void fki_chunk2m_free(void *handle, int in_foreign)
+{
+	(void)handle;
+	(void)in_foreign;
+}
+EXPORT_SYMBOL(fki_chunk2m_free);
+
+void *fki_phys_to_virt(fki_u64 pa)
+{
+	(void)pa;
+	return NULL;
+}
+EXPORT_SYMBOL(fki_phys_to_virt);
+
+void fki_tlbi_va_all(unsigned long va)
+{
+	(void)va;
+}
+EXPORT_SYMBOL(fki_tlbi_va_all);
+
+void fki_mem_info(fki_u64 *total_bytes, fki_u64 *avail_bytes)
+{
+	if (total_bytes)
+		*total_bytes = 0;
+	if (avail_bytes)
+		*avail_bytes = 0;
+}
+EXPORT_SYMBOL(fki_mem_info);
+
 /* ---- arch init / exit ---- */
 
 static void fki_free_alt_stacks(void)

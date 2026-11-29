@@ -14,7 +14,9 @@
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
-#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
+#   SPARSE_MEM (0|1: 2 MiB sparse demand-allocated RAM)  MEM_RESERVE_MB  BALLOON_TARGET_MB  BALLOON_AUTO_SCAVENGE  SPARSE_POOL_CHUNKS
+#   XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
 # a relative MAC_CONF or DISK in the environment is a file where the caller is (docs/free-kc.md: MAC_CONF=pd.conf DISK=pd.img)
 for v in MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
@@ -157,30 +159,48 @@ SOC_NAME=${SOC_NAME:-$(lscpu -e=CPU,MODELNAME 2>/dev/null | awk -v c="$XCPU0" '$
 NAMES=()
 [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
 [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
+SPARSE_MEM=${SPARSE_MEM:-0}
+SPARSE_ARGS=()
+if [ "$SPARSE_MEM" = 1 ]; then
+  SPARSE_ARGS+=("sparse_mem=1")
+  [ -n "${MEM_RESERVE_MB:-}" ] && SPARSE_ARGS+=("mem_reserve_mb=$MEM_RESERVE_MB")
+  [ -n "${BALLOON_TARGET_MB:-}" ] && SPARSE_ARGS+=("balloon_target_mb=$BALLOON_TARGET_MB")
+  [ -n "${BALLOON_AUTO_SCAVENGE:-}" ] && SPARSE_ARGS+=("balloon_auto_scavenge=$BALLOON_AUTO_SCAVENGE")
+  [ -n "${SPARSE_POOL_CHUNKS:-}" ] && SPARSE_ARGS+=("sparse_pool_chunks=$SPARSE_POOL_CHUNKS")
+fi
 # mode=3: the kernel collection; the run lasts until the hosted system halts.
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
-for try in 1 2 3 4 5 6 7 8 9; do
-  sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+if [ "$SPARSE_MEM" = 1 ]; then
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    console_in="$CONSOLE_IN" input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+    console_in="$CONSOLE_IN" input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${SPARSE_ARGS[@]}" ${VM16K:-} ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
-  if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
-    sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
-    sudo systemctl stop xnudrmd 2>/dev/null || true
-    exit 1
-  fi
-  sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
-  if [ $try = 9 ]; then
-    echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
-    sudo systemctl stop xnudrmd 2>/dev/null || true
-    exit 1
-  fi
-  echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
-done
+else
+  for try in 1 2 3 4 5 6 7 8 9; do
+    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+    sudo dmesg -C
+    sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
+      ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+      console_in="$CONSOLE_IN" input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+      > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
+    sleep 5
+    if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
+      sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
+      sudo systemctl stop xnudrmd 2>/dev/null || true
+      exit 1
+    fi
+    sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
+    if [ $try = 9 ]; then
+      echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
+      sudo systemctl stop xnudrmd 2>/dev/null || true
+      exit 1
+    fi
+    echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
+  done
+fi
 # insmod gone and no xnu.ko: it did not load (no disk or collection, a parameter out of range)
 if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then
   # with what xnu.ko itself said last: insmod only has the error number's words, and for a file xnu.ko did not find (the

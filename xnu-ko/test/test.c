@@ -28,6 +28,7 @@
 #define asm
 #define volatile(...)		/* of `__asm__ volatile(...)`: the qualifier is never followed by a parenthesis */
 #define target(...) unused	/* __attribute__((target("branch-protection=none"))) is AArch64's */
+#define noinline __attribute__((noinline))
 #include "../xnu_main.c"
 #include "../macho.c"
 #include "../adt.c"
@@ -107,9 +108,11 @@ void fki_regs_set_pc(void *regs, unsigned long pc) {}
 void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name) { return &held; }
 void fki_thread_stop(void *thread) {}
 int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
+void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms) {}
 void fki_thread_wake(void *thread) {}
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { return -9; }
@@ -120,6 +123,81 @@ long fki_net_recv(void *buf, unsigned long len) { return 0; }
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
 int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
 void fki_contig_free(struct fki_region *r) {}
+static fki_u64 host_ram_min = 0x80000000ULL, host_ram_max = 0x1025c6ffffULL;
+static int host_ram_bounds_err;
+static fki_u64 host_mem_total = 64ULL << 30, host_mem_avail = 16ULL << 30;
+static int host_chunk_fail_atomic, host_chunk_fail_sleep;
+static int host_chunk_held;
+static int host_tlbi_calls;
+static unsigned long host_tlbi_last_va;
+#define MOCK_CHUNKS_MAX 256
+static struct { fki_u64 pa; void *va; int used; } mock_chunks[MOCK_CHUNKS_MAX];
+static fki_u64 mock_next_pa = 0x100000000ULL;
+static fki_u64 mock_l2_pa;
+static void *mock_l2_va;
+int fki_ram_bounds(fki_u64 *min_pa, fki_u64 *max_pa)
+{
+	if (host_ram_bounds_err) return host_ram_bounds_err;
+	if (!min_pa || !max_pa) return -22;
+	*min_pa = host_ram_min; *max_pa = host_ram_max;
+	return 0;
+}
+int fki_chunk2m_alloc(fki_u64 *pa_out, void **va_out, void **handle_out, int atomic)
+{
+	if (!pa_out || !va_out || !handle_out) return -22;
+	if ((atomic && host_chunk_fail_atomic) || (!atomic && host_chunk_fail_sleep)) return -12;
+	for (int i = 0; i < MOCK_CHUNKS_MAX; i++) {
+		if (!mock_chunks[i].used) {
+			void *va = calloc(1, 4096);
+			if (!va) return -12;
+			mock_chunks[i].pa = mock_next_pa;
+			mock_next_pa += LINUX64_SPARSE_CHUNK_SIZE;
+			mock_chunks[i].va = va;
+			mock_chunks[i].used = 1;
+			host_chunk_held++;
+			*pa_out = mock_chunks[i].pa;
+			*va_out = va;
+			*handle_out = &mock_chunks[i];
+			return 0;
+		}
+	}
+	return -12;
+}
+void fki_chunk2m_free(void *handle, int in_foreign)
+{
+	(void)in_foreign;
+	if (!handle) return;
+	for (int i = 0; i < MOCK_CHUNKS_MAX; i++) {
+		if (handle == &mock_chunks[i] && mock_chunks[i].used) {
+			free(mock_chunks[i].va);
+			mock_chunks[i].va = 0;
+			mock_chunks[i].used = 0;
+			host_chunk_held--;
+			return;
+		}
+	}
+	/* BUG */
+	abort();
+}
+void *fki_phys_to_virt(fki_u64 pa)
+{
+	if (mock_l2_va && pa >= mock_l2_pa && pa < mock_l2_pa + 4096ULL)
+		return (char *)mock_l2_va + (pa - mock_l2_pa);
+	for (int i = 0; i < MOCK_CHUNKS_MAX; i++) {
+		if (mock_chunks[i].used && pa >= mock_chunks[i].pa &&
+		    pa < mock_chunks[i].pa + LINUX64_SPARSE_CHUNK_SIZE) {
+			u64_t off = pa - mock_chunks[i].pa;
+			return (char *)mock_chunks[i].va + (off & 4095ULL);
+		}
+	}
+	return 0;
+}
+void fki_tlbi_va_all(unsigned long va) { host_tlbi_calls++; host_tlbi_last_va = va; }
+void fki_mem_info(fki_u64 *total_bytes, fki_u64 *avail_bytes)
+{
+	if (total_bytes) *total_bytes = host_mem_total;
+	if (avail_bytes) *avail_bytes = host_mem_avail;
+}
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa) { return -95; }
 void fki_window_set(unsigned long long *slot, fki_u64 desc) {}
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
@@ -1188,6 +1266,210 @@ static int c_reader(void)
 	return bad;
 }
 
+static int c_sparse_boot_and_hdr(void)
+{
+	const u64_t image_off = KV & 0x1fffffULL, image_size = 3 * PG;
+	struct boot_args_v2 *ba;
+	unsigned char *buf;
+
+	bad = 0;
+	CK(sizeof(struct linux64_sparse_hdr) == 4096, "linux64_sparse_hdr is %zu bytes, not 4096",
+	   sizeof(struct linux64_sparse_hdr));
+	mode = 3; sparse_mem = 1; ram_mb = 256; fb_width = 1280; fb_height = 800;
+	if (sparse_compute_layout(image_off, image_size, 0x80000000ULL, 0x1025c6ffffULL) != 0)
+		return 1;
+	CK(sp_xpa_base == 0x10000000000ULL, "xpa_base is %#llx, expected 1 TiB", X(sp_xpa_base));
+	CK(sp_hpa_base_chunk == 0x400ULL, "hpa_base_chunk is %#llx, expected 0x400", X(sp_hpa_base_chunk));
+	CK(sp_hpa_num_chunks == 0x7d2fU, "hpa_num_chunks is %#x, expected 0x7d2f", sp_hpa_num_chunks);
+	CK(sp_head_chunks > 0 && sp_head_chunks < sp_total_chunks, "head_chunks=%u total=%u",
+	   sp_head_chunks, sp_total_chunks);
+
+	sp_boot_head_hpas = sparse_alloc_array((unsigned long)sp_head_chunks * sizeof(fki_u64));
+	for (u32_t c = 0; c < sp_head_chunks; c++)
+		sp_boot_head_hpas[c] = 0x100000000ULL + ((u64_t)c << LINUX64_SPARSE_SHIFT);
+	buf = calloc(1, (size_t)sp_head_size);
+	if (!buf) return 2;
+	ba = build_boot(buf, sp_xpa_base, sp_total_size, image_off, image_size);
+	CK(ba != 0, "build_boot returned NULL under sparse_mem=1");
+	if (ba) {
+		CK(ba->physBase == sp_xpa_base, "physBase mismatch");
+		CK(ba->memSize == sp_total_size, "memSize mismatch");
+		CK(sparse_hdr != 0 && sparse_hdr->magic == LINUX64_SPARSE_MAGIC, "sparse_hdr magic mismatch");
+		CK(sparse_hdr->version == LINUX64_SPARSE_VERSION, "sparse_hdr version mismatch");
+		CK(sparse_hdr->flags == LINUX64_SPARSE_FLAG_ACTIVE, "sparse_hdr active flag not set");
+		CK(sparse_hdr->total_chunks == sp_total_chunks && sparse_hdr->head_chunks == sp_head_chunks, "chunk counts");
+		CK(sparse_hdr->xpa_to_hpa_va == (u64_t)(unsigned long)sparse_x2h, "xpa_to_hpa_va mismatch");
+		CK(sparse_hdr->hpa_to_xpa_va == (u64_t)(unsigned long)sparse_h2x, "hpa_to_xpa_va mismatch");
+		CK(sparse_x2h[0] == 0x100000000ULL && sparse_x2h[sp_head_chunks] == 0ULL, "head vs unpop x2h");
+		CK(sparse_h2x[(0x100000000ULL >> 21) - sp_hpa_base_chunk] == 0U, "reverse h2x[0] mismatch");
+		CK(sparse_h2x[0] == LINUX64_SPARSE_NONE, "unowned h2x slot must be LINUX64_SPARSE_NONE");
+		CK(ba->topOfKernelData >= sp_xpa_base + fb_off + FB_SIZE + sp_tables_size, "topOfKernelData must cover sparse tables");
+		CK(mem_populated_mb == (unsigned long)sp_head_chunks * 2UL, "mem_populated_mb mismatch");
+	}
+	xnu_cleanup();
+	free(buf);
+	CK(host_chunk_held == 0 && !sparse_active && !sparse_handles, "xnu_cleanup did not release sparse state");
+	return bad;
+}
+
+static int c_sparse_populate_release_and_cleanup(void)
+{
+	const u64_t image_off = KV & 0x1fffffULL, image_size = 3 * PG;
+	unsigned long long fake_l1[512] = { 0 };
+	unsigned long long fake_l2[512] = { 0 };
+	unsigned char *buf;
+	long long err = 0;
+
+	bad = 0;
+	mode = 3; sparse_mem = 1; ram_mb = 4096; fb_width = 0; fb_height = 0;
+	sparse_pool_chunks = 4; mem_reserve_mb = 4096; balloon_target_mb = -1;
+	if (sparse_compute_layout(image_off, image_size, 0x80000000ULL, 0x1025c6ffffULL) != 0)
+		return 1;
+	sparse_handles = sparse_alloc_array((unsigned long)sp_total_chunks * sizeof(void *));
+	sp_boot_head_hpas = sparse_alloc_array((unsigned long)sp_head_chunks * sizeof(fki_u64));
+	for (u32_t c = 0; c < sp_head_chunks; c++) {
+		fki_u64 hpa = 0; void *cva = 0, *h = 0;
+		if (fki_chunk2m_alloc(&hpa, &cva, &h, 0) != 0) return 2;
+		sparse_handles[c] = h;
+		sp_boot_head_hpas[c] = hpa;
+	}
+	buf = calloc(1, (size_t)sp_head_size);
+	if (!buf) return 3;
+	if (!build_boot(buf, sp_xpa_base, sp_total_size, image_off, image_size)) return 4;
+
+	/* Wire up mock physmap L1/L2 page tables (1 GiB inside [XNU_VA_LO, XNU_VA_HI)) */
+	mock_l2_pa = 0x200000000ULL;
+	mock_l2_va = fake_l2;
+	window_l1 = fake_l1;
+	fake_l1[(0xffffffe040000000ULL >> 30) & 511] = mock_l2_pa | 3ULL;
+	sp_pm_pa = sp_xpa_base;
+	sp_pm_va = 0xffffffe040000000ULL;
+	sp_pm_len = 1ULL << 30;
+	sp_pm_end = sp_pm_va + sp_pm_len;
+	sp_pm_l2_attrs = 0x701ULL;
+
+	/* 1. xnu_memd_tick fills pool to sparse_pool_chunks (4) */
+	host_mem_total = 64ULL << 30;
+	host_mem_avail = 16ULL << 30;
+	xnu_memd_tick(1);
+	CK(sp_pool_count == 4, "pool count %d != 4", sp_pool_count);
+
+	/* 2. MEM_POPULATE uses Tier 1 pool, sets x2h/h2x/physmap L2, is idempotent */
+	u32_t idx = sp_head_chunks;
+	u64_t xpa = sp_xpa_base + ((u64_t)idx << LINUX64_SPARSE_SHIFT);
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err) == 0 && err == 0,
+	   "MEM_POPULATE Tier 1 failed err=%lld", err);
+	CK(mem_pool_hits == 1 && mem_populate_hits == 1 && sp_pool_count == 3, "Tier 1 stats mismatch");
+	u64_t hpa1 = sparse_x2h[idx];
+	CK(hpa1 != 0 && sparse_h2x[(hpa1 >> 21) - sp_hpa_base_chunk] == idx, "x2h/h2x mismatch after populate");
+	CK(fake_l2[(sp_pm_va + ((u64_t)idx << 21) >> 21) & 511] == (hpa1 | sp_pm_l2_attrs), "physmap L2 not updated");
+	/* Idempotent re-populate */
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err) == 0 && err == 0, "idempotent populate failed");
+	CK(mem_populate_hits == 1, "idempotent populate incremented hits");
+	/* Unaligned / out-of-range XPA rejected */
+	err = 0;
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)(xpa + 4096), (unsigned long)&err);
+	CK(err == -22, "unaligned populate returned %lld, expected -22", err);
+
+	/* 3. Tier 3 fallback when pool empty and Tier 2 GFP_NOWAIT fails */
+	sparse_pool_chunks = 0; xnu_memd_tick(0);
+	CK(sp_pool_count == 0, "pool did not drain to 0");
+	sparse_pool_chunks = 4;
+	host_chunk_fail_atomic = 1;
+	u64_t xpa2 = sp_xpa_base + ((u64_t)(idx + 1) << LINUX64_SPARSE_SHIFT);
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa2, (unsigned long)&err) == 0 && err == 0,
+	   "Tier 3 fallback failed err=%lld", err);
+	CK(mem_pool_misses == 1 && mem_populate_hits == 2, "Tier 3 telemetry mismatch");
+	host_chunk_fail_atomic = 0;
+
+	/* 4. Emergency 1024 MiB floor refuses alloc and bumps balloon_target_chunks */
+	host_mem_avail = 512ULL << 20;
+	u64_t xpa3 = sp_xpa_base + ((u64_t)(idx + 2) << LINUX64_SPARSE_SHIFT);
+	err = 0;
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa3, (unsigned long)&err);
+	CK(err == -12, "emergency floor should return -12, got %lld", err);
+	CK(sparse_hdr->balloon_target_chunks > 0, "emergency floor should bump balloon_target_chunks");
+
+	/* 5. MEM_RELEASE refuses pinned boot head, releases idx with TLBI + L2 clear + free */
+	err = 0;
+	xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)sp_xpa_base, (unsigned long)&err);
+	CK(err == -16, "releasing pinned boot head returned %lld, expected -16", err);
+
+	int held_before = host_chunk_held;
+	host_tlbi_calls = 0;
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa, (unsigned long)&err) == 0 && err == 0,
+	   "MEM_RELEASE failed err=%lld", err);
+	CK(mem_release_hits == 1 && sparse_x2h[idx] == 0, "release did not clear x2h");
+	CK(sparse_h2x[(hpa1 >> 21) - sp_hpa_base_chunk] == LINUX64_SPARSE_NONE, "release did not clear h2x");
+	CK(fake_l2[(sp_pm_va + ((u64_t)idx << 21) >> 21) & 511] == 0ULL, "release did not clear physmap L2");
+	CK(host_tlbi_calls == 1 && host_tlbi_last_va == (unsigned long)(sp_pm_va + ((u64_t)idx << 21)),
+	   "release did not call fki_tlbi_va_all with exact physmap VA");
+	CK(host_chunk_held == held_before - 1, "release did not free 2 MiB chunk");
+
+	/* 7. Closed-loop xnu_memd_tick: pressure drains pool & inflates; surplus deflates */
+	host_mem_avail = 16ULL << 30;
+	xnu_memd_tick(1);
+	CK(sp_pool_count == 4, "pool did not refill under surplus");
+	host_mem_avail = 3072ULL << 20; /* < mem_reserve_mb (4096) */
+	u32_t prev_target = sparse_hdr->balloon_target_chunks;
+	xnu_memd_tick(1);
+	CK(sp_pool_count == 0, "pool should drain to 0 under host pressure");
+	CK(sparse_hdr->balloon_target_chunks > prev_target, "balloon_target_chunks should inflate under pressure");
+
+	/* Guardrail 1: sp_urgent_waiters > 0 allocates even when sparse_pool_chunks==0 & under reserve */
+	sparse_pool_chunks = 0;
+	sp_urgent_waiters = 1;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 1, "urgent waiter should force 1 pool chunk even when eff_pool_want==0");
+	sp_urgent_waiters = 0;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 0, "pool should drain back to 0 once urgent waiter clears");
+	sparse_pool_chunks = 4;
+
+	/* Async free ring: release enqueues to sp_free_ring when memd_thread is active, drained by xnu-memd */
+	host_mem_avail = 16ULL << 30;
+	memd_thread = &held;
+	int held_async = host_chunk_held;
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa2, (unsigned long)&err) == 0 && err == 0,
+	   "async MEM_RELEASE failed err=%lld", err);
+	CK(sp_free_count == 1 && host_chunk_held == held_async,
+	   "async release should enqueue handle without freeing on XNU CPU");
+	xnu_memd_tick(0);
+	CK(sp_free_count == 0 && host_chunk_held == held_async - 1 + sp_pool_count,
+	   "xnu-memd tick did not drain async free ring");
+	memd_thread = 0;
+
+	host_mem_avail = 16ULL << 30; /* > mem_reserve_mb + 512 */
+	sparse_hdr->guest_want_deflate = 1;
+	prev_target = sparse_hdr->balloon_target_chunks;
+	xnu_memd_tick(1);
+	CK(sparse_hdr->balloon_target_chunks < prev_target, "balloon_target_chunks should deflate on surplus");
+
+	/* 8. xnu_cleanup frees every head, demand-populated, and pool chunk (zero leaks!) */
+	window_l1 = 0;
+	xnu_cleanup();
+	free(buf);
+	CK(host_chunk_held == 0, "xnu_cleanup leaked %d 2 MiB chunks!", host_chunk_held);
+	CK(mem_populated_mb == 0 && sp_pool_count == 0, "sparse telemetry/pool not reset on cleanup");
+	return bad;
+}
+
+static int c_sparse_mode_reject(void)
+{
+	small();
+	sparse_mem = 1; mode = 2;
+	if (insmod(-22, 0)) return 1;
+	small();
+	sparse_mem = 1; mode = 3; host_caps = FKI_CAP_EL0 | FKI_CAP_PAC;
+	if (insmod(-95, 0)) return 2;
+	return 0;
+}
+
 static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 2 with the defaults: a bare kernel loads, its threaded fixups applied", c_defaults },
 	{ "mode 2, ram_mb=4: the framebuffer is inside the region", c_ram4 },
@@ -1251,6 +1533,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3 on an EL0 host, ram_mb of 56 GiB: the same", c_mode3_56g_el0 },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
+	{ "sparse_mem=1: linux64_sparse_hdr layout, boot data and topOfKernelData placement", c_sparse_boot_and_hdr },
+	{ "sparse_mem=1: MEM_POPULATE/RELEASE, physmap L2 + TLBI, xnu-memd closed-loop and zero-leak cleanup", c_sparse_populate_release_and_cleanup },
+	{ "sparse_mem=1 rejects non-mode-3 and EL0 hosts cleanly", c_sparse_mode_reject },
 };
 
 int main(void)

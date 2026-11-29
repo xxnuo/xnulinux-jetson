@@ -9,6 +9,10 @@
  *        module through linux64_hook (the interface: linux64_abi.h).
  */
 #include <linux/module.h>
+#ifdef __KERNEL__
+#include <linux/spinlock.h>
+#include <linux/vmalloc.h>
+#endif
 #include "../fki-ko/fki.h"
 #include "xrt.h"
 #include "macho.h"
@@ -22,6 +26,30 @@ static int mode = 2;
 module_param(mode, int, 0444);
 static int ram_mb = 256;
 module_param(ram_mb, int, 0444);
+/*
+ * Scheme B: 2 MiB sparse XPA <-> HPA demand-allocated shared memory + xnu-memd closed-loop control.
+ * Default sparse_mem=0 keeps the legacy contiguous path 100% unchanged and zero-overhead.
+ */
+static int sparse_mem;
+module_param(sparse_mem, int, 0444);
+static int mem_reserve_mb = 4096;
+module_param(mem_reserve_mb, int, 0644);
+static int balloon_target_mb = -1;	/* -1: auto closed-loop; >= 0: manual MiB override */
+module_param(balloon_target_mb, int, 0644);
+static int balloon_auto_scavenge = 1;
+module_param(balloon_auto_scavenge, int, 0644);
+static int sparse_pool_chunks = 64;
+module_param(sparse_pool_chunks, int, 0644);
+static unsigned long mem_populated_mb, mem_balloon_mb;
+static unsigned long mem_populate_hits, mem_release_hits, mem_physmap_faults;
+static unsigned long mem_pool_hits, mem_pool_misses;
+module_param(mem_populated_mb, ulong, 0444);
+module_param(mem_balloon_mb, ulong, 0444);
+module_param(mem_populate_hits, ulong, 0444);
+module_param(mem_release_hits, ulong, 0444);
+module_param(mem_physmap_faults, ulong, 0444);
+module_param(mem_pool_hits, ulong, 0444);
+module_param(mem_pool_misses, ulong, 0444);
 static int kmax;	/* end the run after this many XNU kprintf lines (0: no limit) */
 module_param(kmax, int, 0444);
 static int kcount;
@@ -288,10 +316,843 @@ static int vm16k = 1;
 module_param(vm16k, int, 0444);
 
 
-/* Walk XNU's kernel tables (inside its contiguous DRAM) for va and log the descriptors. */
+#define XNU_VA_LO 0xffffffe000000000ULL
+#define XNU_VA_HI 0xfffffffc00000000ULL
+/*
+ * XNU takes less memory than half of that window, the image and the boot data included (56 GiB): from there its
+ * arm_vm_init panics ("Unsupported memory configuration").
+ */
+#define XNU_MEM_MAX ((XNU_VA_HI - XNU_VA_LO) / 2)
+
+
+/* ---- Scheme B: 2 MiB sparse XPA <-> HPA demand allocator + xnu-memd ---- */
+#define SPARSE_POOL_MAX 128
+#define SPARSE_FREE_RING_MAX 512
+#define SPARSE_MIN_GUEST_CHUNKS 768U	/* keep >= 1536 MiB available to macOS */
+#define SPARSE_EMERGENCY_FLOOR_MB 1024ULL
+#define SPARSE_HYSTERESIS_MB 512ULL
+
+struct sparse_pool_ent {
+	fki_u64 hpa;
+	void *va;
+	void *handle;
+};
+
+static int sparse_active;
+static struct linux64_sparse_hdr *sparse_hdr;
+static u64_t *sparse_x2h;
+static u32_t *sparse_h2x;
+static void **sparse_handles;
+static fki_u64 *sp_boot_head_hpas;
+static u64_t sp_xpa_base, sp_total_size, sp_head_size, sp_tables_size;
+static u32_t sp_total_chunks, sp_head_chunks;
+static u64_t sp_hpa_base_chunk;
+static u32_t sp_hpa_num_chunks;
+static u64_t sp_pm_pa, sp_pm_va, sp_pm_len, sp_pm_end, sp_pm_l2_attrs;
+static u64_t sp_populated_chunks;
+static struct sparse_pool_ent sp_pool[SPARSE_POOL_MAX];
+static int sp_pool_count;
+static void *sp_free_ring[SPARSE_FREE_RING_MAX];
+static int sp_free_count;
+static int sp_urgent_waiters;
+static int sp_memd_oom;
+static void *memd_thread;
+static volatile unsigned long memd_wake_flag;
+static unsigned int sp_surplus_ticks;
+
+#ifdef __KERNEL__
+static DEFINE_SPINLOCK(sparse_lock);
+#define sparse_lock_irqsave(flags) spin_lock_irqsave(&sparse_lock, (flags))
+#define sparse_unlock_irqrestore(flags) spin_unlock_irqrestore(&sparse_lock, (flags))
+static void *sparse_alloc_array(unsigned long bytes) { return vzalloc(bytes); }
+static void sparse_free_array(void *p) { vfree(p); }
+#else
+#define sparse_lock_irqsave(flags) do { (flags) = 0; } while (0)
+#define sparse_unlock_irqrestore(flags) do { (void)(flags); } while (0)
+static void *sparse_alloc_array(unsigned long bytes) { return calloc(1, bytes); }
+static void sparse_free_array(void *p) { free(p); }
+#endif
+
+static inline u64_t sp_load_u64_acq(const u64_t *p)
+{
+	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static inline void sp_store_u64_rel(u64_t *p, u64_t v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+static inline int sparse_hpa_in_bounds(u64_t pa, u64_t *hc_out)
+{
+	u64_t chunk = pa >> LINUX64_SPARSE_SHIFT;
+
+	if (chunk < sp_hpa_base_chunk)
+		return 0;
+	chunk -= sp_hpa_base_chunk;
+	if (chunk >= (u64_t)sp_hpa_num_chunks)
+		return 0;
+	if (hc_out)
+		*hc_out = chunk;
+	return 1;
+}
+
+static inline int sparse_hpa_owned(u64_t pa)
+{
+	u64_t hc;
+
+	if (!sparse_active || !sparse_h2x || !sparse_hpa_in_bounds(pa, &hc))
+		return 0;
+	return READ_ONCE(sparse_h2x[hc]) != LINUX64_SPARSE_NONE;
+}
+
+static inline u32_t sparse_max_balloon_chunks(void)
+{
+	u32_t max_b = sp_total_chunks > sp_head_chunks ? sp_total_chunks - sp_head_chunks : 0;
+
+	if (sp_total_chunks <= SPARSE_MIN_GUEST_CHUNKS)
+		return 0;
+	if (sp_total_chunks - SPARSE_MIN_GUEST_CHUNKS < max_b)
+		max_b = sp_total_chunks - SPARSE_MIN_GUEST_CHUNKS;
+	return max_b;
+}
+
+static unsigned long long *sparse_physmap_tte2(u32_t idx, u64_t *pm_va_out)
+{
+	u64_t xpa, rel, pm_va, l1_ent, l2_pa;
+	unsigned long long *l2_tbl;
+
+	if (!window_l1 || !sp_pm_len || !sp_pm_l2_attrs)
+		return 0;
+	xpa = sp_xpa_base + ((u64_t)idx << LINUX64_SPARSE_SHIFT);
+	if (xpa < sp_pm_pa)
+		return 0;
+	rel = xpa - sp_pm_pa;
+	if (rel >= sp_pm_len || sp_pm_len - rel < LINUX64_SPARSE_CHUNK_SIZE)
+		return 0;
+	pm_va = sp_pm_va + rel;
+	if (pm_va < XNU_VA_LO || pm_va >= XNU_VA_HI)
+		return 0;
+	l1_ent = READ_ONCE(window_l1[(pm_va >> 30) & 511]);
+	if ((l1_ent & 3ULL) != 3ULL)
+		return 0;
+	l2_pa = l1_ent & 0x0000fffffffff000ULL;
+	l2_tbl = (unsigned long long *)fki_phys_to_virt(l2_pa);
+	if (!l2_tbl)
+		return 0;
+	if (pm_va_out)
+		*pm_va_out = pm_va;
+	return &l2_tbl[(pm_va >> 21) & 511];
+}
+
+static void sparse_install_chunk_locked(u32_t idx, fki_u64 hpa, void *handle, int from_pool)
+{
+	u64_t hc = (hpa >> LINUX64_SPARSE_SHIFT) - sp_hpa_base_chunk;
+	unsigned long long *tte2;
+
+	WRITE_ONCE(sparse_h2x[hc], idx);
+	sparse_handles[idx] = handle;
+	tte2 = sparse_physmap_tte2(idx, 0);
+	if (tte2) {
+		WRITE_ONCE(*tte2, (hpa & 0x0000ffffffe00000ULL) | sp_pm_l2_attrs);
+		__asm__ volatile("dsb ishst\n\tisb" : : : "memory");
+	}
+	sp_store_u64_rel(&sparse_x2h[idx], hpa);
+	sp_populated_chunks++;
+	WRITE_ONCE(mem_populated_mb, (unsigned long)(sp_populated_chunks << 1));
+	mem_populate_hits++;
+	if (from_pool)
+		mem_pool_hits++;
+	if (sparse_hdr) {
+		WRITE_ONCE(sparse_hdr->mem_populated_chunks, sp_populated_chunks);
+		WRITE_ONCE(sparse_hdr->mem_populate_hits, mem_populate_hits);
+		if (from_pool)
+			WRITE_ONCE(sparse_hdr->mem_pool_hits, mem_pool_hits);
+	}
+}
+
+static inline void sparse_wake_memd(void)
+{
+#ifdef __KERNEL__
+	if (!xchg(&memd_wake_flag, 1UL) && memd_thread)
+		fki_thread_wake(memd_thread);
+#else
+	if (!__atomic_exchange_n(&memd_wake_flag, 1UL, __ATOMIC_ACQ_REL) && memd_thread)
+		fki_thread_wake(memd_thread);
+#endif
+}
+
+static inline int sparse_enqueue_free_locked(void *handle)
+{
+	if (memd_thread && sp_free_count < SPARSE_FREE_RING_MAX) {
+		sp_free_ring[sp_free_count++] = handle;
+		return 1;
+	}
+	return 0;
+}
+
+static void sparse_emergency_bump_balloon(u64_t avail_mb)
+{
+	if (READ_ONCE(balloon_target_mb) >= 0 || !sparse_hdr)
+		return;
+	u32_t max_b = sparse_max_balloon_chunks();
+	u32_t held = READ_ONCE(sparse_hdr->balloon_held_chunks);
+	u32_t cur = READ_ONCE(sparse_hdr->balloon_target_chunks);
+	u32_t base = cur > held ? cur : held;
+	u32_t bump = avail_mb < SPARSE_EMERGENCY_FLOOR_MB ? 128U : 64U;
+	u32_t lead = avail_mb < SPARSE_EMERGENCY_FLOOR_MB ? 512U : 256U;
+	u32_t cap = held + lead;
+	u32_t next;
+
+	if (cap < held || cap > max_b)
+		cap = max_b;
+	next = base + bump;
+	if (next < base || next > cap)
+		next = cap;
+	if (next > cur)
+		WRITE_ONCE(sparse_hdr->balloon_target_chunks, next);
+	sparse_wake_memd();
+}
+
+static long sparse_commit_chunk(u32_t idx, fki_u64 hpa, void *cva, void *handle)
+{
+	unsigned long flags;
+	int enqueued = 0;
+
+	if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
+		sparse_lock_irqsave(flags);
+		enqueued = sparse_enqueue_free_locked(handle);
+		sparse_unlock_irqrestore(flags);
+		if (enqueued)
+			sparse_wake_memd();
+		else
+			fki_chunk2m_free(handle, 1);
+		return -12;
+	}
+
+	sparse_lock_irqsave(flags);
+	if (sparse_x2h[idx] != 0) {
+		/* Another CPU populated idx concurrently; recycle into pool or async free ring */
+		int want = READ_ONCE(sparse_pool_chunks);
+		if (want > SPARSE_POOL_MAX)
+			want = SPARSE_POOL_MAX;
+		if (sp_pool_count < want) {
+			sp_pool[sp_pool_count].hpa = hpa;
+			sp_pool[sp_pool_count].va = cva;
+			sp_pool[sp_pool_count].handle = handle;
+			sp_pool_count++;
+			handle = 0;
+		} else if (sparse_enqueue_free_locked(handle)) {
+			enqueued = 1;
+			handle = 0;
+		}
+		sparse_unlock_irqrestore(flags);
+		if (enqueued)
+			sparse_wake_memd();
+		if (handle)
+			fki_chunk2m_free(handle, 1);
+		return 0;
+	}
+	sparse_install_chunk_locked(idx, hpa, handle, 0);
+	sparse_unlock_irqrestore(flags);
+	sparse_wake_memd();
+	return 0;
+}
+
+static long xnu_sparse_populate_chunk(u32_t idx)
+{
+	unsigned long flags;
+	fki_u64 hpa = 0, total_b = 0, avail_b = 0;
+	void *cva = 0, *handle = 0;
+	int err, pool_want, need_wake;
+
+	if (!sparse_active || !sparse_x2h || !sparse_h2x || !sparse_handles || idx >= sp_total_chunks)
+		return -22;
+	if (likely(sp_load_u64_acq(&sparse_x2h[idx]) != 0))
+		return 0;
+
+	/* Tier 1: O(1) pop from pre-zeroed pool maintained by xnu-memd on a non-XNU host CPU */
+	pool_want = READ_ONCE(sparse_pool_chunks);
+	if (pool_want > SPARSE_POOL_MAX)
+		pool_want = SPARSE_POOL_MAX;
+	sparse_lock_irqsave(flags);
+	if (sparse_x2h[idx] != 0) {
+		sparse_unlock_irqrestore(flags);
+		return 0;
+	}
+	if (sp_pool_count > 0) {
+		struct sparse_pool_ent e = sp_pool[--sp_pool_count];
+		sparse_install_chunk_locked(idx, e.hpa, e.handle, 1);
+		need_wake = (sp_pool_count < (pool_want >> 1) || sp_pool_count < 8);
+		sparse_unlock_irqrestore(flags);
+		if (need_wake)
+			sparse_wake_memd();
+		return 0;
+	}
+	mem_pool_misses++;
+	if (sparse_hdr)
+		WRITE_ONCE(sparse_hdr->mem_pool_misses, mem_pool_misses);
+	sparse_unlock_irqrestore(flags);
+
+	/* Check host available memory before direct buddy allocation; never cross 1024 MiB emergency floor */
+	fki_mem_info(&total_b, &avail_b);
+	if (total_b > 0) {
+		u64_t avail_mb = avail_b >> 20;
+		int resv = READ_ONCE(mem_reserve_mb);
+		u64_t reserve_mb = resv > (int)SPARSE_EMERGENCY_FLOOR_MB ? (u64_t)resv : SPARSE_EMERGENCY_FLOOR_MB;
+
+		if (avail_mb < SPARSE_EMERGENCY_FLOOR_MB) {
+			sparse_emergency_bump_balloon(avail_mb);
+			return -12;
+		}
+		if (avail_mb < reserve_mb)
+			sparse_emergency_bump_balloon(avail_mb);
+	}
+
+	/* Tier 2: pure non-blocking buddy freelist pop (no kswapd wakeup, no direct reclaim, no compaction) */
+	err = fki_chunk2m_alloc(&hpa, &cva, &handle, 1);
+	if (err == 0)
+		return sparse_commit_chunk(idx, hpa, cva, handle);
+
+	/*
+	 * Tier 3: NEVER run blocking/compacting alloc_pages(GFP_KERNEL, 9) on an XNU CPU (avoids AB-BA
+	 * deadlock with lru_add_drain_all/drain_all_pages flush_work). Delegate to xnu-memd on the non-XNU
+	 * host CPU and yield IRQs/preemption via fki_yield() while waiting.
+	 */
+	if (memd_thread) {
+		u64_t deadline = fki_counter() + fki_counter_frequency() * 2ULL;
+
+		sparse_lock_irqsave(flags);
+		sp_urgent_waiters++;
+		WRITE_ONCE(sp_memd_oom, 0);
+		sparse_unlock_irqrestore(flags);
+		sparse_wake_memd();
+
+		for (;;) {
+			int oom;
+
+			fki_yield();
+			sparse_lock_irqsave(flags);
+			if (sparse_x2h[idx] != 0) {
+				if (sp_urgent_waiters > 0)
+					sp_urgent_waiters--;
+				sparse_unlock_irqrestore(flags);
+				return 0;
+			}
+			if (sp_pool_count > 0) {
+				struct sparse_pool_ent e = sp_pool[--sp_pool_count];
+				sparse_install_chunk_locked(idx, e.hpa, e.handle, 0);
+				if (sp_urgent_waiters > 0)
+					sp_urgent_waiters--;
+				sparse_unlock_irqrestore(flags);
+				sparse_wake_memd();
+				return 0;
+			}
+			oom = READ_ONCE(sp_memd_oom);
+			sparse_unlock_irqrestore(flags);
+
+			if (oom || READ_ONCE(stop_run) || fki_counter() >= deadline) {
+				sparse_lock_irqsave(flags);
+				if (sp_urgent_waiters > 0)
+					sp_urgent_waiters--;
+				sparse_unlock_irqrestore(flags);
+				return -12;
+			}
+			sparse_wake_memd();
+		}
+	}
+
+	/* Fallback only when xnu-memd is not running (e.g., user-space unit tests / early boot) */
+	err = fki_chunk2m_alloc(&hpa, &cva, &handle, 0);
+	if (err != 0)
+		return -12;
+	return sparse_commit_chunk(idx, hpa, cva, handle);
+}
+
+static long xnu_sparse_release_chunk(u32_t idx)
+{
+	unsigned long flags;
+	u64_t hpa, pm_va = 0, hc;
+	void *handle;
+	unsigned long long *tte2;
+	int enqueued = 0;
+
+	if (!sparse_active || !sparse_x2h || !sparse_h2x || !sparse_handles || idx >= sp_total_chunks)
+		return -22;
+	if (idx < sp_head_chunks)
+		return -16;	/* pinned boot head is never released */
+
+	sparse_lock_irqsave(flags);
+	hpa = sparse_x2h[idx];
+	handle = sparse_handles[idx];
+	if (!hpa || !handle) {
+		sparse_unlock_irqrestore(flags);
+		return 0;
+	}
+	tte2 = sparse_physmap_tte2(idx, &pm_va);
+	if (tte2) {
+		WRITE_ONCE(*tte2, 0ULL);
+		fki_tlbi_va_all((unsigned long)pm_va);
+	}
+	if (sparse_hpa_in_bounds(hpa, &hc))
+		WRITE_ONCE(sparse_h2x[hc], LINUX64_SPARSE_NONE);
+	sp_store_u64_rel(&sparse_x2h[idx], 0ULL);
+	sparse_handles[idx] = 0;
+	if (sp_populated_chunks > 0)
+		sp_populated_chunks--;
+	WRITE_ONCE(mem_populated_mb, (unsigned long)(sp_populated_chunks << 1));
+	mem_release_hits++;
+	if (sparse_hdr) {
+		WRITE_ONCE(sparse_hdr->mem_populated_chunks, sp_populated_chunks);
+		WRITE_ONCE(sparse_hdr->mem_release_hits, mem_release_hits);
+	}
+	enqueued = sparse_enqueue_free_locked(handle);
+	sparse_unlock_irqrestore(flags);
+
+	if (enqueued)
+		sparse_wake_memd();
+	else
+		fki_chunk2m_free(handle, 1);
+	return 0;
+}
+
+static void xnu_memd_drain_free_ring(void)
+{
+	unsigned long flags;
+
+	for (;;) {
+		void *handle = 0;
+
+		sparse_lock_irqsave(flags);
+		if (sp_free_count > 0)
+			handle = sp_free_ring[--sp_free_count];
+		sparse_unlock_irqrestore(flags);
+		if (!handle)
+			break;
+		fki_chunk2m_free(handle, 0);
+	}
+}
+
+static void sparse_sync_physmap_after_tables(void)
+{
+	unsigned long flags;
+	u32_t synced = 0;
+
+	if (!sparse_active || !sparse_x2h || !sp_pm_len || !sp_pm_l2_attrs)
+		return;
+	sparse_lock_irqsave(flags);
+	for (u32_t idx = sp_head_chunks; idx < sp_total_chunks; idx++) {
+		u64_t hpa = sparse_x2h[idx];
+		if (!hpa)
+			continue;
+		unsigned long long *tte2 = sparse_physmap_tte2(idx, 0);
+		if (tte2 && !READ_ONCE(*tte2)) {
+			WRITE_ONCE(*tte2, (hpa & 0x0000ffffffe00000ULL) | sp_pm_l2_attrs);
+			synced++;
+		}
+	}
+	if (synced)
+		__asm__ volatile("dsb ishst\n\tisb" : : : "memory");
+	sparse_unlock_irqrestore(flags);
+}
+
+static void xnu_memd_pool_adjust(int eff_want, int urgent)
+{
+	unsigned long flags;
+	int alloc_failed = 0;
+
+	if (eff_want < 0)
+		eff_want = 0;
+	if (eff_want > SPARSE_POOL_MAX)
+		eff_want = SPARSE_POOL_MAX;
+
+	/* Drain excess pool chunks back to Linux */
+	for (;;) {
+		void *handle = 0;
+
+		sparse_lock_irqsave(flags);
+		if (sp_pool_count > eff_want)
+			handle = sp_pool[--sp_pool_count].handle;
+		sparse_unlock_irqrestore(flags);
+		if (!handle)
+			break;
+		fki_chunk2m_free(handle, 0);
+	}
+
+	/* Refill up to eff_want chunks on the non-XNU host CPU (outside sparse_lock) */
+	for (int added = 0; added < 64; added++) {
+		int cur;
+		fki_u64 hpa = 0;
+		void *cva = 0, *handle = 0;
+
+		sparse_lock_irqsave(flags);
+		cur = sp_pool_count;
+		sparse_unlock_irqrestore(flags);
+		if (cur >= eff_want)
+			break;
+		if (fki_chunk2m_alloc(&hpa, &cva, &handle, 0) != 0) {
+			alloc_failed = 1;
+			break;
+		}
+		if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
+			fki_chunk2m_free(handle, 0);
+			alloc_failed = 1;
+			break;
+		}
+		sparse_lock_irqsave(flags);
+		if (sp_pool_count < eff_want && sp_pool_count < SPARSE_POOL_MAX) {
+			sp_pool[sp_pool_count].hpa = hpa;
+			sp_pool[sp_pool_count].va = cva;
+			sp_pool[sp_pool_count].handle = handle;
+			sp_pool_count++;
+			WRITE_ONCE(sp_memd_oom, 0);
+			handle = 0;
+		}
+		sparse_unlock_irqrestore(flags);
+		if (handle) {
+			fki_chunk2m_free(handle, 0);
+			break;
+		}
+	}
+
+	if (urgent && alloc_failed) {
+		sparse_lock_irqsave(flags);
+		if (sp_pool_count == 0)
+			WRITE_ONCE(sp_memd_oom, 1);
+		sparse_unlock_irqrestore(flags);
+	}
+}
+
+static void xnu_memd_tick(int do_pressure)
+{
+	fki_u64 total_b = 0, avail_b = 0;
+	u64_t avail_mb = 0;
+	int resv, manual_mb, scavenge, pool_want, eff_pool_want, urgent;
+
+	if (!sparse_active || !sparse_hdr)
+		return;
+
+	/* Free released chunks on the non-XNU host CPU first so buddy sees them immediately */
+	xnu_memd_drain_free_ring();
+
+	fki_mem_info(&total_b, &avail_b);
+	avail_mb = avail_b >> 20;
+
+	resv = READ_ONCE(mem_reserve_mb);
+	if (resv < (int)SPARSE_EMERGENCY_FLOOR_MB)
+		resv = (int)SPARSE_EMERGENCY_FLOOR_MB;
+	manual_mb = READ_ONCE(balloon_target_mb);
+	scavenge = READ_ONCE(balloon_auto_scavenge) ? 1 : 0;
+	pool_want = READ_ONCE(sparse_pool_chunks);
+	if (pool_want < 0)
+		pool_want = 0;
+	if (pool_want > SPARSE_POOL_MAX)
+		pool_want = SPARSE_POOL_MAX;
+
+	eff_pool_want = pool_want;
+	if (total_b > 0 && avail_mb < (u64_t)resv + SPARSE_HYSTERESIS_MB)
+		eff_pool_want = 0;
+
+	/* Guardrail: avoid Tier 3 <-> eff_pool_want==0 livelock while respecting 1024 MiB floor */
+	urgent = READ_ONCE(sp_urgent_waiters);
+	if (urgent > 0) {
+		if (total_b > 0 && avail_mb < SPARSE_EMERGENCY_FLOOR_MB) {
+			WRITE_ONCE(sp_memd_oom, 1);
+		} else {
+			if (eff_pool_want < urgent)
+				eff_pool_want = urgent;
+			if (eff_pool_want > SPARSE_POOL_MAX)
+				eff_pool_want = SPARSE_POOL_MAX;
+		}
+	}
+
+	if (do_pressure) {
+		u32_t max_b = sparse_max_balloon_chunks();
+		u32_t held = READ_ONCE(sparse_hdr->balloon_held_chunks);
+		u32_t want_deflate = READ_ONCE(sparse_hdr->guest_want_deflate);
+
+		WRITE_ONCE(sparse_hdr->scavenge_enabled, (unsigned int)scavenge);
+		WRITE_ONCE(mem_balloon_mb, (unsigned long)held << 1);
+		WRITE_ONCE(mem_populated_mb, (unsigned long)(READ_ONCE(sp_populated_chunks) << 1));
+
+		if (manual_mb >= 0) {
+			u32_t target = (u32_t)((unsigned int)manual_mb >> 1);
+			if (target > max_b)
+				target = max_b;
+			WRITE_ONCE(sparse_hdr->balloon_target_chunks, target);
+			sp_surplus_ticks = 0;
+		} else if (total_b > 0) {
+			u32_t cur = READ_ONCE(sparse_hdr->balloon_target_chunks);
+
+			if (avail_mb < (u64_t)resv) {
+				u64_t deficit_mb = ((u64_t)resv + 256ULL) - avail_mb;
+				u32_t step = (u32_t)(deficit_mb >> 1);
+				u32_t base = cur > held ? cur : held;
+				u32_t lead = avail_mb < SPARSE_EMERGENCY_FLOOR_MB ? 512U : 256U;
+				u32_t cap = held + lead;
+				u32_t next;
+
+				if (step < 1U)
+					step = 1U;
+				if (step > 128U)
+					step = 128U;
+				if (cap < held || cap > max_b)
+					cap = max_b;
+				next = base + step;
+				if (next < base || next > cap)
+					next = cap;
+				WRITE_ONCE(sparse_hdr->balloon_target_chunks, next);
+				sp_surplus_ticks = 0;
+			} else if (avail_mb > (u64_t)resv + SPARSE_HYSTERESIS_MB && (cur > 0 || held > 0)) {
+				sp_surplus_ticks++;
+				if (want_deflate || sp_surplus_ticks >= 4U) {
+					u64_t surplus_mb = avail_mb - ((u64_t)resv + SPARSE_HYSTERESIS_MB);
+					u32_t step = (u32_t)(surplus_mb >> 3);
+					u32_t next;
+
+					if (step < 1U)
+						step = 1U;
+					if (step > 64U)
+						step = 64U;
+					next = cur > step ? cur - step : 0U;
+					WRITE_ONCE(sparse_hdr->balloon_target_chunks, next);
+				}
+			} else {
+				sp_surplus_ticks = 0;
+			}
+		}
+	}
+
+	xnu_memd_pool_adjust(eff_pool_want, urgent > 0);
+}
+
+static int xnu_memd_fn(void *arg)
+{
+	u64_t interval = fki_counter_frequency() / 4ULL;	/* 250 ms */
+	u64_t last_pressure = fki_counter();
+
+	(void)arg;
+	/* Initial pool warm-up and header sync */
+	xnu_memd_tick(1);
+	while (!fki_thread_should_stop()) {
+		u64_t now;
+		int do_pressure;
+
+		fki_thread_wait_timeout(&memd_wake_flag, 250);
+		if (fki_thread_should_stop())
+			break;
+		WRITE_ONCE(memd_wake_flag, 0);
+		now = fki_counter();
+		do_pressure = (now - last_pressure >= interval);
+		if (do_pressure)
+			last_pressure = now;
+		xnu_memd_tick(do_pressure);
+	}
+	return 0;
+}
+
+static int sparse_compute_layout(u64_t image_off, u64_t image_size, fki_u64 ram_min_pa, fki_u64 ram_max_pa)
+{
+	u64_t hpa_base_chunk, max_chunk, hpa_num_64, xpa_base, above_ram;
+	u64_t tables_sz = 0x4000ULL, total_size = 0, head_size;
+	u32_t total_chunks = 0;
+
+	if (ram_max_pa < ram_min_pa)
+		return -22;
+	hpa_base_chunk = ram_min_pa >> LINUX64_SPARSE_SHIFT;
+	max_chunk = ram_max_pa >> LINUX64_SPARSE_SHIFT;
+	hpa_num_64 = (max_chunk - hpa_base_chunk) + 1ULL;
+	/* Sanity cap: <= 1 TiB HPA span (<= 2 MiB hpa_to_xpa table) */
+	if (hpa_num_64 == 0 || hpa_num_64 > (1ULL << 19)) {
+		logkv("xnu: sparse HPA span exceeds 1 TiB cap (chunks)", hpa_num_64);
+		return -22;
+	}
+	xpa_base = 0x10000000000ULL;	/* 1 TiB */
+	above_ram = ram_max_pa + (1ULL << 30);
+	if (above_ram < ram_max_pa)
+		return -22;
+	above_ram = (above_ram + ((1ULL << 30) - 1ULL)) & ~((1ULL << 30) - 1ULL);
+	if (above_ram > xpa_base)
+		xpa_base = above_ram;
+
+	for (int iter = 0; iter < 3; iter++) {
+		u64_t want = image_off + image_size + 0x60000ULL + BOOT_EXTRA + tables_sz + ((u64_t)ram_mb << 20);
+		u64_t x2h_sz, h2x_sz;
+
+		if (want < image_off)
+			return -22;
+		total_size = (want + LINUX64_SPARSE_CHUNK_MASK) & ~LINUX64_SPARSE_CHUNK_MASK;
+		total_chunks = (u32_t)(total_size >> LINUX64_SPARSE_SHIFT);
+		x2h_sz = ((u64_t)total_chunks * sizeof(u64_t) + 63ULL) & ~63ULL;
+		h2x_sz = (hpa_num_64 * sizeof(u32_t) + 63ULL) & ~63ULL;
+		tables_sz = (sizeof(struct linux64_sparse_hdr) + x2h_sz + h2x_sz + 0x3fffULL) & ~0x3fffULL;
+	}
+	if (total_size >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb with the image and the boot data is more than XNU takes, by (bytes)",
+		      total_size - XNU_MEM_MAX + 1);
+		return -22;
+	}
+	{
+		u64_t off_args = (image_off + image_size + 0x3fffULL) & ~0x3fffULL;
+		u64_t off_dt = off_args + 0x4000ULL;
+		u64_t off_rd = (off_dt + 0x40000ULL + 0x3fffULL) & ~0x3fffULL;
+		u64_t off_tc = (off_rd + rd_size + 0x3fffULL) & ~0x3fffULL;
+		u64_t off_fb = (off_tc + TC_SEG_SIZE + 0x3fffULL) & ~0x3fffULL;
+		u64_t off_sp = (off_fb + FB_SIZE + 0x3fffULL) & ~0x3fffULL;
+		u64_t sp_end = (off_sp + tables_sz + 0x3fffULL) & ~0x3fffULL;
+
+		head_size = (sp_end + (64ULL << 20) + LINUX64_SPARSE_CHUNK_MASK) & ~LINUX64_SPARSE_CHUNK_MASK;
+		if (head_size > total_size)
+			head_size = total_size;
+	}
+
+	sp_xpa_base = xpa_base;
+	sp_total_size = total_size;
+	sp_head_size = head_size;
+	sp_total_chunks = total_chunks;
+	sp_head_chunks = (u32_t)(head_size >> LINUX64_SPARSE_SHIFT);
+	sp_hpa_base_chunk = hpa_base_chunk;
+	sp_hpa_num_chunks = (u32_t)hpa_num_64;
+	sp_tables_size = tables_sz;
+	return 0;
+}
+
+static int sparse_setup_tables(unsigned char *base_va, u64_t off_sparse, u64_t size)
+{
+	u64_t x2h_sz = ((u64_t)sp_total_chunks * sizeof(u64_t) + 63ULL) & ~63ULL;
+	u64_t h2x_sz = ((u64_t)sp_hpa_num_chunks * sizeof(u32_t) + 63ULL) & ~63ULL;
+	u64_t need = (sizeof(struct linux64_sparse_hdr) + x2h_sz + h2x_sz + 0x3fffULL) & ~0x3fffULL;
+	struct linux64_sparse_hdr *hdr;
+	u64_t *x2h;
+	u32_t *h2x;
+
+	if (off_sparse > size || need > size - off_sparse || off_sparse + need > sp_head_size) {
+		logs("xnu: sparse tables do not fit inside pinned boot head");
+		return -22;
+	}
+	hdr = (struct linux64_sparse_hdr *)(base_va + off_sparse);
+	x2h = (u64_t *)(base_va + off_sparse + sizeof(struct linux64_sparse_hdr));
+	h2x = (u32_t *)(base_va + off_sparse + sizeof(struct linux64_sparse_hdr) + x2h_sz);
+
+	for (unsigned long i = 0; i < sizeof(*hdr); i++)
+		((unsigned char *)hdr)[i] = 0;
+	for (u32_t i = 0; i < sp_total_chunks; i++)
+		x2h[i] = 0;
+	for (u32_t i = 0; i < sp_hpa_num_chunks; i++)
+		h2x[i] = LINUX64_SPARSE_NONE;
+
+	hdr->magic = LINUX64_SPARSE_MAGIC;
+	hdr->version = LINUX64_SPARSE_VERSION;
+	hdr->xpa_base = sp_xpa_base;
+	hdr->total_size = sp_total_size;
+	hdr->head_size = sp_head_size;
+	hdr->total_chunks = sp_total_chunks;
+	hdr->head_chunks = sp_head_chunks;
+	hdr->hpa_base_chunk = sp_hpa_base_chunk;
+	hdr->hpa_num_chunks = sp_hpa_num_chunks;
+	hdr->flags = LINUX64_SPARSE_FLAG_ACTIVE;
+	hdr->xpa_to_hpa_va = (u64_t)(unsigned long)x2h;
+	hdr->hpa_to_xpa_va = (u64_t)(unsigned long)h2x;
+	hdr->scavenge_enabled = READ_ONCE(balloon_auto_scavenge) ? 1U : 0U;
+
+	if (sp_boot_head_hpas) {
+		for (u32_t c = 0; c < sp_head_chunks; c++) {
+			u64_t hpa = sp_boot_head_hpas[c];
+			u64_t hc;
+
+			x2h[c] = hpa;
+			if (hpa && sparse_hpa_in_bounds(hpa, &hc))
+				h2x[hc] = c;
+		}
+	}
+
+	sparse_hdr = hdr;
+	sparse_x2h = x2h;
+	sparse_h2x = h2x;
+	sp_populated_chunks = sp_head_chunks;
+	WRITE_ONCE(mem_populated_mb, (unsigned long)(sp_populated_chunks << 1));
+	WRITE_ONCE(hdr->mem_populated_chunks, sp_populated_chunks);
+	WRITE_ONCE(mem_balloon_mb, 0);
+	sparse_active = 1;
+	return 0;
+}
+
+static void sparse_stop_memd(void)
+{
+	if (memd_thread) {
+		fki_thread_stop(memd_thread);
+		memd_thread = 0;
+	}
+}
+
+static void sparse_detach_va(void)
+{
+	sparse_active = 0;
+	sparse_hdr = 0;
+	sparse_x2h = 0;
+	sparse_h2x = 0;
+	sp_pm_pa = 0;
+	sp_pm_va = 0;
+	sp_pm_len = 0;
+	sp_pm_end = 0;
+	sp_pm_l2_attrs = 0;
+}
+
+static void sparse_free_all(void)
+{
+	for (int i = 0; i < sp_free_count; i++) {
+		if (sp_free_ring[i])
+			fki_chunk2m_free(sp_free_ring[i], 0);
+		sp_free_ring[i] = 0;
+	}
+	sp_free_count = 0;
+	sp_urgent_waiters = 0;
+	sp_memd_oom = 0;
+	for (int i = 0; i < sp_pool_count; i++) {
+		if (sp_pool[i].handle)
+			fki_chunk2m_free(sp_pool[i].handle, 0);
+		sp_pool[i].hpa = 0;
+		sp_pool[i].va = 0;
+		sp_pool[i].handle = 0;
+	}
+	sp_pool_count = 0;
+	if (sparse_handles) {
+		for (u32_t c = 0; c < sp_total_chunks; c++) {
+			if (sparse_handles[c]) {
+				fki_chunk2m_free(sparse_handles[c], 0);
+				sparse_handles[c] = 0;
+			}
+		}
+		sparse_free_array(sparse_handles);
+		sparse_handles = 0;
+	}
+	if (sp_boot_head_hpas) {
+		sparse_free_array(sp_boot_head_hpas);
+		sp_boot_head_hpas = 0;
+	}
+	sp_xpa_base = 0;
+	sp_total_size = 0;
+	sp_head_size = 0;
+	sp_tables_size = 0;
+	sp_total_chunks = 0;
+	sp_head_chunks = 0;
+	sp_hpa_base_chunk = 0;
+	sp_hpa_num_chunks = 0;
+	sp_populated_chunks = 0;
+	sp_surplus_ticks = 0;
+	WRITE_ONCE(mem_populated_mb, 0);
+	WRITE_ONCE(mem_balloon_mb, 0);
+}
+
+/* Walk XNU's kernel tables (inside its DRAM) for va and log the descriptors. */
 static unsigned long long *tbl_va(u64_t desc)
 {
 	u64_t pa = desc & 0x0000fffffffff000ULL;
+	if (sparse_mem) {
+		if (!sparse_hpa_owned(pa))
+			return 0;
+		return (unsigned long long *)fki_phys_to_virt(pa);
+	}
 	if (pa < img.region.pa || pa >= img.region.pa + img.region.size) return 0;
 	return (unsigned long long *)((char *)img.region.va + (pa - img.region.pa));
 }
@@ -326,13 +1187,6 @@ static unsigned long (*xnu_kfault_recover)(unsigned long pc, unsigned long far, 
 static unsigned long kfaults;
 static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on another CPU (the monitor's moved=) */
 
-#define XNU_VA_LO 0xffffffe000000000ULL
-#define XNU_VA_HI 0xfffffffc00000000ULL
-/*
- * XNU takes less memory than half of that window, the image and the boot data included (56 GiB): from there its
- * arm_vm_init panics ("Unsupported memory configuration").
- */
-#define XNU_MEM_MAX ((XNU_VA_HI - XNU_VA_LO) / 2)
 /*
  * A kernel fault XNU's vm_fault should resolve is not resolved here, inside Linux's exception handler (a kprobe: no
  * sleeping, no rescheduling, and a nested fault in it is a missed kprobe and an oops), because vm_fault may page in
@@ -351,9 +1205,39 @@ extern void xnu_world_fault_abort(void);
  * stack x18 then points into (the return address pushed on the first CPU's would be popped from the second's). XNU never
  * saves x18 per thread, so the register follows the CPU: what this calls pushes and pops on the current CPU's.
  */
-unsigned long xnu_fault_deferred(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
+#if defined(__has_attribute) && __has_attribute(no_stack_protector)
+#define XNU_NO_FAULT_SANITIZE __attribute__((no_sanitize("shadow-call-stack"), no_stack_protector))
+#else
+#define XNU_NO_FAULT_SANITIZE __attribute__((no_sanitize("shadow-call-stack")))
+#endif
+
+static noinline int xnu_sparse_physmap_fault(unsigned long far) XNU_NO_FAULT_SANITIZE;
+static noinline int xnu_sparse_physmap_fault(unsigned long far)
+{
+	long long err = -38;
+	u64_t xpa = sp_pm_pa + ((far - sp_pm_va) & ~LINUX64_SPARSE_CHUNK_MASK);
+	void (*upcall)(unsigned long, unsigned long, unsigned long) =
+		(void (*)(unsigned long, unsigned long, unsigned long))(void *)xnu_world_upcall;
+
+	upcall(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err);
+	if (err == 0) {
+		mem_physmap_faults++;
+		if (sparse_hdr)
+			WRITE_ONCE(sparse_hdr->mem_physmap_faults, mem_physmap_faults);
+		return 1;
+	}
+	return 0;
+}
+
+unsigned long xnu_fault_deferred(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
 unsigned long xnu_fault_deferred(unsigned long *frame)
 {
+	/* Scheme B: transparent demand-population for unmapped 2 MiB physmap L2 translation faults */
+	if (sparse_mem && sp_pm_len && xnu_deferred.far >= sp_pm_va && xnu_deferred.far < sp_pm_end &&
+	    ((xnu_deferred.esr >> 26) & 0x3f) == 0x25 && (xnu_deferred.esr & 0x3f) == 0x06) {
+		if (xnu_sparse_physmap_fault(xnu_deferred.far))
+			return xnu_deferred.pc;
+	}
 	unsigned long far = xnu_deferred.far, esr = xnu_deferred.esr, pc = xnu_deferred.pc;
 	/* per CPU: with one global record, two CPUs faulting at once reset each other's count, and a CPU looping on one
 	 * address never reached the every-64 yield below (it held its Linux CPU, and Linux with it, for good) */
@@ -936,6 +1820,38 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (q && q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
 		return 0;
 	}
+	if (call == LINUX64_CALL_MEM_POPULATE) {	/* Scheme B: demand-populate a 2 MiB XPA chunk */
+		long long res = -38;
+		if (sparse_active) {
+			u64_t xpa = (u64_t)a1;
+			if ((xpa & LINUX64_SPARSE_CHUNK_MASK) ||
+			    xpa < sp_xpa_base || xpa - sp_xpa_base >= sp_total_size) {
+				res = -22;
+			} else {
+				u32_t idx = (u32_t)((xpa - sp_xpa_base) >> LINUX64_SPARSE_SHIFT);
+				res = xnu_sparse_populate_chunk(idx);
+			}
+		}
+		if (a2)
+			*(long long *)a2 = res;
+		return 0;
+	}
+	if (call == LINUX64_CALL_MEM_RELEASE) {		/* Scheme B: release a 2 MiB XPA chunk back to Linux */
+		long long res = -38;
+		if (sparse_active) {
+			u64_t xpa = (u64_t)a1;
+			if ((xpa & LINUX64_SPARSE_CHUNK_MASK) ||
+			    xpa < sp_xpa_base || xpa - sp_xpa_base >= sp_total_size) {
+				res = -22;
+			} else {
+				u32_t idx = (u32_t)((xpa - sp_xpa_base) >> LINUX64_SPARSE_SHIFT);
+				res = xnu_sparse_release_chunk(idx);
+			}
+		}
+		if (a2)
+			*(long long *)a2 = res;
+		return 0;
+	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (!q) return 0;
@@ -1016,6 +1932,18 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		}
 		if (last >= 0) fki_window_set(&window_l1[last], tte[last]);	/* barrier + TLB flush */
 		logkv("xnu: XNU L1 entries installed", n);
+		if (sparse_mem && sparse_active && sparse_hdr) {
+			sp_pm_pa = READ_ONCE(sparse_hdr->physmap_main_pa);
+			sp_pm_va = READ_ONCE(sparse_hdr->physmap_main_va);
+			sp_pm_len = READ_ONCE(sparse_hdr->physmap_main_len);
+			sp_pm_end = sp_pm_va + sp_pm_len;
+			sp_pm_l2_attrs = READ_ONCE(sparse_hdr->physmap_l2_attrs);
+			logkv("xnu: sparse physmap pa", sp_pm_pa);
+			logkv("xnu: sparse physmap va", sp_pm_va);
+			logkv("xnu: sparse physmap len", sp_pm_len);
+			logkv("xnu: sparse physmap l2 attrs", sp_pm_l2_attrs);
+			sparse_sync_physmap_after_tables();
+		}
 		/* Touch XNU memory through XNU's own tables now (Linux context: a fault here is a readable oops). */
 		logkv("xnu: probe text word", *(volatile unsigned int *)diag_va[0]);
 		logkv("xnu: probe Mach-O magic", *(volatile unsigned int *)diag_va[1]);
@@ -1401,6 +2329,14 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		fb_off = off_fb;
 		logkv("xnu: framebuffer bytes", FB_SIZE);
 	}
+	if (sparse_mem && sp_tables_size) {
+		u64_t off_sp = (off_fb + FB_SIZE + 0x3fffULL) & ~0x3fffULL;
+		if (sparse_setup_tables(base_va, off_sp, size) != 0)
+			return 0;
+		ba->topOfKernelData = phys + ((off_sp + sp_tables_size + 0x3fffULL) & ~0x3fffULL);
+		logkv("xnu: sparse tables offset", off_sp);
+		logkv("xnu: sparse tables bytes", sp_tables_size);
+	}
 	ba->deviceTreeP = base_va + off_dt;
 	ba->deviceTreeLength = (unsigned)dt_len;
 	x_memcpy(ba->CommandLine, cmdline, x_strlen(cmdline) + 1);
@@ -1594,6 +2530,34 @@ static int monitor_fn(void *arg)
  * Writes an 8-byte little-endian sequence counter at offset FB_SIZE (odd while writing, even when complete) so a
  * reader mapping the file can reject half-written frames without breaking tools that read only 0..FB_SIZE. */
 static void *fb_thread;
+
+static inline int xnu_fb_ready(void)
+{
+	return FB_SIZE > 0 && fb_off && (sparse_mem ? sparse_active : (img.region.va != 0));
+}
+
+static void *xnu_fb_chunk_va(u64_t off, u64_t *avail_out)
+{
+	if (!sparse_mem) {
+		if (!img.region.va || off >= FB_SIZE)
+			return 0;
+		if (avail_out)
+			*avail_out = FB_SIZE - off;
+		return (char *)img.region.va + fb_off + off;
+	}
+	if (!sparse_active || !sparse_x2h || off >= FB_SIZE)
+		return 0;
+	u64_t total_off = fb_off + off;
+	u32_t idx = (u32_t)(total_off >> LINUX64_SPARSE_SHIFT);
+	u64_t coff = total_off & LINUX64_SPARSE_CHUNK_MASK;
+	u64_t hpa = idx < sp_head_chunks ? sp_load_u64_acq(&sparse_x2h[idx]) : 0;
+	if (!hpa)
+		return 0;
+	if (avail_out)
+		*avail_out = LINUX64_SPARSE_CHUNK_SIZE - coff;
+	return fki_phys_to_virt(hpa + coff);
+}
+
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
@@ -1605,7 +2569,22 @@ static int fb_fn(void *arg)
 		seq++;
 		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
 		__sync_synchronize();
-		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+		if (sparse_mem) {
+			u64_t pos = 0;
+			while (pos < FB_SIZE) {
+				u64_t avail = 0;
+				void *p = xnu_fb_chunk_va(pos, &avail);
+				u64_t n = FB_SIZE - pos;
+				if (!p || !avail)
+					break;
+				if (n > avail)
+					n = avail;
+				fki_file_pwrite(f, p, (unsigned long)n, pos);
+				pos += n;
+			}
+		} else {
+			fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+		}
 		__sync_synchronize();
 		seq++;
 		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
@@ -2142,6 +3121,15 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	*(u64_t *)a_hook = (u64_t)(el0_mode ? xnu_world_upcall_el0 : xnu_world_upcall);
 	*(u64_t *)a_slide = img.slide;
+	if (sparse_mem && sparse_active && sparse_hdr) {
+		u64_t a_shdr = macho_sym(&img, "_linux64_sparse_hdr");
+		if (!a_shdr || (a_shdr & 7) || !va_in_loaded_segs_prot(&img, a_shdr, 8, 3)) {
+			logs("xnu: _linux64_sparse_hdr missing or invalid (kernel without sparse-mem patch?)");
+			return -2;
+		}
+		*(u64_t *)a_shdr = (u64_t)(unsigned long)sparse_hdr;
+		logkv("xnu: exported _linux64_sparse_hdr", (u64_t)(unsigned long)sparse_hdr);
+	}
 
 	diag_va[0] = a_init; diag_va[1] = img.vmlow; diag_va[2] = (u64_t)ba; diag_va[3] = (u64_t)ba->deviceTreeP;
 	diag_va[4] = macho_sym(&img, "_port_crumb");
@@ -2177,8 +3165,10 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
+		if (xnu_fb_ready() && fb_dump && fb_dump_ms > 0)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		if (sparse_mem && sparse_active)
+			memd_thread = fki_thread_start_host(xnu_memd_fn, 0, "xnu-memd");
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2260,6 +3250,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	if (!el0_mode)
 		fki_fault_unregister();
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
+	sparse_stop_memd();
 	fki_thread_stop(monitor);
 	monitor = 0;
 	fki_thread_stop(fb_thread);
@@ -2337,6 +3328,104 @@ static int run_m2b(void)
 	return enter_arm_init(ba);
 }
 
+/*
+ * Scheme B M2b: 2 MiB sparse XPA <-> HPA demand-allocated RAM. Zero multi-GB contiguous allocations:
+ * only the pinned boot head (head_chunks individual order-9 pages) is allocated up front; remaining
+ * 2 MiB chunks are demand-populated on physmap fault / MEM_POPULATE / disk SG and released by XnuBalloon.
+ */
+static int run_m2b_sparse(void)
+{
+	u64_t image_size = img.vmhigh - img.vmlow;
+	fki_u64 ram_min_pa = 0, ram_max_pa = 0;
+	int err;
+
+	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
+	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
+
+	err = fki_ram_bounds(&ram_min_pa, &ram_max_pa);
+	if (err) { logkv("xnu: fki_ram_bounds failed, err", (u64_t)(long)err); return err; }
+	logkv("xnu: host System RAM min_pa", ram_min_pa);
+	logkv("xnu: host System RAM max_pa", ram_max_pa);
+
+	err = sparse_compute_layout(image_off, image_size, ram_min_pa, ram_max_pa);
+	if (err)
+		return err;
+
+	unsigned first = (XNU_WINDOW_BASE >> 21) & 511;
+	u64_t max_boot_map = (u64_t)(512 - first) << 21;
+	if (sp_head_size > max_boot_map) {
+		logs("xnu: sparse boot head does not fit in the bootstrap window");
+		return -22;
+	}
+
+	sparse_handles = sparse_alloc_array((unsigned long)sp_total_chunks * sizeof(void *));
+	sp_boot_head_hpas = sparse_alloc_array((unsigned long)sp_head_chunks * sizeof(fki_u64));
+	if (!sparse_handles || !sp_boot_head_hpas) {
+		logs("xnu: failed to allocate sparse tracking arrays");
+		return -12;
+	}
+
+	for (u32_t c = 0; c < sp_head_chunks; c++) {
+		fki_u64 hpa = 0;
+		void *cva = 0, *h = 0;
+
+		err = fki_chunk2m_alloc(&hpa, &cva, &h, 0);
+		if (err) {
+			logkv("xnu: sparse boot head chunk alloc failed at chunk", c);
+			return err;
+		}
+		if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
+			fki_chunk2m_free(h, 0);
+			logkv("xnu: sparse boot head chunk HPA out of bounds", hpa);
+			return -22;
+		}
+		sparse_handles[c] = h;
+		sp_boot_head_hpas[c] = hpa;
+	}
+	logkv("xnu: sparse XPA base", sp_xpa_base);
+	logkv("xnu: sparse total size", sp_total_size);
+	logkv("xnu: sparse pinned boot head size", sp_head_size);
+	logkv("xnu: sparse pinned boot head chunks", sp_head_chunks);
+
+	err = fki_contig_alloc(4096, &l2page);
+	if (err)
+		return err;
+	unsigned long long *l2 = l2page.va;
+	for (u32_t c = 0; c < sp_head_chunks; c++) {
+		/* 2 MiB block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN */
+		l2[first + c] = sp_boot_head_hpas[c] | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1;
+	}
+	unsigned long long *l1; fki_u64 l1pa;
+	err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
+	if (err) { logs("xnu: no L1 table for the top window"); return err; }
+	window_l1 = l1;
+	unsigned idx = (XNU_WINDOW_BASE >> 30) & 511;
+	logkv("xnu: top window L1 table at phys", l1pa);
+	logkv("xnu: L1 slot", idx);
+	if (l1[idx]) { logkv("xnu: L1 slot already used by Linux:", l1[idx]); return -16; }
+	window_slot = &l1[idx];
+	window_owned[idx] = 1;
+	fki_window_set(window_slot, l2page.pa | 3);
+	logs("xnu: sparse bootstrap window mapped");
+
+	img.region.va = 0;
+	img.region.pa = sp_xpa_base;
+	img.region.size = sp_total_size;
+	img.region.handle = 0;
+
+	unsigned char *base = (unsigned char *)XNU_WINDOW_BASE;
+	err = macho_copy(&img, base + image_off);
+	if (err) { logkv("xnu: macho_copy failed, err", (u64_t)err); return err; }
+	img.slide = 0;
+	struct boot_args_v2 *ba = build_boot(base, sp_xpa_base, sp_total_size, image_off, image_size);
+	sparse_free_array(sp_boot_head_hpas);
+	sp_boot_head_hpas = 0;
+	if (!ba)
+		return -22;
+	return enter_arm_init(ba);
+}
+
+
 /* Pure EL0 host M2b: host manages the high window via fki_kmem_alloc; no contiguous multi-GB RAM needed. */
 static int run_m2b_el0(void)
 {
@@ -2387,6 +3476,8 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
+	sparse_stop_memd();
+	sparse_detach_va();
 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
 		if (cpu_hot[i].utcb) {
 			fki_utcb_destroy(cpu_hot[i].utcb);
@@ -2406,6 +3497,9 @@ static void xnu_cleanup(void)
 	if (mode == 3) {
 		if (el0_mode) {
 			if (img.region.va) fki_kmem_free(&img.region);
+		} else if (sparse_mem) {
+			sparse_free_all();
+			if (l2page.va) fki_contig_free(&l2page);
 		} else {
 			if (img.region.va) fki_contig_free(&img.region);
 			if (l2page.va) fki_contig_free(&l2page);
@@ -2450,6 +3544,16 @@ static int __init xnu_init(void)
 	if (el0_mode && !(fki_caps() & FKI_CAP_PAC)) {
 		logs("xnu: EL0 mode requires FKI_CAP_PAC");
 		return -95;
+	}
+	if (sparse_mem) {
+		if (el0_mode) {
+			logs("xnu: sparse_mem is not supported in EL0 mode");
+			return -95;
+		}
+		if (mode != 3) {
+			logs("xnu: sparse_mem requires mode=3");
+			return -22;
+		}
 	}
 	/* every random number XNU takes comes from Linux's generator (the boot seeds, LINUX64_CALL_RANDOM): seeded first */
 	err = fki_random_wait();
@@ -2511,7 +3615,7 @@ static int __init xnu_init(void)
 	fki_random(&xnu_user_keys, sizeof(xnu_user_keys));
 	xnu_user_keys.sctlr_en = ~0ULL;
 
-	err = mode == 1 ? run_m1() : mode == 3 ? (el0_mode ? run_m2b_el0() : run_m2b()) : run_m2a();
+	err = mode == 1 ? run_m1() : mode == 3 ? (el0_mode ? run_m2b_el0() : (sparse_mem ? run_m2b_sparse() : run_m2b())) : run_m2a();
 	if (err)
 		goto fail;
 	return 0;

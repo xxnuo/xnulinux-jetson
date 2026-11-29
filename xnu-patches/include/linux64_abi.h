@@ -54,6 +54,8 @@ enum linux64_call {
 	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req on the system disk */
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: the system disk's size in bytes, 0 when there is none */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
+	LINUX64_CALL_MEM_POPULATE   = 827,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
+	LINUX64_CALL_MEM_RELEASE    = 828,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -67,6 +69,62 @@ enum linux64_call {
 	LINUX64_CALL_PANIC          = 999,	/* a1 = the panic message, a2 = the caller; the run ends */
 	LINUX64_CALL_USER_ENTER     = 9100,	/* a1 = user pc: the first entry into user space */
 };
+
+#define LINUX64_CALL_MEM_POPULATE LINUX64_CALL_MEM_POPULATE
+#define LINUX64_CALL_MEM_RELEASE  LINUX64_CALL_MEM_RELEASE
+
+/*
+ * Scheme B: 2 MiB sparse XPA <-> HPA demand-allocated shared memory and closed-loop balloon control.
+ * Placed right after the framebuffer inside the pinned boot head (before topOfKernelData); xnu.ko exports
+ * its kernel VA into XNU symbol _linux64_sparse_hdr (NULL when sparse_mem=0).
+ */
+#define LINUX64_SPARSE_MAGIC      0x5853504dU	/* "XSPM" */
+#define LINUX64_SPARSE_VERSION    1U
+#define LINUX64_SPARSE_SHIFT      21U		/* 2 MiB chunks */
+#define LINUX64_SPARSE_CHUNK_SIZE (1ULL << LINUX64_SPARSE_SHIFT)
+#define LINUX64_SPARSE_CHUNK_MASK (LINUX64_SPARSE_CHUNK_SIZE - 1ULL)
+#define LINUX64_SPARSE_NONE       0xffffffffU
+#define LINUX64_SPARSE_FLAG_ACTIVE (1U << 0)
+
+struct linux64_sparse_hdr {
+	unsigned int magic;		/* LINUX64_SPARSE_MAGIC */
+	unsigned int version;		/* LINUX64_SPARSE_VERSION */
+	unsigned long long xpa_base;	/* synthetic XPA base (>= 1 TiB, 2 MiB aligned) */
+	unsigned long long total_size;	/* total XNU RAM span in bytes (2 MiB aligned) */
+	unsigned long long head_size;	/* pinned boot head bytes (2 MiB aligned) */
+	unsigned int total_chunks;	/* total_size >> 21 */
+	unsigned int head_chunks;	/* head_size >> 21 */
+	unsigned long long hpa_base_chunk; /* min System RAM HPA >> 21 */
+	unsigned int hpa_num_chunks;	/* count of 2 MiB slots in hpa_to_xpa */
+	unsigned int flags;		/* bit 0: active */
+	unsigned long long xpa_to_hpa_va; /* kernel VA of uint64_t[total_chunks] */
+	unsigned long long hpa_to_xpa_va; /* kernel VA of uint32_t[hpa_num_chunks] */
+	/* Written by XNU arm_vm_init right before LINUX64_CALL_KERNEL_TABLES: */
+	unsigned long long physmap_main_pa;
+	unsigned long long physmap_main_va;
+	unsigned long long physmap_main_len;
+	unsigned long long physmap_l2_attrs;
+	/* Shared atomic control (written by host xnu-memd, read by XNU balloon): */
+	volatile unsigned int balloon_target_chunks;
+	volatile unsigned int scavenge_enabled;
+	/* Shared atomic state (written by XNU balloon, read by host xnu-memd): */
+	volatile unsigned int balloon_held_chunks;
+	volatile unsigned int guest_want_deflate;
+	/* Shared atomic telemetry (updated by host): */
+	volatile unsigned long long mem_populated_chunks;
+	volatile unsigned long long mem_populate_hits;
+	volatile unsigned long long mem_release_hits;
+	volatile unsigned long long mem_physmap_faults;
+	volatile unsigned long long mem_pool_hits;
+	volatile unsigned long long mem_pool_misses;
+	unsigned char _pad[4096 - 168];
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct linux64_sparse_hdr) == 4096, "linux64_sparse_hdr must be 4096 bytes");
+#else
+_Static_assert(sizeof(struct linux64_sparse_hdr) == 4096, "linux64_sparse_hdr must be 4096 bytes");
+#endif
 
 /* Page mapping protection bits (match FKI_PROT_*). */
 #define LINUX64_PROT_READ  (1 << 0)
