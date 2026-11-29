@@ -186,6 +186,28 @@ module_param(disk_sync, int, 0644);
 static unsigned long disk_sync_hits;
 module_param(disk_sync_hits, ulong, 0444);
 static void *dk_file; static fki_u64 dk_size;
+static volatile unsigned int *xnu_net_rx_queued, *xnu_net_rx_irq, *xnu_net_waiter_armed;
+
+static void xnu_net_rx_notify(void)
+{
+	if (xnu_net_rx_queued)
+		WRITE_ONCE(*xnu_net_rx_queued, 1);
+	if (xnu_net_rx_irq) {
+		WRITE_ONCE(*xnu_net_rx_irq, 1);
+		if (!xnu_net_waiter_armed || READ_ONCE(*xnu_net_waiter_armed))
+			fki_kick_cpu(0);
+	}
+}
+
+static inline void xnu_net_sync_queued(void)
+{
+	if (xnu_net_rx_queued && fki_net_pending() == 0) {
+		WRITE_ONCE(*xnu_net_rx_queued, 0);
+		__asm__ volatile("dmb ish" : : : "memory");
+		if (fki_net_pending() > 0)
+			WRITE_ONCE(*xnu_net_rx_queued, 1);
+	}
+}
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
@@ -286,6 +308,8 @@ static unsigned long ecpus;
 module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
+static char *mac_addr;
+module_param(mac_addr, charp, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -982,10 +1006,18 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		}
 		return 0;
 	}
-	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
+	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_NET_RECV_BATCH) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = call == LINUX64_CALL_NET_SEND ? fki_net_send(q->buf, (unsigned long)q->len) : fki_net_recv(q->buf, (unsigned long)q->len);
+		if (call == LINUX64_CALL_NET_SEND) {
+			q->result = fki_net_send(q->buf, (unsigned long)q->len);
+		} else if (call == LINUX64_CALL_NET_RECV_BATCH) {
+			q->result = fki_net_pending() > 0 ? fki_net_recv_batch(q->buf, (unsigned long)q->len) : 0;
+			xnu_net_sync_queued();
+		} else {
+			q->result = fki_net_pending() > 0 ? fki_net_recv(q->buf, (unsigned long)q->len) : 0;
+			xnu_net_sync_queued();
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_WALLCLOCK) {		/* the host's wall clock for XNU's calendar: a1 -> u64[2] {seconds, nanoseconds} UTC */
@@ -1279,6 +1311,38 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	return 0;
 }
 
+static int parse_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static int parse_mac_addr(const char *s, unsigned char out[6])
+{
+	unsigned char nz = 0;
+
+	if (!s || !s[0])
+		return 0;
+	for (int i = 0; i < 6; i++) {
+		int hi = parse_hex_nibble(*s++);
+		int lo = hi >= 0 ? parse_hex_nibble(*s++) : -1;
+		if (hi < 0 || lo < 0)
+			return 0;
+		out[i] = (unsigned char)((hi << 4) | lo);
+		nz |= out[i];
+		if (i < 5) {
+			if (*s != ':' && *s != '-')
+				return 0;
+			s++;
+		}
+	}
+	if (*s != 0 || (out[0] & 1) || !nz)
+		return 0;
+	return 1;
+}
+
 /*
  * Boot handoff. The XNU "DRAM" region is described by (virtBase, physBase, size): XNU sees base_va as the
  * kernel virtual address of physBase. The image's vmlow sits at base_va + image_off.
@@ -1347,11 +1411,14 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1, root_uuid, 36);
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
+	unsigned char mac_bytes[6];
+	int has_mac = parse_mac_addr(mac_addr, mac_bytes);
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
-	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
+	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) + (has_mac ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+	if (has_mac) adt_prop(&a, "en0-mac-address", mac_bytes, sizeof(mac_bytes));
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);
@@ -2265,6 +2332,23 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			a_stat = 0;
 		}
 		xnu_el0_stat = (const unsigned long *)a_stat;
+
+		xnu_net_rx_queued = 0;
+		xnu_net_rx_irq = 0;
+		xnu_net_waiter_armed = 0;
+		if (!el0_mode && mode == 3) {
+			u64_t a_nq = macho_sym(&img, "_linux64_net_rx_queued");
+			u64_t a_ni = macho_sym(&img, "_linux64_net_rx_irq");
+			u64_t a_na = macho_sym(&img, "_linux64_net_waiter_armed");
+			if (a_nq && !(a_nq & 3) && va_in_loaded_segs_prot(&img, a_nq, 4, 3))
+				xnu_net_rx_queued = (volatile unsigned int *)a_nq;
+			if (a_ni && !(a_ni & 3) && va_in_loaded_segs_prot(&img, a_ni, 4, 3))
+				xnu_net_rx_irq = (volatile unsigned int *)a_ni;
+			if (a_na && !(a_na & 3) && va_in_loaded_segs_prot(&img, a_na, 4, 3))
+				xnu_net_waiter_armed = (volatile unsigned int *)a_na;
+			if (xnu_net_rx_queued || xnu_net_rx_irq)
+				logs("xnu: event-driven network RX wakeup enabled");
+		}
 	}
 	{	/* the helpers run where XNU does not: a CPU running XNU lets Linux in only at XNU's calls into the host */
 		int host_cpu = cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1;
@@ -2334,9 +2418,15 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
+	if (xnu_net_rx_queued || xnu_net_rx_irq)
+		fki_net_set_rx_notify(xnu_net_rx_notify);
 	in_xnu = 1;
 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
 	in_xnu = 0;
+	fki_net_set_rx_notify(0);
+	xnu_net_rx_queued = 0;
+	xnu_net_rx_irq = 0;
+	xnu_net_waiter_armed = 0;
 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
 	stop_commit();
 	for (int c = 1; c < cpus; c++) {
