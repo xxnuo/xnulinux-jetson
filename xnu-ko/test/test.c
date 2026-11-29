@@ -112,7 +112,11 @@ int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
+static int host_sync_calls;
+static int host_fsync_calls;
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { return -9; }
+long fki_file_sync(void *file) { host_sync_calls++; return 0; }
+long fki_file_fsync(void *file) { host_fsync_calls++; return 0; }
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
@@ -1188,6 +1192,8 @@ static int c_reader(void)
 	return bad;
 }
 
+static int c_disk_sync(void);
+
 static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 2 with the defaults: a bare kernel loads, its threaded fixups applied", c_defaults },
 	{ "mode 2, ram_mb=4: the framebuffer is inside the region", c_ram4 },
@@ -1251,7 +1257,27 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3 on an EL0 host, ram_mb of 56 GiB: the same", c_mode3_56g_el0 },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
+	{ "DISK_SYNC honors runtime disk_sync toggle and xnu_cleanup fsync", c_disk_sync },
 };
+
+static int c_disk_sync(void)
+{
+	long long sync_res = -38;
+	dk_file = &host_files;
+	host_sync_calls = 0; host_fsync_calls = 0; disk_sync_hits = 0;
+	disk_sync = 1;
+	if (xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&sync_res, 0) != 0) return 1;
+	if (sync_res != 0 || host_sync_calls != 1 || disk_sync_hits != 1) return 2;
+	disk_sync = 0; sync_res = -38;
+	if (xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&sync_res, 0) != 0) return 3;
+	if (sync_res != 0 || host_sync_calls != 1 || disk_sync_hits != 1) return 4;
+	xnu_cleanup();
+	if (host_fsync_calls != 1 || dk_file != 0) return 5;
+	sync_res = 0;
+	if (xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&sync_res, 0) != 0) return 6;
+	if (sync_res != -6) return 7;
+	return 0;
+}
 
 int main(void)
 {
