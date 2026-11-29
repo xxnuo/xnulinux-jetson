@@ -3,7 +3,7 @@ diff --git a/crates/metal2vulkan-runtime/src/capabilities.rs b/crates/metal2vulk
 index 88ca67b..0a5f8bb 100644
 --- a/crates/metal2vulkan-runtime/src/capabilities.rs
 +++ b/crates/metal2vulkan-runtime/src/capabilities.rs
-@@ -363,10 +363,17 @@ impl DeviceProperties {
+@@ -363,10 +363,19 @@ impl DeviceProperties {
          } else {
              1
          };
@@ -13,6 +13,8 @@ index 88ca67b..0a5f8bb 100644
 +                && (identity.vendor_id == 0x106b
 +                    || (identity.vendor_id == 0x10de
 +                        && (identity.name.contains("Orin")
++                            || identity.name.contains("Thor")
++                            || identity.name.contains("GB10")
 +                            || identity.name.contains("Tegra")))));
          DeviceProperties {
              name: identity.name,

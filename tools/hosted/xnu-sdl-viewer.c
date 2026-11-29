@@ -727,7 +727,7 @@ static void usage(const char *argv0)
 	       "  --width N          Framebuffer width in pixels (default: auto or 1280)\n"
 	       "  --height N         Framebuffer height in pixels (default: auto or 800)\n"
 	       "  --fps N            Target refresh rate in Hz (default: 60)\n"
-	       "  --fullscreen       Open in desktop fullscreen mode (for Orin HDMI)\n"
+	       "  --fullscreen       Open in desktop fullscreen mode\n"
 	       "  --swap-alt-cmd     Swap Alt and Super/Command keys for macOS ergonomics (or $XNU_SWAP_ALT_CMD=1)\n"
 	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
 	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"

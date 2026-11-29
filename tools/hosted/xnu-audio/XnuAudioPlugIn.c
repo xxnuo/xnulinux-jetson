@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Minimal macOS CoreAudio AudioServerPlugIn ("Orin HDA Audio").
+ * Minimal macOS CoreAudio AudioServerPlugIn ("XNU Hosted Audio").
  * Presents a single 48 kHz stereo s16le output stream and forwards non-silent
  * PCM frames over non-blocking UDP to Linux (default 192.168.77.1:47130).
  */
@@ -29,7 +29,7 @@ enum {
 #define XNU_AUDIO_BUNDLE_ID     "org.xnulinux.audio.XnuAudio"
 #define XNU_AUDIO_DEVICE_UID    "org.xnulinux.audio.XnuAudio.device"
 #define XNU_AUDIO_MODEL_UID     "org.xnulinux.audio.XnuAudio.model"
-#define XNU_AUDIO_DEVICE_NAME   "Orin HDA Audio"
+#define XNU_AUDIO_DEVICE_NAME   "XNU Hosted Audio"
 #define XNU_AUDIO_MANUFACTURER  "xnulinux"
 #define XNU_AUDIO_DEFAULT_HOST  "192.168.77.1"
 #define XNU_AUDIO_DEFAULT_PORT  47130
