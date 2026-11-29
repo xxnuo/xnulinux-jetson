@@ -159,7 +159,9 @@ void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
  */
 long fki_net_send(const void *frame, unsigned long len);
 long fki_net_recv(void *buf, unsigned long len);
+long fki_net_recv_batch(void *buf, unsigned long len);
 long fki_net_pending(void);
+void fki_net_set_rx_notify(void (*fn)(void));
 /* Keep the calling task on one CPU (the hosted kernel sees that CPU's MPIDR). */
 int fki_bind_cpu(int cpu);
 /* CPUs: how many are online, and a CPU's MPIDR (from ordinary Linux context) */

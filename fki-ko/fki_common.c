@@ -29,6 +29,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/timekeeping.h>
 
 int fki_version(void)
@@ -201,21 +202,27 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 struct fki_idle_args { fki_u64 ns; const volatile unsigned int *wake; };
 
 static struct task_struct *fki_idle_task[NR_CPUS];	/* the task sleeping in fki_idle_until on each CPU, for wakeups */
+static atomic_t fki_net_rx_kick = ATOMIC_INIT(0);	/* one-shot wakeup flag set by fki_net_xmit for guest CPU 0 */
 
 static void fki_idle_body(void *p)
 {
 	struct fki_idle_args *a = p;
 	ktime_t t = ns_to_ktime(a->ns);
+	u64 slack = min_t(u64, a->ns >> 2, 50000ULL);
+	int cpu = smp_processor_id();
+	bool net_wake = false;
 
 	local_irq_enable();
 	preempt_enable();
 	set_current_state(TASK_IDLE);
-	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
-	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word it set first */
-	if (!a->wake || !READ_ONCE(*a->wake))
-		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
+	WRITE_ONCE(fki_idle_task[cpu], current);
+	smp_mb();	/* pairs with fki_kick_cpu & fki_net_xmit: they see this task, or this sees the word they set first */
+	if (cpu == fki_cpu_map(0) && atomic_read(&fki_net_rx_kick))
+		net_wake = atomic_xchg(&fki_net_rx_kick, 0) != 0;
+	if (!net_wake && (!a->wake || !READ_ONCE(*a->wake)))
+		schedule_hrtimeout_range(&t, slack, HRTIMER_MODE_REL);
 	__set_current_state(TASK_RUNNING);
-	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
+	WRITE_ONCE(fki_idle_task[cpu], NULL);
 	preempt_disable();
 	local_irq_disable();
 }
@@ -296,14 +303,29 @@ EXPORT_SYMBOL(fki_realtime);
  * A virtual Ethernet link to the foreign kernel: the Linux netdev "xnu0". What Linux transmits on xnu0 is queued for
  * the foreign kernel (fki_net_recv); what the foreign kernel sends (fki_net_send) arrives on xnu0 as received frames.
  */
-#define FKI_NET_QLEN 1024
+#define FKI_NET_QLEN 4096
 static struct net_device *fki_netdev;
 static struct sk_buff_head fki_net_rxq;	/* Linux -> foreign */
+static DEFINE_SPINLOCK(fki_net_notify_lock);
+static void (*fki_net_rx_notify_fn)(void);
+
+void fki_net_set_rx_notify(void (*fn)(void))
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&fki_net_notify_lock, flags);
+	fki_net_rx_notify_fn = fn;
+	spin_unlock_irqrestore(&fki_net_notify_lock, flags);
+}
+EXPORT_SYMBOL(fki_net_set_rx_notify);
 
 static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	int first = fki_cpu_map(0);	/* the foreign kernel's first CPU: Linux's CPU 0, or the first of cpu_list */
 	struct task_struct *t;
+	unsigned long flags;
+	unsigned int qlen;
+	bool notified = false;
 
 	if (skb_queue_len(&fki_net_rxq) >= FKI_NET_QLEN) {
 		dev->stats.tx_dropped++;
@@ -313,9 +335,20 @@ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 	skb_queue_tail(&fki_net_rxq, skb);
-	t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
-	if (t)
-		wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
+	qlen = skb_queue_len(&fki_net_rxq);
+	atomic_set(&fki_net_rx_kick, 1);
+	smp_mb();
+	spin_lock_irqsave(&fki_net_notify_lock, flags);
+	if (fki_net_rx_notify_fn) {
+		fki_net_rx_notify_fn();
+		notified = true;
+	}
+	spin_unlock_irqrestore(&fki_net_notify_lock, flags);
+	if (!notified || qlen == 1) {
+		t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
+		if (t)
+			wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
+	}
 	return NETDEV_TX_OK;
 }
 
@@ -338,8 +371,13 @@ static void fki_net_send_body(void *p)
 	struct sk_buff *skb;
 
 	io->result = -ENODEV;
-	if (!fki_netdev || io->len < ETH_HLEN || io->len > ETH_FRAME_LEN + 4)
+	if (!fki_netdev)
 		return;
+	if (io->len < ETH_HLEN || io->len > 9018 ||
+	    io->len > READ_ONCE(fki_netdev->mtu) + ETH_HLEN + 4) {
+		io->result = -EMSGSIZE;
+		return;
+	}
 	skb = netdev_alloc_skb(fki_netdev, io->len + NET_IP_ALIGN);
 	if (!skb) {
 		fki_netdev->stats.rx_dropped++;
@@ -349,6 +387,7 @@ static void fki_net_send_body(void *p)
 	skb_reserve(skb, NET_IP_ALIGN);
 	skb_put_data(skb, io->in, io->len);
 	skb->protocol = eth_type_trans(skb, fki_netdev);
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
 	fki_netdev->stats.rx_packets++;
 	fki_netdev->stats.rx_bytes += io->len;
 	local_irq_enable();	/* netif_rx re-enables bottom halves, which must not happen with interrupts off */
@@ -361,7 +400,8 @@ long fki_net_send(const void *frame, unsigned long len)
 {
 	struct fki_net_io io = { .in = frame, .len = len };
 
-	fki_linux_runs(fki_net_send_body, &io);
+	/* preempt stays disabled throughout fki_net_send_body so no user task can run; skip fki_fpsimd_forget */
+	fki_arch_linux_runs(fki_net_send_body, &io);
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_send);
@@ -393,9 +433,69 @@ long fki_net_recv(void *buf, unsigned long len)
 }
 EXPORT_SYMBOL(fki_net_recv);
 
+#define FKI_NET_BATCH_MAX_FRAMES 64
+
+static void fki_net_recv_batch_body(void *p)
+{
+	struct fki_net_io *io = p;
+	struct sk_buff_head local_q;
+	struct sk_buff *skb;
+	unsigned long flags, pos = 0, used = 0;
+	unsigned int count = 0;
+	char *out = io->out;
+
+	io->result = 0;
+	if (!out || io->len < 4)
+		return;
+	__skb_queue_head_init(&local_q);
+	spin_lock_irqsave(&fki_net_rxq.lock, flags);
+	while (count < FKI_NET_BATCH_MAX_FRAMES) {
+		unsigned long need;
+
+		skb = skb_peek(&fki_net_rxq);
+		if (!skb)
+			break;
+		need = 4UL + ALIGN(skb->len, 4UL);
+		if (need > io->len) {
+			/* drop oversized frame so it cannot wedge the RX queue */
+			__skb_unlink(skb, &fki_net_rxq);
+			dev_kfree_skb_any(skb);
+			continue;
+		}
+		if (used + need > io->len)
+			break;
+		__skb_unlink(skb, &fki_net_rxq);
+		__skb_queue_tail(&local_q, skb);
+		used += need;
+		count++;
+	}
+	spin_unlock_irqrestore(&fki_net_rxq.lock, flags);
+
+	while ((skb = __skb_dequeue(&local_q)) != NULL) {
+		u32 flen = skb->len;
+		unsigned long need = 4UL + ALIGN(flen, 4UL);
+
+		if (skb_copy_bits(skb, 0, out + pos + 4, flen) == 0) {
+			memcpy(out + pos, &flen, sizeof(flen));
+			pos += need;
+		}
+		dev_consume_skb_any(skb);
+	}
+	io->result = (long)pos;
+}
+
+long fki_net_recv_batch(void *buf, unsigned long len)
+{
+	struct fki_net_io io = { .out = buf, .len = len };
+
+	fki_linux_runs(fki_net_recv_batch_body, &io);
+	return io.result;
+}
+EXPORT_SYMBOL(fki_net_recv_batch);
+
 long fki_net_pending(void)
 {
-	return skb_queue_len(&fki_net_rxq);
+	return skb_queue_len_lockless(&fki_net_rxq);
 }
 EXPORT_SYMBOL(fki_net_pending);
 
@@ -518,7 +618,7 @@ static int __init fki_init(void)
 	dev->netdev_ops = &fki_net_ops;
 	eth_hw_addr_random(dev);
 	dev->min_mtu = 68;
-	dev->max_mtu = ETH_DATA_LEN;
+	dev->max_mtu = 9000;
 	err = register_netdev(dev);
 	if (err) {
 		free_netdev(dev);

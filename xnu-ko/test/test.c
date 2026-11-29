@@ -117,6 +117,9 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
+long fki_net_recv_batch(void *buf, unsigned long len) { return 0; }
+long fki_net_pending(void) { return 0; }
+void fki_net_set_rx_notify(void (*fn)(void)) {}
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
 int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
 void fki_contig_free(struct fki_region *r) {}

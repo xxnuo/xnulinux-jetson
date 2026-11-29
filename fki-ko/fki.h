@@ -155,11 +155,14 @@ void fki_yield(void);
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
 /*
  * A virtual Ethernet link to Linux (the netdev "xnu0"): send one frame (header included, no FCS); receive the next
- * frame Linux sent (its length, 0 when none waits); how many frames wait.
+ * frame Linux sent (its length, 0 when none waits); receive a batch of [u32 len][frame][pad4] frames; how many frames wait;
+ * optional RX arrival callback (called with notify lock held in fki_net_xmit; clear with NULL before unloading).
  */
 long fki_net_send(const void *frame, unsigned long len);
 long fki_net_recv(void *buf, unsigned long len);
+long fki_net_recv_batch(void *buf, unsigned long len);
 long fki_net_pending(void);
+void fki_net_set_rx_notify(void (*fn)(void));
 /* Keep the calling task on one CPU (the hosted kernel sees that CPU's MPIDR). */
 int fki_bind_cpu(int cpu);
 /* CPUs: how many are online, and a CPU's MPIDR (from ordinary Linux context) */

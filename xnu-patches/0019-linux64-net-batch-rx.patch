@@ -1,0 +1,138 @@
+From: xnulinux
+Subject: [PATCH] linux64: event-driven net RX wakeup, batched RX, and jumbo MTU 9000 TX
+
+---
+--- a/bsd/kern/linux64_host.c	2026-11-29 10:22:47.590943411 +0000
++++ b/bsd/kern/linux64_host.c	2026-11-29 10:40:50.766722943 +0000
+@@ -19,10 +19,21 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <net/ethernet.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <os/atomic_private.h>
+ #include <linux64/linux64.h>
+ 
+-#define L64_FRAME_MAX   (ETHER_MAX_LEN + 64)
++#define L64_FRAME_MAX   9018
+ #define L64_ENXIO       6       /* Linux's ENXIO: the host has no such device */
++#define L64_ENOSYS      38      /* Linux's ENOSYS: the host does not know the call */
++
++/* Shared with xnu.ko (looked up by symbol): host-driven RX readiness and wakeup state. */
++volatile unsigned int linux64_net_rx_queued;
++volatile unsigned int linux64_net_rx_irq;
++volatile unsigned int linux64_net_waiter_armed;
++static int linux64_net_wait_event;
+ 
+ /* One frame to the host: its length when sent, 0 when not. */
+ long linux64_net_send(const void *frame, unsigned long length);
+@@ -52,6 +63,70 @@
+ 	return q.result > 0 ? q.result : 0;
+ }
+ 
++/* Packed [u32 len][frame][pad4] batch from host into buffer; bytes written, 0 when none, -38 if unsupported. */
++long linux64_net_recv_batch(void *buffer, unsigned long size);
++long
++linux64_net_recv_batch(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = -L64_ENOSYS };
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_NET_RECV_BATCH, &q);
++	return q.result;
++}
++
++/* Lockless check whether the host has frames queued on xnu0 (zero upcalls). */
++unsigned int linux64_net_pending(void);
++unsigned int
++linux64_net_pending(void)
++{
++	return os_atomic_load(&linux64_net_rx_queued, acquire);
++}
++
++/* Wake XnuEthernet's RX thread immediately (e.g. after TX so local host replies suffer zero poll sleep). */
++void linux64_net_wake(void);
++void
++linux64_net_wake(void)
++{
++	os_atomic_store(&linux64_net_rx_irq, 1, seq_cst);
++	if (os_atomic_load(&linux64_net_waiter_armed, seq_cst)) {
++		thread_wakeup_one((event_t)&linux64_net_wait_event);
++	}
++}
++
++/* Called from idle / virtual-IRQ delivery when the host flagged an incoming frame on xnu0. */
++void
++linux64_net_deliver_irq(void)
++{
++	if (os_atomic_load(&linux64_net_rx_irq, relaxed) &&
++	    os_atomic_xchg(&linux64_net_rx_irq, 0, acquire)) {
++		if (os_atomic_load(&linux64_net_waiter_armed, acquire)) {
++			thread_wakeup_one((event_t)&linux64_net_wait_event);
++		}
++	}
++}
++
++/* Race-free sleep for XnuEthernet's RX thread until a frame arrives, TX wakes it, or timeout_ms elapses. */
++void linux64_net_wait(uint32_t timeout_ms);
++void
++linux64_net_wait(uint32_t timeout_ms)
++{
++	assert_wait_timeout((event_t)&linux64_net_wait_event, THREAD_UNINT, timeout_ms, NSEC_PER_MSEC);
++	os_atomic_store(&linux64_net_waiter_armed, 1, seq_cst);
++	if (os_atomic_load(&linux64_net_rx_queued, seq_cst) ||
++	    os_atomic_load(&linux64_net_rx_irq, seq_cst)) {
++		os_atomic_store(&linux64_net_waiter_armed, 0, relaxed);
++		os_atomic_store(&linux64_net_rx_irq, 0, relaxed);
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		return;
++	}
++	thread_block(THREAD_CONTINUE_NULL);
++	os_atomic_store(&linux64_net_waiter_armed, 0, relaxed);
++	os_atomic_store(&linux64_net_rx_irq, 0, relaxed);
++}
++
+ /* Whole struct linux64_input_event records into buffer: their bytes, 0 when none wait. */
+ long linux64_input_read(void *buffer, unsigned long size);
+ long
+--- a/osfmk/arm/machine_routines_common.c	2026-11-29 10:22:47.634944447 +0000
++++ b/osfmk/arm/machine_routines_common.c	2026-11-29 10:40:50.766722943 +0000
+@@ -1133,6 +1133,9 @@
+ 						}
+ 					}
+ 					linux64_ipi_take();
++					if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed)) && get_preemption_level() == 0) {
++						linux64_net_deliver_irq();
++					}
+ 				}
+ 				if (get_preemption_level() == 0) {
+ 					while (thread->machine.CpuDatap->cpu_pending_ast & AST_URGENT) {
+--- a/osfmk/arm64/cpu.c	2026-11-29 10:22:47.634944447 +0000
++++ b/osfmk/arm64/cpu.c	2026-11-29 10:40:50.766722943 +0000
+@@ -531,6 +531,9 @@
+ 	cpu_data_ptr->cpu_decrementer = -1;
+ 	rtclock_intr(FALSE);
+ 	linux64_ipi_take();		/* what woke the host's idle call early, if it was another CPU */
++	if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed))) {
++		linux64_net_deliver_irq();
++	}
+ 	ClearIdlePop(TRUE);
+ 	cpu_idle_exit(FALSE);
+ }
+--- a/osfmk/arm64/sleh.c	2026-11-29 10:22:47.642944636 +0000
++++ b/osfmk/arm64/sleh.c	2026-11-29 10:40:50.766722943 +0000
+@@ -4020,6 +4020,11 @@
+ 			linux64_ipi_take();
+ 			cdp->cpu_int_state = NULL;
+ 		}
++		if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed))) {
++			cdp->cpu_int_state = ss;
++			linux64_net_deliver_irq();
++			cdp->cpu_int_state = NULL;
++		}
+ 		thread_exception_return();
+ 	}
+ 	if (ESR_EC(esr) == ESR_EC_SVC_64 && linux64_tracing()) {

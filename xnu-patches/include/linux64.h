@@ -59,6 +59,8 @@ extern unsigned int linux64_vint[LINUX64_CPU_SLOTS];
 #define LINUX64_VINT linux64_vint[linux64_cpu_slot()]
 /* Each CPU's pending inter-processor interrupt (set by the sender, taken where XNU's interrupts are enabled again) */
 extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+/* Host-to-guest network RX interrupt flag (set by xnu.ko on fki_net_xmit; delivered to wake XnuEthernet) */
+extern volatile unsigned int linux64_net_rx_irq;
 /* enum linux64_counter */
 extern unsigned long linux64_dbg[LINUX64_NCOUNTERS];
 
@@ -131,6 +133,8 @@ linux64_count(enum linux64_counter c)
 void linux64_assert_report(const char *file, int line, const char *expr);
 /* osfmk/arm/machine_routines_common.c: IPIs. With XNU's interrupts off: take this CPU's pending IPI, if any */
 void linux64_ipi_take(void);
+/* bsd/kern/linux64_host.c: wake XnuEthernet RX thread if the host signaled pending frames */
+void linux64_net_deliver_irq(void);
 /* signal a CPU (kexts/XnuCPU's IOCPU::signalCPU): its logical number */
 void linux64_cpu_signal(unsigned int cpu);
 /* bsd/kern/kern_trustcache.c, libkern/amfi/amfi.c */
