@@ -345,16 +345,55 @@ static struct { unsigned long far, esr, pc, pstate; } xnu_deferred_slot[LINUX64_
 #define xnu_deferred xnu_deferred_slot[this_slot()]
 extern void xnu_fault_tramp(void);
 extern void xnu_world_fault_abort(void);
+int xnu_vbar_mode;
+#if defined(__has_attribute) && __has_attribute(no_stack_protector)
+#define XNU_NO_FAULT_SANITIZE __attribute__((no_sanitize("shadow-call-stack"), no_stack_protector))
+#else
+#define XNU_NO_FAULT_SANITIZE __attribute__((no_sanitize("shadow-call-stack")))
+#endif
+unsigned long xnu_fault_deferred(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
+unsigned long xnu_vbar_sync_handler(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
+unsigned long xnu_vbar_unexpected_handler(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
+
+static void log_xnu_backtrace(unsigned long fp_val)
+{
+	/* XNU's frame-pointer chain (return addresses with the kernel's all-ones top in place of their PAC bits) */
+	unsigned long *fp = (unsigned long *)fp_val;
+	for (int i = 0; i < 12 && fp && !((unsigned long)fp & 15) && (unsigned long)fp >= XNU_VA_LO &&
+	    (unsigned long)fp < XNU_VA_HI; i++) {
+		fki_u64 w0, w1;
+		if (fki_high_read_u64x2((unsigned long)fp, &w0, &w1) != 0)
+			break;
+		logkv("xnu:   frame", w1 | 0xffffff8000000000ul);
+		if ((unsigned long *)w0 <= fp) break;
+		fp = (unsigned long *)w0;
+	}
+}
+
+static unsigned long xnu_log_unhandled(unsigned long *frame, unsigned long far, unsigned long esr, unsigned long pc, const char *msg)
+{
+	in_xnu = 0;
+	frame[31] |= (1ULL << 22);	/* ensure PAN=1 before returning to Linux world abort */
+	logs(msg);
+	logkv("xnu:   pc ", pc);
+	logkv("xnu:   lr ", frame[30]);
+	logkv("xnu:   far", far);
+	logkv("xnu:   esr", esr);
+	logkv("xnu:   CPU slot", this_slot());
+	logkv("xnu:   x0 ", frame[0]);
+	logkv("xnu:   x1 ", frame[1]);
+	log_xnu_backtrace(frame[29]);
+	return (unsigned long)xnu_world_fault_abort;
+}
 
 /*
- * No shadow call stack here: vm_fault may block, and the thread may come back on another CPU, whose Linux task's shadow
- * stack x18 then points into (the return address pushed on the first CPU's would be popped from the second's). XNU never
- * saves x18 per thread, so the register follows the CPU: what this calls pushes and pops on the current CPU's.
+ * No shadow call stack or stack protector here: vm_fault may block, and the thread may come back on another CPU,
+ * whose Linux task's shadow stack x18 and sp_el0 stack_canary differ from the entry CPU's.
  */
-unsigned long xnu_fault_deferred(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
-unsigned long xnu_fault_deferred(unsigned long *frame)
+static unsigned long xnu_resolve_deferred_fault(unsigned long *frame, unsigned long far, unsigned long esr, unsigned long pc)
+	XNU_NO_FAULT_SANITIZE;
+static unsigned long xnu_resolve_deferred_fault(unsigned long *frame, unsigned long far, unsigned long esr, unsigned long pc)
 {
-	unsigned long far = xnu_deferred.far, esr = xnu_deferred.esr, pc = xnu_deferred.pc;
 	/* per CPU: with one global record, two CPUs faulting at once reset each other's count, and a CPU looping on one
 	 * address never reached the every-64 yield below (it held its Linux CPU, and Linux with it, for good) */
 	static unsigned long last_far_slot[LINUX64_CPU_SLOTS], repeats_slot[LINUX64_CPU_SLOTS];
@@ -363,7 +402,6 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 	repeats_slot[s0] = repeats;
 	last_far_slot[s0] = far;
 
-	frame[31] = xnu_deferred.pstate;	/* the SPSR the trampoline returns with */
 	/*
 	 * The same address faulting again is normal (libmalloc's MADV_FREE_REUSABLE clears a page's referenced and
 	 * modified state, so each reuse takes one fault). Only report it, rarely, when it looks endless.
@@ -402,13 +440,52 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 			return rpc;
 		}
 	}
-	in_xnu = 0;
-	logs("xnu: XNU took a fault vm_fault cannot resolve; ending the run");
-	logkv("xnu:   pc ", pc);
-	logkv("xnu:   lr ", frame[30]);
-	logkv("xnu:   far", far);
-	logkv("xnu:   esr", esr);
-	return (unsigned long)xnu_world_fault_abort;
+	return xnu_log_unhandled(frame, far, esr, pc, "xnu: XNU took a fault vm_fault cannot resolve; ending the run");
+}
+
+unsigned long xnu_fault_deferred(unsigned long *frame)
+{
+	frame[31] = xnu_deferred.pstate;	/* the SPSR the trampoline returns with */
+	return xnu_resolve_deferred_fault(frame, xnu_deferred.far, xnu_deferred.esr, xnu_deferred.pc);
+}
+
+unsigned long xnu_vbar_sync_handler(unsigned long *frame)
+{
+	unsigned long far, esr, pc = frame[32];
+
+	__asm__ volatile("mrs %0, far_el1" : "=r"(far));
+	__asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+	if (!in_xnu || pc < XNU_VA_LO || pc >= XNU_VA_HI)
+		return 0;	/* fault outside XNU: restore Linux VBAR_EL1 and let Linux handle it */
+	if ((esr >> 26) == 0x3c && (esr & 0xffff) == 0xff00) {
+		static unsigned long ubsan_traps;
+		if (ubsan_traps++ < 8)
+			logkv("xnu: UBSan soft trap (signed overflow), resuming; pc", pc);
+		return pc + 4;
+	}
+	unsigned long ec = (esr >> 26) & 0x3f;
+	if ((ec == 0x25 || ec == 0x21) && far &&
+	    ((far >= XNU_VA_LO && far < XNU_VA_HI) || far < 0x0001000000000000ULL) && xnu_kfault) {
+		kfaults++;
+		return xnu_resolve_deferred_fault(frame, far, esr, pc);
+	}
+	if (xnu_kfault_recover) {
+		unsigned long rpc = xnu_kfault_recover(pc, far, esr);
+		if (rpc) {
+			frame[0] = 14;	/* EFAULT */
+			return rpc;
+		}
+	}
+	return xnu_log_unhandled(frame, far, esr, pc, "xnu: XNU took a fault it cannot handle; ending the run");
+}
+
+unsigned long xnu_vbar_unexpected_handler(unsigned long *frame)
+{
+	unsigned long far, esr;
+
+	__asm__ volatile("mrs %0, far_el1" : "=r"(far));
+	__asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+	return xnu_log_unhandled(frame, far, esr, frame[32], "xnu: unexpected EL1 exception in VBAR mode; ending the run");
 }
 
 static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
@@ -463,20 +540,7 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 	logkv("xnu:   CPU slot", this_slot());
 	logkv("xnu:   x0 ", fki_regs_reg(regs, 0));
 	logkv("xnu:   x1 ", fki_regs_reg(regs, 1));
-	{	/* XNU's frame-pointer chain (return addresses with the kernel's all-ones top in place of their PAC bits) */
-		unsigned long *fp = (unsigned long *)fki_regs_reg(regs, 29);
-		for (int i = 0; i < 12 && fp && !((unsigned long)fp & 15) && (unsigned long)fp >= XNU_VA_LO &&
-		    (unsigned long)fp < XNU_VA_HI; i++) {
-			fki_u64 w0, w1;
-			/* a frame that is not mapped ends the walk (XNU's stack may be what went wrong): read directly it
-			 * faulted here, in the exception handler with XNU's keys loaded, the oops this path is there to avoid */
-			if (fki_high_read_u64x2((unsigned long)fp, &w0, &w1) != 0)
-				break;
-			logkv("xnu:   frame", w1 | 0xffffff8000000000ul);
-			if ((unsigned long *)w0 <= fp) break;
-			fp = (unsigned long *)w0;
-		}
-	}
+	log_xnu_backtrace(fki_regs_reg(regs, 29));
 	fki_regs_set_pc(regs, (unsigned long)xnu_world_fault_abort);
 	return 0;
 }
@@ -2196,19 +2260,12 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		xnu_kfault_recover = (void *)a_kfr;
 	}
 	if (!el0_mode && xnu_kfault) {
-		/*
-		 * XNU's kernel takes page faults all the time (vm_fault on its kernel map). Where the host cannot hand them
-		 * over (fki's probe on Linux's fault path did not register on this kernel) the first one is a Linux oops with
-		 * XNU's keys and stack live: XNU is not started there.
-		 */
-		int ferr = fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
-		if (ferr) {
-			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
-			fki_thread_stop(monitor); monitor = 0;
-			fki_thread_stop(fb_thread); fb_thread = 0;
-			return ferr;
+		if (fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault) == 0) {
+			logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
+		} else {
+			xnu_vbar_mode = 1;
+			logs("xnu: kprobes unavailable; using VBAR_EL1 fault vectors for XNU EL1");
 		}
-		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
 	}
 	if (!el0_mode) {
 		/*

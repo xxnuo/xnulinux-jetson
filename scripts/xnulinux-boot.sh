@@ -53,7 +53,11 @@ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 
-K=/lib/modules/$(uname -r)/build
+K=${KDIR:-/lib/modules/$(uname -r)/build}
+if [ ! -f "$K/Makefile" ]; then
+  K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$(uname -r)*/Makefile" -print -quit 2>/dev/null || true)
+  [ -n "$K_CAND" ] && K=$(dirname "$K_CAND")
+fi
 build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
   local log; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
@@ -76,10 +80,32 @@ if [ ! -d /sys/module/fki ]; then
 fi
 # (an fki.ko from before cpu_list has none: set -e must not stop here)
 CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
-if [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
+FKI_RELOAD=0
+if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
+  FKI_RELOAD=1
+fi
+KALLSYMS_ARG=
+if [[ " ${FKI_ARGS:-} " != *" kallsyms_addr="* ]]; then
+  KPROBES_ON=1
+  if [ -r /proc/config.gz ]; then
+    zgrep -qx 'CONFIG_KPROBES=y' /proc/config.gz 2>/dev/null || KPROBES_ON=0
+  elif [ -r "/boot/config-$(uname -r)" ]; then
+    grep -qx 'CONFIG_KPROBES=y' "/boot/config-$(uname -r)" 2>/dev/null || KPROBES_ON=0
+  elif [ -r "$K/.config" ]; then
+    grep -qx 'CONFIG_KPROBES=y' "$K/.config" 2>/dev/null || KPROBES_ON=0
+  fi
+  if [ "$KPROBES_ON" = 0 ] && [ -r /proc/kallsyms ]; then
+    KA=$(sudo awk '$3 == "kallsyms_lookup_name" { print "0x"$1; exit }' /proc/kallsyms 2>/dev/null || true)
+    if [ -n "$KA" ]; then
+      KALLSYMS_ARG="kallsyms_addr=$KA"
+      [ "$(cat /sys/module/fki/parameters/kallsyms_addr 2>/dev/null || echo 0)" = 0 ] && FKI_RELOAD=1
+    fi
+  fi
+fi
+if [ "$FKI_RELOAD" = 1 ]; then
   sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
   sudo rmmod fki 2>/dev/null || true
-  sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+  sudo insmod fki-ko/fki.ko $CARVE $KALLSYMS_ARG ${FKI_ARGS:-}
 fi
 [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
