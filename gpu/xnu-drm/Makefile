@@ -4,6 +4,7 @@
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
 VIRGL ?= $(shell pkg-config --exists virglrenderer && echo 1)
 SRC = xnudrmd.c
+LDLIBS += -lpthread
 ifeq ($(VIRGL),1)
 SRC += xnudrmd_virgl.c
 # (override: these are needed to compile xnudrmd_virgl.c at all, also when CFLAGS comes from the command line)

@@ -42,13 +42,232 @@ static io_connect_t conn;		/* the user client of the call in progress (under lk)
 static struct xnode { int fd; io_connect_t conn; } nodes[64];	/* open render nodes: a /dev/null fd each */
 static unsigned nnodes;
 static struct xmap { void *va; size_t len; uint64_t id; io_connect_t conn; } *maps;
-static unsigned nmaps;
+static unsigned nmaps, cap_maps;
 static struct xfence { dev_t dev; ino_t ino; int wfd; uint64_t id; io_connect_t conn; unsigned refs; } *fences;	/* refs: descriptors of the read end */
-static unsigned nfences;
+static unsigned nfences, cap_fences;
 struct xsfence { uint64_t id; io_connect_t conn; unsigned refs; };
 static struct xsfd { int fd; struct xsfence *f; } *sfds;	/* sandbox fences (when SYS_pipe is denied) */
-static unsigned nsfds;
+static unsigned nsfds, cap_sfds;
 static uint8_t *buf;			/* message, then reply */
+
+/* Open-addressed index tables (0 = empty, UINT32_MAX = tombstone, idx + 1 = index in dense array). */
+#define HT_TOMB UINT32_MAX
+struct idx_ht { uint32_t *slots; unsigned cap, used, tombs; };
+static struct idx_ht map_ht, fence_ht, sfd_ht;
+
+static inline uint64_t mix64(uint64_t x)
+{
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdull;
+	x ^= x >> 33;
+	x *= 0xc4ceb9fe1a85ec53ull;
+	return x ^ (x >> 33);
+}
+
+static inline uint64_t hash_va(void *va) { return mix64((uint64_t)(uintptr_t)va >> 12); }
+static inline uint64_t hash_ino(dev_t dev, ino_t ino) { return mix64(((uint64_t)(uint32_t)dev << 32) ^ (uint64_t)ino); }
+static inline uint64_t hash_fd(int fd) { return mix64((uint64_t)(uint32_t)fd); }
+
+static int map_ht_rehash(unsigned min_cap)
+{
+	unsigned ncap = map_ht.cap ? map_ht.cap : 64;
+	while (ncap < min_cap || ncap < nmaps * 2 + 16) ncap <<= 1;
+	uint32_t *ns = calloc(ncap, sizeof(*ns));
+	if (!ns) return -1;
+	unsigned mask = ncap - 1;
+	for (unsigned i = 0; i < nmaps; i++) {
+		unsigned pos = (unsigned)hash_va(maps[i].va) & mask;
+		while (ns[pos]) pos = (pos + 1) & mask;
+		ns[pos] = i + 1;
+	}
+	free(map_ht.slots);
+	map_ht = (struct idx_ht){ ns, ncap, nmaps, 0 };
+	return 0;
+}
+
+static int map_ht_find(void *va)
+{
+	if (!map_ht.slots || !nmaps) return -1;
+	unsigned mask = map_ht.cap - 1, pos = (unsigned)hash_va(va) & mask;
+	for (;;) {
+		uint32_t v = map_ht.slots[pos];
+		if (!v) return -1;
+		if (v != HT_TOMB && maps[v - 1].va == va) return (int)(v - 1);
+		pos = (pos + 1) & mask;
+	}
+}
+
+static void map_ht_insert(unsigned idx)
+{
+	if (!map_ht.slots || (map_ht.used + map_ht.tombs + 1) * 2 >= map_ht.cap) {
+		map_ht_rehash(map_ht.cap ? map_ht.cap * 2 : 64);
+		return;
+	}
+	unsigned mask = map_ht.cap - 1, pos = (unsigned)hash_va(maps[idx].va) & mask;
+	while (map_ht.slots[pos] && map_ht.slots[pos] != HT_TOMB) pos = (pos + 1) & mask;
+	if (map_ht.slots[pos] == HT_TOMB) map_ht.tombs--;
+	map_ht.slots[pos] = idx + 1;
+	map_ht.used++;
+}
+
+static void map_ht_remove_swap(unsigned idx)
+{
+	unsigned last = nmaps - 1;
+	if (!map_ht.slots) { maps[idx] = maps[last]; nmaps = last; return; }
+	unsigned mask = map_ht.cap - 1, pos = (unsigned)hash_va(maps[idx].va) & mask;
+	while (map_ht.slots[pos]) {
+		if (map_ht.slots[pos] == idx + 1) {
+			map_ht.slots[pos] = HT_TOMB;
+			map_ht.used--;
+			map_ht.tombs++;
+			break;
+		}
+		pos = (pos + 1) & mask;
+	}
+	if (idx != last) {
+		maps[idx] = maps[last];
+		unsigned mpos = (unsigned)hash_va(maps[idx].va) & mask;
+		while (map_ht.slots[mpos]) {
+			if (map_ht.slots[mpos] == last + 1) { map_ht.slots[mpos] = idx + 1; break; }
+			mpos = (mpos + 1) & mask;
+		}
+	}
+	nmaps = last;
+}
+
+static int fence_ht_rehash(unsigned min_cap)
+{
+	unsigned ncap = fence_ht.cap ? fence_ht.cap : 64;
+	while (ncap < min_cap || ncap < nfences * 2 + 16) ncap <<= 1;
+	uint32_t *ns = calloc(ncap, sizeof(*ns));
+	if (!ns) return -1;
+	unsigned mask = ncap - 1;
+	for (unsigned i = 0; i < nfences; i++) {
+		unsigned pos = (unsigned)hash_ino(fences[i].dev, fences[i].ino) & mask;
+		while (ns[pos]) pos = (pos + 1) & mask;
+		ns[pos] = i + 1;
+	}
+	free(fence_ht.slots);
+	fence_ht = (struct idx_ht){ ns, ncap, nfences, 0 };
+	return 0;
+}
+
+static int fence_ht_find(dev_t dev, ino_t ino)
+{
+	if (!fence_ht.slots || !nfences) return -1;
+	unsigned mask = fence_ht.cap - 1, pos = (unsigned)hash_ino(dev, ino) & mask;
+	for (;;) {
+		uint32_t v = fence_ht.slots[pos];
+		if (!v) return -1;
+		if (v != HT_TOMB && fences[v - 1].ino == ino && fences[v - 1].dev == dev) return (int)(v - 1);
+		pos = (pos + 1) & mask;
+	}
+}
+
+static void fence_ht_insert(unsigned idx)
+{
+	if (!fence_ht.slots || (fence_ht.used + fence_ht.tombs + 1) * 2 >= fence_ht.cap) {
+		fence_ht_rehash(fence_ht.cap ? fence_ht.cap * 2 : 64);
+		return;
+	}
+	unsigned mask = fence_ht.cap - 1, pos = (unsigned)hash_ino(fences[idx].dev, fences[idx].ino) & mask;
+	while (fence_ht.slots[pos] && fence_ht.slots[pos] != HT_TOMB) pos = (pos + 1) & mask;
+	if (fence_ht.slots[pos] == HT_TOMB) fence_ht.tombs--;
+	fence_ht.slots[pos] = idx + 1;
+	fence_ht.used++;
+}
+
+static void fence_ht_remove_swap(unsigned idx)
+{
+	unsigned last = nfences - 1;
+	if (!fence_ht.slots) { fences[idx] = fences[last]; nfences = last; return; }
+	unsigned mask = fence_ht.cap - 1, pos = (unsigned)hash_ino(fences[idx].dev, fences[idx].ino) & mask;
+	while (fence_ht.slots[pos]) {
+		if (fence_ht.slots[pos] == idx + 1) {
+			fence_ht.slots[pos] = HT_TOMB;
+			fence_ht.used--;
+			fence_ht.tombs++;
+			break;
+		}
+		pos = (pos + 1) & mask;
+	}
+	if (idx != last) {
+		fences[idx] = fences[last];
+		unsigned mpos = (unsigned)hash_ino(fences[idx].dev, fences[idx].ino) & mask;
+		while (fence_ht.slots[mpos]) {
+			if (fence_ht.slots[mpos] == last + 1) { fence_ht.slots[mpos] = idx + 1; break; }
+			mpos = (mpos + 1) & mask;
+		}
+	}
+	nfences = last;
+}
+
+static int sfd_ht_rehash(unsigned min_cap)
+{
+	unsigned ncap = sfd_ht.cap ? sfd_ht.cap : 64;
+	while (ncap < min_cap || ncap < nsfds * 2 + 16) ncap <<= 1;
+	uint32_t *ns = calloc(ncap, sizeof(*ns));
+	if (!ns) return -1;
+	unsigned mask = ncap - 1;
+	for (unsigned i = 0; i < nsfds; i++) {
+		unsigned pos = (unsigned)hash_fd(sfds[i].fd) & mask;
+		while (ns[pos]) pos = (pos + 1) & mask;
+		ns[pos] = i + 1;
+	}
+	free(sfd_ht.slots);
+	sfd_ht = (struct idx_ht){ ns, ncap, nsfds, 0 };
+	return 0;
+}
+
+static int sfd_ht_find(int fd)
+{
+	if (!sfd_ht.slots || !nsfds) return -1;
+	unsigned mask = sfd_ht.cap - 1, pos = (unsigned)hash_fd(fd) & mask;
+	for (;;) {
+		uint32_t v = sfd_ht.slots[pos];
+		if (!v) return -1;
+		if (v != HT_TOMB && sfds[v - 1].fd == fd) return (int)(v - 1);
+		pos = (pos + 1) & mask;
+	}
+}
+
+static void sfd_ht_insert(unsigned idx)
+{
+	if (!sfd_ht.slots || (sfd_ht.used + sfd_ht.tombs + 1) * 2 >= sfd_ht.cap) {
+		sfd_ht_rehash(sfd_ht.cap ? sfd_ht.cap * 2 : 64);
+		return;
+	}
+	unsigned mask = sfd_ht.cap - 1, pos = (unsigned)hash_fd(sfds[idx].fd) & mask;
+	while (sfd_ht.slots[pos] && sfd_ht.slots[pos] != HT_TOMB) pos = (pos + 1) & mask;
+	if (sfd_ht.slots[pos] == HT_TOMB) sfd_ht.tombs--;
+	sfd_ht.slots[pos] = idx + 1;
+	sfd_ht.used++;
+}
+
+static void sfd_ht_remove_swap(unsigned idx)
+{
+	unsigned last = nsfds - 1;
+	if (!sfd_ht.slots) { sfds[idx] = sfds[last]; nsfds = last; return; }
+	unsigned mask = sfd_ht.cap - 1, pos = (unsigned)hash_fd(sfds[idx].fd) & mask;
+	while (sfd_ht.slots[pos]) {
+		if (sfd_ht.slots[pos] == idx + 1) {
+			sfd_ht.slots[pos] = HT_TOMB;
+			sfd_ht.used--;
+			sfd_ht.tombs++;
+			break;
+		}
+		pos = (pos + 1) & mask;
+	}
+	if (idx != last) {
+		sfds[idx] = sfds[last];
+		unsigned mpos = (unsigned)hash_fd(sfds[idx].fd) & mask;
+		while (sfd_ht.slots[mpos]) {
+			if (sfd_ht.slots[mpos] == last + 1) { sfd_ht.slots[mpos] = idx + 1; break; }
+			mpos = (mpos + 1) & mask;
+		}
+	}
+	nsfds = last;
+}
 
 extern int os_dupfd_cloexec(int fd);
 static struct xfence *fence_of(int fd);
@@ -72,13 +291,11 @@ static int open_dummy_fd(void)	/* under lk */
  * an unsignalled fence stays with xnudrmd until the node closes. Under lk. */
 static void forget_sfd(int fd)
 {
-	for (unsigned i = 0; i < nsfds; i++) {
-		if (sfds[i].fd == fd) {
-			struct xsfence *sf = sfds[i].f;
-			sfds[i] = sfds[--nsfds];
-			if (--sf->refs == 0) free(sf);
-			return;
-		}
+	int idx = sfd_ht_find(fd);
+	if (idx >= 0) {
+		struct xsfence *sf = sfds[idx].f;
+		sfd_ht_remove_swap((unsigned)idx);
+		if (--sf->refs == 0) free(sf);
 	}
 }
 
@@ -153,7 +370,12 @@ int xnudrm_close(int fd)
 			/* closing the user client drops what is still mapped from it and its DRM file on Linux */
 			io_connect_t c = nodes[i].conn;
 			nodes[i] = nodes[--nnodes];
-			for (unsigned j = 0; j < nmaps; ) { if (maps[j].conn == c) maps[j] = maps[--nmaps]; else j++; }
+			int removed_maps = 0;
+			for (unsigned j = 0; j < nmaps; ) {
+				if (maps[j].conn == c) { maps[j] = maps[--nmaps]; removed_maps = 1; }
+				else j++;
+			}
+			if (removed_maps && map_ht.slots) map_ht_rehash(64);
 			for (unsigned j = 0; j < nfences; j++) {
 				if (fences[j].conn == c && fences[j].id) {
 					fences[j].id = 0;
@@ -169,26 +391,25 @@ int xnudrm_close(int fd)
 			break;
 		}
 	}
-	for (unsigned i = 0; i < nsfds; i++) {
-		if (sfds[i].fd == fd) {
-			struct xsfence *sf = sfds[i].f;
-			sfds[i] = sfds[--nsfds];
-			if (--sf->refs == 0) {
-				if (sf->id) {
-					conn = sf->conn;
-					hdr(XNUDRM_FENCE_CLOSE, sf->id, 0);
-					call(0);
-				}
-				free(sf);
+	int sidx = nsfds ? sfd_ht_find(fd) : -1;
+	if (sidx >= 0) {
+		struct xsfence *sf = sfds[sidx].f;
+		sfd_ht_remove_swap((unsigned)sidx);
+		if (--sf->refs == 0) {
+			if (sf->id) {
+				conn = sf->conn;
+				hdr(XNUDRM_FENCE_CLOSE, sf->id, 0);
+				call(0);
 			}
-			break;
+			free(sf);
 		}
 	}
 	struct xfence *f = nfences ? fence_of(fd) : NULL;
 	if (f && --f->refs == 0) {	/* the read end's last descriptor: nobody can wait for this fence any more */
+		unsigned fidx = (unsigned)(f - fences);
 		if (f->wfd >= 0) close(f->wfd);
 		if (f->id) { conn = f->conn; hdr(XNUDRM_FENCE_CLOSE, f->id, 0); call(0); }
-		*f = fences[--nfences];
+		fence_ht_remove_swap(fidx);
 	}
 	pthread_mutex_unlock(&lk);
 	return close(fd);
@@ -214,10 +435,12 @@ int xnudrm_dupfd_cloexec(int fd)
 	forget_sfd(nfd);
 	struct xfence *f = nfences ? fence_of(fd) : NULL;
 	if (f) f->refs++;
-	for (unsigned i = 0; i < nsfds; i++) {
-		if (sfds[i].fd == fd) {
-			struct xsfence *sf = sfds[i].f;
-			struct xsfd *ns = realloc(sfds, (nsfds + 1) * sizeof(*sfds));
+	int sidx = nsfds ? sfd_ht_find(fd) : -1;
+	if (sidx >= 0) {
+		struct xsfence *sf = sfds[sidx].f;
+		if (nsfds == cap_sfds) {
+			unsigned ncap = cap_sfds ? cap_sfds * 2 : 64;
+			struct xsfd *ns = realloc(sfds, ncap * sizeof(*sfds));
 			if (!ns) {
 				pthread_mutex_unlock(&lk);
 				close(nfd);
@@ -225,10 +448,11 @@ int xnudrm_dupfd_cloexec(int fd)
 				return -1;
 			}
 			sfds = ns;
-			sf->refs++;
-			sfds[nsfds++] = (struct xsfd){ nfd, sf };
-			break;
+			cap_sfds = ncap;
 		}
+		sf->refs++;
+		sfds[nsfds++] = (struct xsfd){ nfd, sf };
+		sfd_ht_insert(nsfds - 1);
 	}
 	pthread_mutex_unlock(&lk);
 	return nfd;
@@ -269,18 +493,20 @@ static int new_fence(uint64_t id)	/* for conn */
 		struct stat st; fstat(p[0], &st);
 		/* a pipe's inode number is reused once every descriptor of an earlier pipe is closed: an entry for that dead pipe
 		 * would answer for this one */
-		for (unsigned i = 0; i < nfences; ) {
-			if (fences[i].ino == st.st_ino && fences[i].dev == st.st_dev) {
-				/* (an unsignalled one's fence stays with xnudrmd until the node closes: no host call here, buf holds the
-				 * reply being copied out) */
-				if (fences[i].wfd >= 0) close(fences[i].wfd);
-				fences[i] = fences[--nfences];
-			} else i++;
+		int old = fence_ht_find(st.st_dev, st.st_ino);
+		if (old >= 0) {
+			if (fences[old].wfd >= 0) close(fences[old].wfd);
+			fence_ht_remove_swap((unsigned)old);
 		}
-		struct xfence *nf = realloc(fences, (nfences + 1) * sizeof(*fences));
-		if (!nf) { close(p[0]); close(p[1]); errno = ENOMEM; return -1; }
-		fences = nf;
+		if (nfences == cap_fences) {
+			unsigned ncap = cap_fences ? cap_fences * 2 : 64;
+			struct xfence *nf = realloc(fences, ncap * sizeof(*fences));
+			if (!nf) { close(p[0]); close(p[1]); errno = ENOMEM; return -1; }
+			fences = nf;
+			cap_fences = ncap;
+		}
 		fences[nfences++] = (struct xfence){ st.st_dev, st.st_ino, p[1], id, conn, 1 };
+		fence_ht_insert(nfences - 1);
 		return p[0];
 	}
 	if (!denied && errno != EPERM) return -1;
@@ -290,12 +516,18 @@ static int new_fence(uint64_t id)	/* for conn */
 	int fd = open_dummy_fd();
 	if (fd < 0) return -1;
 	struct xsfence *sf = malloc(sizeof(*sf));
-	struct xsfd *ns = sf ? realloc(sfds, (nsfds + 1) * sizeof(*sfds)) : NULL;
-	if (!ns) { free(sf); close(fd); errno = ENOMEM; return -1; }
-	sfds = ns;
+	if (!sf) { close(fd); errno = ENOMEM; return -1; }
+	if (nsfds == cap_sfds) {
+		unsigned ncap = cap_sfds ? cap_sfds * 2 : 64;
+		struct xsfd *ns = realloc(sfds, ncap * sizeof(*sfds));
+		if (!ns) { free(sf); close(fd); errno = ENOMEM; return -1; }
+		sfds = ns;
+		cap_sfds = ncap;
+	}
 	forget_sfd(fd);
 	*sf = (struct xsfence){ id, conn, 1 };
 	sfds[nsfds++] = (struct xsfd){ fd, sf };
+	sfd_ht_insert(nsfds - 1);
 	return fd;
 }
 
@@ -396,10 +628,10 @@ static int do_ioctl(unsigned long request, void *arg)
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
 	/* A blocking VIRTGPU_WAIT would hold the calling XNU CPU inside fki_hostcall (deaf to IPIs):
-	 * poll with VIRTGPU_WAIT_NOWAIT and sleep in macOS userspace with exponential backoff up to 2 ms. */
+	 * poll with VIRTGPU_WAIT_NOWAIT and sleep in macOS userspace with exponential backoff up to 500 us. */
 	if ((request & 0xff) == DRM_COMMAND_BASE + DRM_VIRTGPU_WAIT && arg &&
 	    !(((struct drm_virtgpu_3d_wait *)arg)->flags & VIRTGPU_WAIT_NOWAIT)) {
-		long delay_ns = 100000;	/* 100 us -> 2 ms */
+		long delay_ns = 50000;	/* 50 us -> 500 us */
 		for (;;) {
 			struct drm_virtgpu_3d_wait nw = *(struct drm_virtgpu_3d_wait *)arg;
 			nw.flags |= VIRTGPU_WAIT_NOWAIT;
@@ -413,9 +645,9 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 			}
 			struct timespec d = { 0, delay_ns };
 			nanosleep(&d, NULL);
-			if (delay_ns < 2000000) {
+			if (delay_ns < 500000) {
 				delay_ns <<= 1;
-				if (delay_ns > 2000000) delay_ns = 2000000;
+				if (delay_ns > 500000) delay_ns = 500000;
 			}
 		}
 	}
@@ -437,16 +669,23 @@ void *xnudrm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 {
 	pthread_mutex_lock(&lk);
 	io_connect_t c = fd >= 0 ? node_conn(fd) : 0;
-	if (!c) { pthread_mutex_unlock(&lk); return mmap(addr, len, prot, flags, fd, off); }
+	pthread_mutex_unlock(&lk);
+	if (!c) return mmap(addr, len, prot, flags, fd, off);
 	uint64_t in[2] = { (uint64_t)off >> 12, len }, out[2] = { 0, 0 };
 	uint32_t nout = 2;
 	kern_return_t kr = IOConnectCallScalarMethod(c, 1, in, 2, out, &nout);
-	if (kr == KERN_SUCCESS) {
-		struct xmap *nm = realloc(maps, (nmaps + 1) * sizeof(*maps));
-		if (nm) { maps = nm; maps[nmaps++] = (struct xmap){ (void *)(uintptr_t)out[0], len, out[1], c }; }
+	if (kr != KERN_SUCCESS) { if (debug()) fprintf(stderr, "xnudrm: map handle %llu: %#x\n", (unsigned long long)in[0], kr); errno = ENOMEM; return MAP_FAILED; }
+	pthread_mutex_lock(&lk);
+	if (nmaps == cap_maps) {
+		unsigned ncap = cap_maps ? cap_maps * 2 : 64;
+		struct xmap *nm = realloc(maps, ncap * sizeof(*maps));
+		if (nm) { maps = nm; cap_maps = ncap; }
+	}
+	if (nmaps < cap_maps) {
+		maps[nmaps++] = (struct xmap){ (void *)(uintptr_t)out[0], len, out[1], c };
+		map_ht_insert(nmaps - 1);
 	}
 	pthread_mutex_unlock(&lk);
-	if (kr != KERN_SUCCESS) { if (debug()) fprintf(stderr, "xnudrm: map handle %llu: %#x\n", (unsigned long long)in[0], kr); errno = ENOMEM; return MAP_FAILED; }
 	if (addr && (flags & MAP_FIXED) && addr != (void *)(uintptr_t)out[0]) {
 		/* a placed mapping (VkPhysicalDeviceMapMemoryPlacedFeaturesEXT): not supported over the bridge */
 		xnudrm_munmap((void *)(uintptr_t)out[0], len);
@@ -459,15 +698,14 @@ void *xnudrm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 int xnudrm_munmap(void *addr, size_t len)
 {
 	pthread_mutex_lock(&lk);
-	for (unsigned i = 0; i < nmaps; i++) {
-		if (maps[i].va == addr) {
-			uint64_t id = maps[i].id;
-			io_connect_t c = maps[i].conn;
-			maps[i] = maps[--nmaps];
-			IOConnectCallScalarMethod(c, 2, &id, 1, NULL, NULL);
-			pthread_mutex_unlock(&lk);
-			return 0;
-		}
+	int idx = nmaps ? map_ht_find(addr) : -1;
+	if (idx >= 0) {
+		uint64_t id = maps[idx].id;
+		io_connect_t c = maps[idx].conn;
+		map_ht_remove_swap((unsigned)idx);
+		pthread_mutex_unlock(&lk);
+		IOConnectCallScalarMethod(c, 2, &id, 1, NULL, NULL);
+		return 0;
 	}
 	pthread_mutex_unlock(&lk);
 	return munmap(addr, len);
@@ -479,16 +717,14 @@ static struct xfence *fence_of(int fd)
 {
 	struct stat st;
 	if (fstat(fd, &st)) return NULL;
-	for (unsigned i = 0; i < nfences; i++)
-		if (fences[i].ino == st.st_ino && fences[i].dev == st.st_dev) return &fences[i];
-	return NULL;
+	int idx = fence_ht_find(st.st_dev, st.st_ino);
+	return idx >= 0 ? &fences[idx] : NULL;
 }
 
 static struct xsfence *sfd_of(int fd)
 {
-	for (unsigned i = 0; i < nsfds; i++)
-		if (sfds[i].fd == fd) return sfds[i].f;
-	return NULL;
+	int idx = sfd_ht_find(fd);
+	return idx >= 0 ? sfds[idx].f : NULL;
 }
 
 /* 1 signalled, 0 not yet, <0 error (not known to be signalled: the fence is kept). Called with lk held. */
@@ -524,7 +760,7 @@ int xnudrm_poll(struct pollfd *fds, nfds_t n, int timeout)
 {
 	struct timespec t0, now;
 	struct pollfd rest[n + 1];		/* fds without the sandbox fences */
-	long delay_ns = 100000;	/* 100 us -> 2 ms */
+	long delay_ns = 50000;	/* 50 us -> 500 us */
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (;;) {
 		int pending = 0, ready = 0, err = 0, n_sf = 0, n_rest = 0;
@@ -571,12 +807,12 @@ int xnudrm_poll(struct pollfd *fds, nfds_t n, int timeout)
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
 		if (timeout >= 0 && ms >= timeout) return 0;
-		/* each check stops the hosted CPU for one host call: back off exponentially up to 2 ms */
+		/* each check stops the hosted CPU for one host call: back off exponentially up to 500 us */
 		struct timespec d = { 0, delay_ns };
 		nanosleep(&d, NULL);
-		if (delay_ns < 2000000) {
+		if (delay_ns < 500000) {
 			delay_ns <<= 1;
-			if (delay_ns > 2000000) delay_ns = 2000000;
+			if (delay_ns > 500000) delay_ns = 500000;
 		}
 	}
 }

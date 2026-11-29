@@ -6,6 +6,9 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,16 +27,111 @@
 #define VG_RES 65536
 #define VG_FENCES 65536
 
-static uint8_t clients[VG_CLIENTS];	/* 0 free, 1 open, 2 with a context (its id is the client's) */
-static struct res { uint32_t client; uint32_t blob_mem; uint64_t size; void *va; uint64_t maplen; int pinned; } res[VG_RES];
+/*
+ * libvirglrenderer is not internally thread-safe: vg_mu serializes all virgl_renderer_* calls as well as
+ * clients[], res[], and fences[] mutations. Slow operations (fence_wait ppoll/sleep/spin, xnudrmd_pin,
+ * xnudrmd_unpin, xnudrmd_ranges) release vg_mu so other clients (such as WindowServer) are never blocked.
+ */
+static pthread_mutex_t vg_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vg_cond;
+static int vg_cond_monotonic;
+static struct vg_client {
+	uint8_t state;		/* 0 free, 1 open, 2 with a context (its id is the client's), 3 closing */
+	int poll_fd;		/* virgl_renderer_context_get_poll_fd(c), or -1 if unavailable */
+	int polling;		/* 1 while a leader worker is inside ppoll(poll_fd) */
+	int poll_refs;		/* active waiters using poll_fd; drop_client waits for 0 before context_destroy */
+	uint32_t res_head;	/* intrusive doubly-linked list of client's resources (0 = empty) */
+	uint32_t fence_head;	/* intrusive doubly-linked list of client's fences (0 = empty) */
+} clients[VG_CLIENTS];
+static struct res {
+	uint32_t client;
+	uint32_t blob_mem;
+	uint64_t size;
+	void *va;
+	uint64_t maplen;
+	int pinned;
+	int mapping;
+	int map_refs;
+	int unpinning;
+	int closing;
+	uint32_t prev, next;
+} res[VG_RES];
+static uint32_t res_free_head, res_next_virgin = 1;
 /*
  * A client names a fence by its slot. The renderer's id is the slot and a serial number: a fence closed before it
  * signalled must not signal the slot's next one.
  */
-static struct fence { uint32_t client; uint8_t state; uint64_t serial; } fences[VG_FENCES];	/* 0 free, 1 pending, 2 signalled */
+static struct fence {
+	uint32_t client;
+	uint8_t state;		/* 0 free, 1 pending, 2 signalled */
+	uint64_t serial;
+	uint32_t prev, next;
+} fences[VG_FENCES];
+static uint32_t fence_free_head, fence_next_virgin = 1;
 static uint64_t fence_serial;
 #define FENCE_ID(slot, serial) (((serial) << 16) | (slot))
-static void *cmdbuf;
+
+static uint32_t res_alloc_slot(void)
+{
+	if (res_free_head) {
+		uint32_t id = res_free_head;
+		res_free_head = res[id].next;
+		res[id].next = 0;
+		return id;
+	}
+	return res_next_virgin < VG_RES ? res_next_virgin++ : 0;
+}
+
+static void res_link(uint32_t c, uint32_t id)
+{
+	uint32_t head = clients[c].res_head;
+	res[id].prev = 0;
+	res[id].next = head;
+	if (head) res[head].prev = id;
+	clients[c].res_head = id;
+}
+
+static void res_unlink_and_free_slot(uint32_t id)
+{
+	uint32_t c = res[id].client;
+	uint32_t p = res[id].prev, n = res[id].next;
+	if (p) res[p].next = n;
+	else if (c < VG_CLIENTS) clients[c].res_head = n;
+	if (n) res[n].prev = p;
+	res[id] = (struct res){ .next = res_free_head };
+	res_free_head = id;
+}
+
+static uint32_t fence_alloc_slot(void)
+{
+	if (fence_free_head) {
+		uint32_t id = fence_free_head;
+		fence_free_head = fences[id].next;
+		fences[id].next = 0;
+		return id;
+	}
+	return fence_next_virgin < VG_FENCES ? fence_next_virgin++ : 0;
+}
+
+static void fence_link(uint32_t c, uint32_t id)
+{
+	uint32_t head = clients[c].fence_head;
+	fences[id].prev = 0;
+	fences[id].next = head;
+	if (head) fences[head].prev = id;
+	clients[c].fence_head = id;
+}
+
+static void fence_unlink_and_free_slot(uint32_t id)
+{
+	uint32_t c = fences[id].client;
+	uint32_t p = fences[id].prev, n = fences[id].next;
+	if (p) fences[p].next = n;
+	else if (c < VG_CLIENTS) clients[c].fence_head = n;
+	if (n) fences[n].prev = p;
+	fences[id] = (struct fence){ .next = fence_free_head };
+	fence_free_head = id;
+}
 
 static int vgerr(int r) { return r < 0 ? r : r > 0 ? -r : 0; }
 
@@ -54,53 +152,107 @@ static struct virgl_renderer_callbacks cbs = {
 
 int vg_init(void)
 {
-	const rlim_t want = VG_RES + 2 * VG_CLIENTS + 64;
+	const rlim_t want = VG_RES + 3 * VG_CLIENTS + 64;
 	struct rlimit rl;
 	uint32_t ver = 0, size = 0;
+	pthread_condattr_t cattr;
 	int r;
 
+	pthread_condattr_init(&cattr);
+	if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0)
+		vg_cond_monotonic = 1;
+	pthread_cond_init(&vg_cond, &cattr);
+	pthread_condattr_destroy(&cattr);
+
 	/*
-	 * Every resource is a descriptor here (its memory's) and every client two, and a service starts with 1024 of them.
-	 * Before the render server starts: its processes get the same, and there a Vulkan driver takes what it takes for
-	 * each allocation (lavapipe: three descriptors).
+	 * Every resource is a descriptor here (its memory's) and every client three (with THREAD_SYNC's poll fd),
+	 * and a service starts with 1024 of them. Before the render server starts: its processes get the same, and
+	 * there a Vulkan driver takes what it takes for each allocation (lavapipe: three descriptors).
 	 */
 	if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < want) {
 		rl.rlim_cur = rl.rlim_max < want ? rl.rlim_max : want;
 		setrlimit(RLIMIT_NOFILE, &rl);
 	}
-	r = virgl_renderer_init(&cbs, VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL, &cbs);
+	r = virgl_renderer_init(&cbs,
+	    VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_THREAD_SYNC,
+	    &cbs);
 	if (r) { fprintf(stderr, "xnudrmd: virgl_renderer_init: %d\n", r); return -1; }
 	virgl_renderer_get_cap_set(CAPSET_VENUS, &ver, &size);
 	if (!size) { fprintf(stderr, "xnudrmd: virglrenderer has no Venus capset\n"); return -1; }
-	cmdbuf = malloc(XNUDRM_MAX_MSG);
-	return cmdbuf ? 0 : -1;
+	return 0;
 }
 
 static void res_free(uint32_t id)
 {
+	if (!res[id].client)
+		return;
+	res[id].closing = 1;
+	while (res[id].mapping || res[id].map_refs > 0 || res[id].unpinning)
+		pthread_cond_wait(&vg_cond, &vg_mu);
+	if (!res[id].client)
+		return;
 	if (verbose) fprintf(stderr, "gem close: resource %u of client %u, %llu bytes%s\n", id, res[id].client,
 	    (unsigned long long)res[id].size, res[id].va ? ", mapped" : "");
-	if (res[id].pinned) xnudrmd_unpin(res[id].va);
+	if (res[id].pinned) {
+		void *va = res[id].va;
+		res[id].pinned = 0;
+		res[id].unpinning = 1;
+		pthread_mutex_unlock(&vg_mu);
+		xnudrmd_unpin(va);
+		pthread_mutex_lock(&vg_mu);
+		res[id].unpinning = 0;
+		pthread_cond_broadcast(&vg_cond);
+	}
 	if (res[id].va) virgl_renderer_resource_unmap(id);
-	if (clients[res[id].client] == 2) virgl_renderer_ctx_detach_resource(res[id].client, id);
+	if (clients[res[id].client].state == 2) virgl_renderer_ctx_detach_resource(res[id].client, id);
 	virgl_renderer_resource_unref(id);
-	res[id] = (struct res){ 0 };
+	res_unlink_and_free_slot(id);
 }
 
 /* Context first, then its resources: detaching a ring's buffer from a live context is fatal to the renderer. */
 static void drop_client(uint32_t c)
 {
-	uint32_t i;
-	if (clients[c] == 2) virgl_renderer_context_destroy(c);
-	clients[c] = 1;
-	for (i = 1; i < VG_RES; i++) if (res[i].client == c) res_free(i);
-	for (i = 1; i < VG_FENCES; i++) if (fences[i].client == c) fences[i] = (struct fence){ 0 };
-	clients[c] = 0;
+	int had_ctx = (clients[c].state == 2);
+	clients[c].state = 3;
+	pthread_cond_broadcast(&vg_cond);
+	while (clients[c].poll_refs > 0)
+		pthread_cond_wait(&vg_cond, &vg_mu);
+	if (had_ctx) {
+		virgl_renderer_context_destroy(c);
+		clients[c].poll_fd = -1;
+	}
+	while (clients[c].res_head)
+		res_free(clients[c].res_head);
+	while (clients[c].fence_head)
+		fence_unlink_and_free_slot(clients[c].fence_head);
+	clients[c] = (struct vg_client){ .poll_fd = -1 };
 }
 
 static int ptr_field(uint32_t plen, uint64_t off, uint64_t len)
 {
 	return off > plen || len > plen - off ? -EINVAL : 0;
+}
+
+static int submit_cmd_aligned(uint32_t c, const uint8_t *src, uint32_t sz)
+{
+	uint32_t stack_buf[1024];
+	void *buf = stack_buf;
+	int r;
+
+	if (!sz) return 0;
+	if (((uintptr_t)src & 3u) == 0) {
+		r = virgl_renderer_submit_cmd((void *)src, c, sz / 4);
+		return r ? vgerr(r) : 0;
+	}
+	if (sz > sizeof(stack_buf)) {
+		buf = malloc(sz);
+		if (!buf) return -ENOMEM;
+	}
+	memcpy(buf, src, sz);
+	r = virgl_renderer_submit_cmd(buf, c, sz / 4);
+	if (buf != stack_buf)
+		free(buf);
+	return r ? vgerr(r) : 0;
 }
 
 static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
@@ -143,25 +295,27 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		struct drm_virtgpu_context_set_param *sp;
 		uint32_t i, capset = 0;
 		if (ptr_field(plen, a->ctx_set_params, (uint64_t)a->num_params * sizeof(*sp))) return -EINVAL;
-		if (clients[c] == 2) return -EEXIST;
+		if (clients[c].state == 2) return -EEXIST;
 		sp = (void *)(p + a->ctx_set_params);
 		for (i = 0; i < a->num_params; i++) if (sp[i].param == VIRTGPU_CONTEXT_PARAM_CAPSET_ID) capset = (uint32_t)sp[i].value;
 		if (capset != CAPSET_VENUS) return -EINVAL;
 		r = virgl_renderer_context_create_with_flags(c, capset, 7, "xnudrmd");
 		if (r) return vgerr(r);
-		clients[c] = 2;
+		clients[c].poll_fd = virgl_renderer_context_get_poll_fd(c);
+		clients[c].state = 2;
 		return 0;
 	}
 	case DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_CREATE_BLOB: {
 		struct drm_virtgpu_resource_create_blob *a = (void *)p; NEED(*a);
 		uint32_t id;
 		if (ptr_field(plen, a->cmd, a->cmd_size)) return -EINVAL;
-		if (clients[c] != 2 || a->blob_mem != VIRTGPU_BLOB_MEM_HOST3D || !a->size) return -EINVAL;
-		for (id = 1; id < VG_RES && res[id].client; id++) ;
-		if (id == VG_RES) return -ENOMEM;
-		if (a->cmd_size) {
-			memcpy(cmdbuf, p + a->cmd, a->cmd_size);
-			if ((r = virgl_renderer_submit_cmd(cmdbuf, c, a->cmd_size / 4))) return vgerr(r);
+		if (clients[c].state != 2 || a->blob_mem != VIRTGPU_BLOB_MEM_HOST3D || !a->size) return -EINVAL;
+		id = res_alloc_slot();
+		if (!id) return -ENOMEM;
+		if ((r = submit_cmd_aligned(c, p + a->cmd, a->cmd_size))) {
+			res[id].next = res_free_head;
+			res_free_head = id;
+			return r;
 		}
 		struct virgl_renderer_resource_create_blob_args b = {
 			.res_handle = id, .ctx_id = c, .blob_mem = a->blob_mem, .blob_flags = a->blob_flags,
@@ -170,15 +324,21 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		/* logged before the call, which waits for the render server */
 		if (verbose) fprintf(stderr, "blob: client %u resource %u, blob id %llu, %llu bytes, mem %u flags %#x\n", c, id,
 		    (unsigned long long)a->blob_id, (unsigned long long)a->size, a->blob_mem, a->blob_flags);
-		if ((r = virgl_renderer_resource_create_blob(&b))) return vgerr(r);
+		if ((r = virgl_renderer_resource_create_blob(&b))) {
+			res[id].next = res_free_head;
+			res_free_head = id;
+			return vgerr(r);
+		}
 		virgl_renderer_ctx_attach_resource(c, id);
 		res[id] = (struct res){ .client = c, .blob_mem = a->blob_mem, .size = a->size };
+		res_link(c, id);
 		a->bo_handle = a->res_handle = id;
 		return 0;
 	}
 	case DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_INFO: {
 		struct drm_virtgpu_resource_info *a = (void *)p; NEED(*a);
-		if (!a->bo_handle || a->bo_handle >= VG_RES || res[a->bo_handle].client != c) return -ENOENT;
+		if (!a->bo_handle || a->bo_handle >= VG_RES || res[a->bo_handle].client != c || res[a->bo_handle].closing)
+			return -ENOENT;
 		a->res_handle = a->bo_handle;
 		a->size = (uint32_t)res[a->bo_handle].size;
 		a->blob_mem = res[a->bo_handle].blob_mem;
@@ -189,7 +349,8 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		return 0;
 	case 0x09: {	/* DRM_IOCTL_GEM_CLOSE */
 		struct drm_gem_close *a = (void *)p; NEED(*a);
-		if (!a->handle || a->handle >= VG_RES || res[a->handle].client != c) return -EINVAL;
+		if (!a->handle || a->handle >= VG_RES || res[a->handle].client != c || res[a->handle].closing)
+			return -EINVAL;
 		res_free(a->handle);
 		return 0;
 	}
@@ -198,22 +359,29 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		uint32_t id = 0;
 		if (a->num_in_syncobjs || a->num_out_syncobjs || (a->flags & VIRTGPU_EXECBUF_FENCE_FD_IN)) return -EOPNOTSUPP;
 		if (ptr_field(plen, a->command, a->size)) return -EINVAL;
-		if (clients[c] != 2) return -EINVAL;
+		if (clients[c].state != 2) return -EINVAL;
 		a->fence_fd = -1;
 		if (a->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
-			for (id = 1; id < VG_FENCES && fences[id].state; id++) ;
-			if (id == VG_FENCES) return -EMFILE;
+			id = fence_alloc_slot();
+			if (!id) return -EMFILE;
 		}
-		if (a->size) {
-			memcpy(cmdbuf, p + a->command, a->size);
-			if ((r = virgl_renderer_submit_cmd(cmdbuf, c, a->size / 4))) return vgerr(r);
+		if ((r = submit_cmd_aligned(c, p + a->command, a->size))) {
+			if (id) {
+				fences[id].next = fence_free_head;
+				fence_free_head = id;
+			}
+			return r;
 		}
 		if (id) {
 			fences[id] = (struct fence){ .client = c, .state = 1, .serial = ++fence_serial };
+			fence_link(c, id);
 			r = virgl_renderer_context_create_fence(c, 0, a->flags & VIRTGPU_EXECBUF_RING_IDX ? a->ring_idx : 0,
 			    FENCE_ID(id, fences[id].serial));
-			if (r) { fences[id] = (struct fence){ 0 }; return vgerr(r); }
-			a->fence_fd = id;	/* the fence's slot */
+			if (r) {
+				fence_unlink_and_free_slot(id);
+				return vgerr(r);
+			}
+			a->fence_fd = (int)id;	/* the fence's slot */
 		}
 		return 0;
 	}
@@ -222,69 +390,178 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 	}
 }
 
-static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outlen)
+/* Called with vg_mu HELD; returns with vg_mu HELD. Unlocks vg_mu across xnudrmd_pin and xnudrmd_ranges. */
+static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t rcap, uint32_t *outlen)
 {
 	uint32_t id = (uint32_t)h->arg0, nr = 0;
 	struct res *rs = id && id < VG_RES ? &res[id] : NULL;
 	size_t len = (h->arg1 + 4095) & ~(size_t)4095;
 	int r;
 
-	if (!rs || rs->client != c || !len) return -EINVAL;
+	if (!rs || rs->client != c || rs->closing || !len) return -EINVAL;
+	while (rs->mapping) {
+		pthread_cond_wait(&vg_cond, &vg_mu);
+		if (rs->client != c || rs->closing || (clients[c].state != 1 && clients[c].state != 2))
+			return -EINVAL;
+	}
 	if (!rs->va) {
 		void *va = NULL;
 		uint64_t maplen = 0;
 		if ((r = virgl_renderer_resource_map(id, &va, &maplen))) return vgerr(r);
+		rs->mapping = 1;
+		pthread_mutex_unlock(&vg_mu);
 		/* shared memory is pinned: unpinned, Linux could move or reclaim pages the hosted kernel has mapped */
 		r = xnudrmd_pin(va, maplen);
+		pthread_mutex_lock(&vg_mu);
+		rs->mapping = 0;
 		if (r && r != -EOPNOTSUPP) {	/* -EOPNOTSUPP: a device mapping, nothing to pin */
 			fprintf(stderr, "xnudrmd: resource %u: its %llu bytes could not be pinned (%d)\n", id, (unsigned long long)maplen, r);
 			virgl_renderer_resource_unmap(id);
+			pthread_cond_broadcast(&vg_cond);
 			return r;
 		}
 		rs->va = va;
 		rs->maplen = maplen;
 		rs->pinned = !r;
+		pthread_cond_broadcast(&vg_cond);
+		if (rs->closing || rs->client != c)
+			return -EINVAL;
 	}
 	if (len > ((rs->maplen + 4095) & ~(uint64_t)4095)) return -EINVAL;
-	if ((r = xnudrmd_ranges(rs->va, len, (struct xnudrm_range *)out, &nr))) return r;
+	void *va = rs->va;
+	int is_pinned = rs->pinned;
+	rs->map_refs++;
+	pthread_mutex_unlock(&vg_mu);
+	r = xnudrmd_ranges(va, len, (struct xnudrm_range *)out, rcap, is_pinned, &nr);
+	pthread_mutex_lock(&vg_mu);
+	rs->map_refs--;
+	if (rs->closing)
+		pthread_cond_broadcast(&vg_cond);
+	if (rs->closing || rs->client != c) return -EINVAL;
+	if (r) return r;
 	h->arg0 = id;	/* the map's id */
 	*outlen = nr * sizeof(struct xnudrm_range);
 	if (verbose) fprintf(stderr, "map: resource %u, %zu bytes, %u ranges, first pa %#llx\n", id, len, nr, (unsigned long long)((struct xnudrm_range *)out)->pa);
 	return 0;
 }
 
+static inline void cpu_relax(void)
+{
+#if defined(__aarch64__)
+	__asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__)
+	__builtin_ia32_pause();
+#else
+	sched_yield();
+#endif
+}
+
 static uint64_t now_ns(void)
 {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec * 1000000000ull + t.tv_nsec;
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
-/* No fence descriptor without the renderer's fence thread: poll. */
-static int fence_wait(uint32_t c, struct fence *f, uint64_t ns)
+/*
+ * Event-driven fence wait using per-context virgl_renderer_context_get_poll_fd() (VIRGL_RENDERER_THREAD_SYNC)
+ * with leader/follower coordination when multiple threads wait on the same context; falls back to adaptive
+ * spin-then-sleep if poll_fd is unavailable. Called with vg_mu HELD; returns with vg_mu HELD. Unlocks vg_mu
+ * while waiting so other clients (such as WindowServer) are never blocked.
+ */
+static int fence_wait(uint32_t c, uint32_t fid, uint64_t ns)
 {
-	/* at most 50 ms per host call, by the clock: a usleep(100) takes half as long again */
-	uint64_t end = now_ns() + (ns > 50000000 ? 50000000 : ns);
+	uint64_t cap_ns = ns > 50000000ULL ? 50000000ULL : ns;	/* at most 50 ms per host call */
+	uint64_t serial = fences[fid].serial;
+	uint64_t start_ns, deadline_ns;
 
+	if (fences[fid].state == 2) return 0;
+	virgl_renderer_context_poll(c);
+	if (fences[fid].state == 2) return 0;
+	if (cap_ns == 0) return -XNUDRM_ETIME;
+
+	start_ns = now_ns();
+	deadline_ns = start_ns + cap_ns;
 	for (;;) {
-		virgl_renderer_context_poll(c);
-		if (f->state == 2) return 0;
-		if (now_ns() >= end) return -XNUDRM_ETIME;
-		usleep(100);
+		uint64_t now = now_ns();
+		if (now >= deadline_ns) return -XNUDRM_ETIME;
+		uint64_t rem_ns = deadline_ns - now;
+
+		if (clients[c].poll_fd >= 0) {
+			if (!clients[c].polling) {
+				int pfd = clients[c].poll_fd;
+				clients[c].polling = 1;
+				clients[c].poll_refs++;
+				pthread_mutex_unlock(&vg_mu);
+
+				struct pollfd pf = { .fd = pfd, .events = POLLIN };
+				struct timespec ts = {
+					.tv_sec = (time_t)(rem_ns / 1000000000ULL),
+					.tv_nsec = (long)(rem_ns % 1000000000ULL),
+				};
+				ppoll(&pf, 1, &ts, NULL);
+
+				pthread_mutex_lock(&vg_mu);
+				clients[c].polling = 0;
+				clients[c].poll_refs--;
+				if (clients[c].state == 2)
+					virgl_renderer_context_poll(c);
+				pthread_cond_broadcast(&vg_cond);
+			} else {
+				struct timespec abs_ts;
+				if (vg_cond_monotonic) {
+					abs_ts.tv_sec = (time_t)(deadline_ns / 1000000000ULL);
+					abs_ts.tv_nsec = (long)(deadline_ns % 1000000000ULL);
+				} else {
+					clock_gettime(CLOCK_REALTIME, &abs_ts);
+					uint64_t rt = (uint64_t)abs_ts.tv_sec * 1000000000ULL +
+					    (uint64_t)abs_ts.tv_nsec + rem_ns;
+					abs_ts.tv_sec = (time_t)(rt / 1000000000ULL);
+					abs_ts.tv_nsec = (long)(rt % 1000000000ULL);
+				}
+				pthread_cond_timedwait(&vg_cond, &vg_mu, &abs_ts);
+			}
+		} else {
+			uint64_t elapsed = now - start_ns;
+			pthread_mutex_unlock(&vg_mu);
+			if (elapsed < 50000ULL) {
+				cpu_relax();
+			} else {
+				uint64_t rem_us = rem_ns / 1000ULL;
+				if (rem_us == 0) {
+					cpu_relax();
+				} else {
+					unsigned int sleep_us = elapsed < 200000ULL ? 10U : elapsed < 1000000ULL ? 50U : 100U;
+					if (sleep_us > rem_us) sleep_us = (unsigned int)rem_us;
+					usleep(sleep_us);
+				}
+			}
+			pthread_mutex_lock(&vg_mu);
+			if (clients[c].state == 2)
+				virgl_renderer_context_poll(c);
+		}
+
+		if ((clients[c].state != 1 && clients[c].state != 2) || fences[fid].client != c ||
+		    fences[fid].serial != serial || !fences[fid].state)
+			return -EINVAL;
+		if (fences[fid].state == 2) return 0;
 	}
 }
 
-void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_hdr *rh, uint8_t *rpayload, uint32_t *rlen)
+void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_hdr *rh,
+    uint8_t *rpayload, uint32_t rcap, uint32_t *rlen)
 {
 	uint32_t c = h->client;
-	int st = 0, open = c && c < VG_CLIENTS && clients[c];
+	int st = 0, open;
 
+	pthread_mutex_lock(&vg_mu);
+	open = c && c < VG_CLIENTS && (clients[c].state == 1 || clients[c].state == 2);
 	switch (h->op) {
 	case XNUDRM_OPEN:
 		if (h->arg0 != XNUDRM_VERSION) { st = -EPROTO; break; }
-		for (c = 1; c < VG_CLIENTS && clients[c]; c++) ;
+		for (c = 1; c < VG_CLIENTS && clients[c].state; c++) ;
 		if (c == VG_CLIENTS) { st = -EMFILE; break; }
-		clients[c] = 1;
+		clients[c] = (struct vg_client){ .state = 1, .poll_fd = -1 };
 		rh->client = c;
 		if (verbose) fprintf(stderr, "open: client %u\n", c);
 		break;
@@ -295,28 +572,31 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		break;
 	case XNUDRM_IOCTL:
 		if (!open) { st = -EBADF; break; }
-		memcpy(rpayload, payload, h->payload_len);
+		if (rpayload != payload && h->payload_len) memcpy(rpayload, payload, h->payload_len);
 		st = do_ioctl(c, (uint32_t)h->arg0, rpayload, h->payload_len);
 		*rlen = h->payload_len;
 		if (verbose > 1) fprintf(stderr, "ioctl %#x: %d\n", (unsigned)h->arg0, st);
 		break;
 	case XNUDRM_MAP:
 		if (!open) { st = -EBADF; break; }
-		st = do_map(c, rh, rpayload, rlen);
+		st = do_map(c, rh, rpayload, rcap, rlen);
 		break;
 	case XNUDRM_UNMAP:	/* the mapping stays until its resource goes (GEM_CLOSE) */
-		if (!open || !h->arg0 || h->arg0 >= VG_RES || res[h->arg0].client != c || !res[h->arg0].va) st = -EINVAL;
+		if (!open || !h->arg0 || h->arg0 >= VG_RES || res[h->arg0].client != c || !res[h->arg0].va || res[h->arg0].closing)
+			st = -EINVAL;
 		break;
 	case XNUDRM_FENCE_WAIT:
 	case XNUDRM_FENCE_CLOSE: {
-		struct fence *f = h->arg0 && h->arg0 < VG_FENCES ? &fences[h->arg0] : NULL;
+		uint32_t fid = (uint32_t)h->arg0;
+		struct fence *f = fid && fid < VG_FENCES ? &fences[fid] : NULL;
 		if (!open || !f || !f->state || f->client != c) { st = -EINVAL; break; }
-		if (h->op == XNUDRM_FENCE_CLOSE) *f = (struct fence){ 0 };
-		else st = fence_wait(c, f, h->arg1);
+		if (h->op == XNUDRM_FENCE_CLOSE) fence_unlink_and_free_slot(fid);
+		else st = fence_wait(c, fid, h->arg1);
 		break;
 	}
 	default:
 		st = -ENOSYS;
 	}
 	rh->status = st;
+	pthread_mutex_unlock(&vg_mu);
 }
