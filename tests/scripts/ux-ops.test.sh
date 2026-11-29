@@ -86,8 +86,27 @@ check 'xnu-tune-host.sh thermal backoff sets hc_poll_us=0 and restores jetson_cl
 check 'xnu-tune-host.sh reports cpu_gov and jetson_clocks state' \
   grep -q 'cpu_gov=performance jetson_clocks=backed_off' "$T/tune.out"
 
-# ---- 4. macos-dev-tune.sh --dry-run, --audio-fix, and idempotent --dev
-stub defaults < /dev/null
+# ---- 4. macos-dev-tune.sh --dry-run, --srgb, --audio-fix, --status, --revert, and idempotent --dev
+stub defaults <<'EOF'
+case "$*" in
+  "-currentHost write -g com.apple.ColorSync.Devices -dict-add "*)
+    shift 5
+    printf '{\n    "%s" = {\n        CustomProfiles = {\n            1 = "%s";\n        };\n    };\n}\n' \
+      "$1" "$(printf '%s' "$2" | sed -n 's|.*<string>\(.*\)</string>.*|\1|p')" > "$T/colorsync.plist"
+    ;;
+  "-currentHost read -g com.apple.ColorSync.Devices")
+    if [ -f "$T/colorsync.plist" ]; then
+      cat "$T/colorsync.plist"
+    else
+      exit 1
+    fi
+    ;;
+  "-currentHost delete -g com.apple.ColorSync.Devices")
+    rm -f "$T/colorsync.plist"
+    ;;
+esac
+exit 0
+EOF
 stub mdutil < /dev/null
 stub launchctl < /dev/null
 stub sysctl <<'EOF'
@@ -95,11 +114,62 @@ if [ "$*" = "-n kern.bootargs" ]; then echo "amfi_get_out_of_my_way=1 bt-transpo
 EOF
 /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --all --ssh --dry-run > "$T/macos-dry.out" 2>&1; s=$?
 check 'macos-dev-tune.sh --dry-run --apply --all --ssh succeeds cleanly' \
-  eval '[ "$s" = 0 ] && grep -q "reduceTransparency" "$T/macos-dry.out" && grep -q "mdutil" "$T/macos-dry.out" && grep -q "sshd" "$T/macos-dry.out"'
+  eval '[ "$s" = 0 ] && grep -q "reduceTransparency" "$T/macos-dry.out" && grep -q "display-srgb.sh srgb" "$T/macos-dry.out" && grep -q "mdutil" "$T/macos-dry.out" && grep -q "sshd" "$T/macos-dry.out"'
 check '... never disables com.apple.bluetoothd in telemetry (avoids BTAudioHALPlugin/launchd spin)' \
   not grep -q 'launchctl disable system/com.apple.bluetoothd' "$T/macos-dry.out"
 check '... re-enables com.apple.bluetoothd in --audio-fix when bt-transport-override=10 is set' \
   grep -q 'launchctl enable system/com.apple.bluetoothd' "$T/macos-dry.out"
+
+# display-srgb.sh syntax, apply/status/reset, root-to-desktop-user targeting, and macos-dev-tune --srgb
+sh -n "$T/repo/tools/hosted/display-srgb.sh"
+check 'display-srgb.sh passes POSIX sh -n syntax check' [ $? = 0 ]
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st0.out" 2>&1
+check 'macos-dev-tune.sh --status reports unset ColorSync sRGB profile before apply' \
+  grep -q 'colorSyncSRGB:.*default (unset for Device.mntr.44726F69-6456-4D00-0000-000000000001)' "$T/macos-st0.out"
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --srgb > "$T/macos-srgb.out" 2>&1; s=$?
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st1.out" 2>&1
+check 'macos-dev-tune.sh --apply --srgb binds XnuDisplay to sRGB Profile.icc and shows up in --status' \
+  eval '[ "$s" = 0 ] && grep -q "srgb (Device.mntr.44726F69-6456-4D00-0000-000000000001 -> /System/Library/ColorSync/Profiles/sRGB Profile.icc)" "$T/macos-st1.out"'
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --revert --srgb > "$T/macos-srgb-rev.out" 2>&1; s=$?
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st2.out" 2>&1
+check 'macos-dev-tune.sh --revert --srgb clears ColorSync profile binding' \
+  eval '[ "$s" = 0 ] && grep -q "default (unset for Device.mntr.44726F69-6456-4D00-0000-000000000001)" "$T/macos-st2.out"'
+
+# Standalone macos-dev-tune.sh fallback (when tools/hosted/display-srgb.sh is absent)
+SRGB_SCRIPT="$T/nonexistent-display-srgb.sh" /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --srgb > "$T/macos-srgb-fb.out" 2>&1; s=$?
+SRGB_SCRIPT="$T/nonexistent-display-srgb.sh" /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st3.out" 2>&1
+check 'macos-dev-tune.sh --srgb works standalone when display-srgb.sh is not beside it' \
+  eval '[ "$s" = 0 ] && grep -q "srgb (Device.mntr.44726F69-6456-4D00-0000-000000000001 -> /System/Library/ColorSync/Profiles/sRGB Profile.icc)" "$T/macos-st3.out"'
+
+# display-srgb.sh direct root invocation resolves logged-in desktop user via SUDO_USER and /dev/console
+mkdir -p "$T/rootbin"
+stub id "$T/rootbin" <<'EOF'
+if [ "${1:-}" = "-u" ] && [ "${2:-}" = "xnu" ]; then echo 501; else echo 0; fi
+EOF
+stub stat "$T/rootbin" <<'EOF'
+if [ "${1:-}" = "-f" ] && [ "${2:-}" = "%Su" ]; then echo xnu; else /usr/bin/stat "$@"; fi
+EOF
+stub sudo "$T/rootbin" <<'EOF'
+while [ $# -gt 0 ]; do case $1 in -u) shift 2;; -H|-n|-E|-k) shift;; *=*) export "$1"; shift;; *) break;; esac; done
+exec "$@"
+EOF
+stub launchctl "$T/rootbin" <<'EOF'
+if [ "${1:-}" = "print" ] && [ "${2:-}" = "gui/501" ]; then exit 0; fi
+if [ "${1:-}" = "asuser" ]; then shift 2; exec "$@"; fi
+exit 0
+EOF
+PATH="$T/rootbin:$PATH" SUDO_USER=xnu sh "$T/repo/tools/hosted/display-srgb.sh" srgb > "$T/srgb-root-sudo.out" 2>&1; s=$?
+check 'display-srgb.sh run as root under SUDO_USER targets desktop user via launchctl asuser + sudo -u -H' \
+  eval '[ "$s" = 0 ] && grep -q "(user: xnu)" "$T/srgb-root-sudo.out" && called "^launchctl asuser 501 sudo -u xnu -H defaults -currentHost write -g com.apple.ColorSync.Devices"'
+PATH="$T/rootbin:$PATH" env -u SUDO_USER sh "$T/repo/tools/hosted/display-srgb.sh" reset > "$T/srgb-root-cons.out" 2>&1; s=$?
+check 'display-srgb.sh run as root from serial console resolves /dev/console owner (xnu)' \
+  eval '[ "$s" = 0 ] && grep -q "(user: xnu)" "$T/srgb-root-cons.out" && called "^launchctl asuser 501 sudo -u xnu -H defaults -currentHost delete -g com.apple.ColorSync.Devices"'
+sh "$T/repo/tools/hosted/display-srgb.sh" invalid-arg > "$T/srgb-bad.out" 2>&1; s=$?
+check 'display-srgb.sh rejects unknown action with exit 2' [ "$s" = 2 ]
+
 /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --dev > "$T/macos-dev.out" 2>&1
 /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --dev >> "$T/macos-dev.out" 2>&1
 check 'macos-dev-tune.sh --apply --dev updates ~/.zprofile idempotently' \

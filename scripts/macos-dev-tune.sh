@@ -7,6 +7,7 @@ set -euo pipefail
 DRY_RUN=0
 ACTION=""
 DO_UI=0
+DO_SRGB=0
 DO_SPOTLIGHT=0
 DO_TELEMETRY=0
 DO_AUDIO_FIX=0
@@ -14,20 +15,25 @@ DO_SSH=0
 DO_DEV=0
 AI_ENDPOINT="${AI_ENDPOINT:-http://192.168.77.1:11434}"
 SHARE_URL="${SHARE_URL:-http://192.168.77.1:8088}"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SRGB_SCRIPT="${SRGB_SCRIPT:-$SCRIPT_DIR/../tools/hosted/display-srgb.sh}"
+SRGB_DEV="${XNU_DISPLAY_DEV:-Device.mntr.44726F69-6456-4D00-0000-000000000001}"
+SRGB_PROFILE="/System/Library/ColorSync/Profiles/sRGB Profile.icc"
 
 usage() {
   cat <<'EOF'
 Usage: macos-dev-tune.sh <MODE> [OPTIONS]
 
 Modes:
-  --status       Inspect current macOS UI, Spotlight, SSH, audio/BT, and dev QoL settings
+  --status       Inspect current macOS UI, display sRGB, Spotlight, SSH, audio/BT, and dev QoL settings
   --apply        Apply selected tuning categories (defaults to --all if none specified)
-  --revert       Revert UI, Spotlight, and key-repeat tuning back to macOS defaults
+  --revert       Revert UI, display sRGB, Spotlight, and key-repeat tuning back to macOS defaults
   -h, --help     Show this help
 
 Categories (for --apply / --revert):
-  --all          Enable --ui, --spotlight, --telemetry, --audio-fix, and --dev
+  --all          Enable --ui, --srgb, --spotlight, --telemetry, --audio-fix, and --dev
   --ui           Reduce Transparency/Motion, disable window animations, improve Finder UX
+  --srgb         Bind hosted XnuDisplay to sRGB Profile.icc (cuts WindowServer CPU on sRGB surfaces)
   --spotlight    Disable Spotlight indexing on virtual disks to prevent mds_stores I/O storms
   --telemetry    Disable crash reporter dialogs and noisy telemetry/unsupported LaunchDaemons
   --audio-fix    Re-enable com.apple.bluetoothd (with bt-transport-override=10) so coreaudiod's
@@ -45,8 +51,9 @@ while [ $# -gt 0 ]; do
     --status) ACTION=status ;;
     --apply) ACTION=apply ;;
     --revert) ACTION=revert ;;
-    --all) DO_UI=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_AUDIO_FIX=1; DO_DEV=1 ;;
+    --all) DO_UI=1; DO_SRGB=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_AUDIO_FIX=1; DO_DEV=1 ;;
     --ui) DO_UI=1 ;;
+    --srgb) DO_SRGB=1 ;;
     --spotlight) DO_SPOTLIGHT=1 ;;
     --telemetry) DO_TELEMETRY=1 ;;
     --audio-fix) DO_AUDIO_FIX=1 ;;
@@ -60,8 +67,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$ACTION" ] || { usage >&2; exit 2; }
-if [ "$ACTION" != status ] && [ $((DO_UI + DO_SPOTLIGHT + DO_TELEMETRY + DO_AUDIO_FIX + DO_SSH + DO_DEV)) -eq 0 ]; then
-  DO_UI=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_AUDIO_FIX=1; DO_DEV=1
+if [ "$ACTION" != status ] && [ $((DO_UI + DO_SRGB + DO_SPOTLIGHT + DO_TELEMETRY + DO_AUDIO_FIX + DO_SSH + DO_DEV)) -eq 0 ]; then
+  DO_UI=1; DO_SRGB=1; DO_SPOTLIGHT=1; DO_TELEMETRY=1; DO_AUDIO_FIX=1; DO_DEV=1
 fi
 
 run_cmd() {
@@ -88,6 +95,74 @@ read_default() {
   defaults read "$1" "$2" 2>/dev/null || echo "unset"
 }
 
+resolve_desktop_user() {
+  if [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "root" ]; then
+    printf '%s\n' "$TARGET_USER"
+    return 0
+  fi
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    printf '%s\n' "$SUDO_USER"
+    return 0
+  fi
+  if [ -e /dev/console ]; then
+    local cu
+    cu=$(stat -f %Su /dev/console 2>/dev/null || true)
+    case "$cu" in
+      ""|root|loginwindow|_windowserver) ;;
+      *) printf '%s\n' "$cu"; return 0 ;;
+    esac
+  fi
+  local alu
+  alu=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)
+  case "$alu" in
+    ""|root|loginwindow|_windowserver) ;;
+    *) printf '%s\n' "$alu"; return 0 ;;
+  esac
+  return 1
+}
+
+run_user_defaults() {
+  local mode="$1"; shift
+  local runner=run_cmd
+  [ "$mode" = direct ] && runner=
+  if [ "$(id -u)" = 0 ]; then
+    local u uid
+    u=$(resolve_desktop_user || true)
+    if [ -n "$u" ]; then
+      uid=$(id -u "$u" 2>/dev/null || true)
+      if [ -n "$uid" ] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$uid" >/dev/null 2>&1; then
+        $runner launchctl asuser "$uid" sudo -u "$u" -H defaults "$@"
+      else
+        $runner sudo -u "$u" -H defaults "$@"
+      fi
+      return $?
+    fi
+  fi
+  $runner defaults "$@"
+}
+
+read_srgb_status() {
+  if [ -f "$SRGB_SCRIPT" ]; then
+    sh "$SRGB_SCRIPT" status 2>/dev/null || echo "unset"
+    return 0
+  fi
+  local out block
+  out=$(run_user_defaults direct -currentHost read -g com.apple.ColorSync.Devices 2>/dev/null || true)
+  block=$(printf '%s\n' "$out" | awk -v dev="$SRGB_DEV" '
+    !in_dev && index($0, dev) { in_dev=1; print; next }
+    in_dev && /Device\./ { exit }
+    in_dev { print }
+  ')
+  if [ -z "$block" ]; then
+    echo "default (unset for $SRGB_DEV)"
+  else
+    case "$block" in
+      *"$SRGB_PROFILE"*) echo "srgb ($SRGB_DEV -> $SRGB_PROFILE)" ;;
+      *) echo "custom ($SRGB_DEV)" ;;
+    esac
+  fi
+}
+
 cmd_status() {
   echo "=== macos-dev-tune status ==="
   echo "ui:"
@@ -96,6 +171,8 @@ cmd_status() {
   echo "  NSAutomaticWindowAnims: $(read_default NSGlobalDomain NSAutomaticWindowAnimationsEnabled)"
   echo "  ApplePressAndHold:      $(read_default NSGlobalDomain ApplePressAndHoldEnabled)"
   echo "  KeyRepeat:              $(read_default NSGlobalDomain KeyRepeat)"
+  echo "display:"
+  echo "  colorSyncSRGB:          $(read_srgb_status)"
   echo "spotlight:"
   if command -v mdutil >/dev/null 2>&1; then
     mdutil -s / 2>/dev/null | sed 's/^/  /' || echo "  (unavailable)"
@@ -156,6 +233,25 @@ revert_ui() {
   run_cmd defaults delete com.apple.dock launchanim 2>/dev/null || true
   run_cmd defaults delete com.apple.finder DisableAllAnimations 2>/dev/null || true
   echo "ui: reverted to macOS defaults"
+}
+
+apply_srgb() {
+  if [ -f "$SRGB_SCRIPT" ]; then
+    run_cmd sh "$SRGB_SCRIPT" srgb
+  else
+    run_user_defaults cmd -currentHost write -g com.apple.ColorSync.Devices -dict-add "$SRGB_DEV" \
+      "<dict><key>CustomProfiles</key><dict><key>1</key><string>${SRGB_PROFILE}</string></dict></dict>"
+    echo "srgb: bound $SRGB_DEV to $SRGB_PROFILE (takes effect on next login/restart)"
+  fi
+}
+
+revert_srgb() {
+  if [ -f "$SRGB_SCRIPT" ]; then
+    run_cmd sh "$SRGB_SCRIPT" reset
+  else
+    run_user_defaults cmd -currentHost delete -g com.apple.ColorSync.Devices 2>/dev/null || true
+    echo "srgb: cleared custom ColorSync device profiles (takes effect on next login/restart)"
+  fi
 }
 
 apply_spotlight() {
@@ -276,16 +372,18 @@ case "$ACTION" in
     cmd_status
     ;;
   apply)
-    [ "$DO_UI" = 1 ] && apply_ui
-    [ "$DO_SPOTLIGHT" = 1 ] && apply_spotlight
-    [ "$DO_TELEMETRY" = 1 ] && apply_telemetry
-    [ "$DO_AUDIO_FIX" = 1 ] && apply_audio_fix
-    [ "$DO_SSH" = 1 ] && apply_ssh
-    [ "$DO_DEV" = 1 ] && apply_dev
+    if [ "$DO_UI" = 1 ]; then apply_ui; fi
+    if [ "$DO_SRGB" = 1 ]; then apply_srgb; fi
+    if [ "$DO_SPOTLIGHT" = 1 ]; then apply_spotlight; fi
+    if [ "$DO_TELEMETRY" = 1 ]; then apply_telemetry; fi
+    if [ "$DO_AUDIO_FIX" = 1 ]; then apply_audio_fix; fi
+    if [ "$DO_SSH" = 1 ]; then apply_ssh; fi
+    if [ "$DO_DEV" = 1 ]; then apply_dev; fi
     ;;
   revert)
-    [ "$DO_UI" = 1 ] && revert_ui
-    [ "$DO_SPOTLIGHT" = 1 ] && revert_spotlight
-    [ "$DO_DEV" = 1 ] && revert_dev
+    if [ "$DO_UI" = 1 ]; then revert_ui; fi
+    if [ "$DO_SRGB" = 1 ]; then revert_srgb; fi
+    if [ "$DO_SPOTLIGHT" = 1 ]; then revert_spotlight; fi
+    if [ "$DO_DEV" = 1 ]; then revert_dev; fi
     ;;
 esac
