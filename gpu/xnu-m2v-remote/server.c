@@ -3,7 +3,7 @@
 // library, on this machine's Vulkan driver. A process for each connection (each is one Metal device of one process on
 // the other machine).
 //
-// usage: xm2v-server [ADDRESS:]PORT LOADER ICD_JSON [CACHE_DIR]
+// usage: xm2v-server [ADDRESS:]PORT|unix:PATH LOADER ICD_JSON [CACHE_DIR]
 //
 // It listens on 127.0.0.1 unless told an address: whoever can connect draws on this machine's GPU and reads what the
 // others' frames hold, and nothing on the way is encrypted. For a network where every machine is trusted.
@@ -21,8 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -121,12 +121,13 @@ static void changed_pages(uint64_t id, struct sbuf *b, uint8_t **out, size_t *n,
     }
 }
 // The answer to a wait or a status: status, the error's text, the changed buffers.
-static void answer_status(uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, struct sbuf **bufs, uint64_t nb) {
+// A status of one that is not done brings no buffers: the answer that says it is done will.
+static void answer_status(uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, struct sbuf **bufs, uint64_t nb, bool waited) {
     uint64_t head[2 + 32] = { xm2v_command_buffer_status(cb), 0 };
     if (head[0] == 5) { char *e = (char *)(head + 2); size_t l = xm2v_command_buffer_error(cb, e, 250); head[1] = l < 249 ? l : 249; }
     uint8_t *out = 0; size_t n = 0, cap = 0;
     pthread_mutex_lock(&buf_mu);
-    for (uint64_t i = 0; i < nb; i++) { if (!bufs[i]->released) changed_pages(ids[i], bufs[i], &out, &n, &cap); sbuf_unref(bufs[i]); }
+    for (uint64_t i = 0; i < nb; i++) { if (!bufs[i]->released && (waited || head[0] >= 4)) changed_pages(ids[i], bufs[i], &out, &n, &cap); sbuf_unref(bufs[i]); }
     pthread_mutex_unlock(&buf_mu);
     answer2(req, head, 16 + ((head[1] + 7) & ~7ull), out, n);
     free(out);
@@ -134,7 +135,7 @@ static void answer_status(uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, st
 struct wait_job { uint64_t req, timeout, nb, *ids; struct sbuf **bufs; Xm2vCommandBuffer *cb; const Xm2vSharedEvent *ev; uint64_t value; };
 static void *wait_thread(void *p) {
     struct wait_job *j = p;
-    if (j->cb) { xm2v_command_buffer_wait_until_completed(j->cb, j->timeout); answer_status(j->req, j->cb, j->ids, j->bufs, j->nb); }
+    if (j->cb) { xm2v_command_buffer_wait_until_completed(j->cb, j->timeout); answer_status(j->req, j->cb, j->ids, j->bufs, j->nb, true); }
     else sv_answer_u64(j->req, xm2v_shared_event_wait_until(j->ev, j->value, j->timeout));
     free(j->ids); free(j->bufs); free(j);
     return 0;
@@ -221,28 +222,32 @@ static void serve(void) {
             if (((s->opts >> 4) & 15) == 1) xm2v_buffer_did_modify_range(s->buf, off, len);
             break; }
 
-        case OP_xm2v_texture_replace_region: {
-            uint64_t *a = sv_blob(&m, 88); void *t = sv_obj(a[0]);
-            uint64_t n = a[10] ? a[10] * (a[6] ? a[6] : 1) : a[9] * (a[5] ? a[5] : 1) * (a[6] ? a[6] : 1);
-            if (sv_bad || !t || sv_left(m) < n) { sv_null(h.op, 0); break; }
-            if (!xm2v_texture_replace_region(t, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], m, a[9], a[10])) sv_fail(h.op);
+        case OP_xm2v_texture_replace_region: {	// the region's rows packed (struct xr_lay), laid out for the bridge here
+            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); struct xr_lay L;
+            if (!t || !xr_layout(&L, a[9], a[10], a[5], a[6], a[11], a[12]) || sv_left(m) < L.packed) { sv_null(h.op, 0); break; }
+            uint8_t *mem = L.mem == L.packed && xr_lay_dense(&L) ? m : calloc(1, L.mem + 8);
+            if (!mem) { sv_null(h.op, 0); break; }
+            if (mem != m) xr_lay_unpack(&L, mem, m);
+            if (!xm2v_texture_replace_region(t, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], mem, a[9], a[10])) sv_fail(h.op);
+            if (mem != m) free(mem);
             break; }
         case OP_xm2v_texture_get_bytes: {
-            uint64_t *a = sv_blob(&m, 88); void *t = sv_bad ? 0 : sv_obj(a[0]);
-            uint64_t n = a[2] ? a[2] * (a[8] ? a[8] : 1) : a[1] * (a[7] ? a[7] : 1) * (a[8] ? a[8] : 1), ok = 0;
-            uint8_t *px = t && n < (1ull << 31) ? malloc(n + 8) : 0;
+            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); uint64_t ok = 0; struct xr_lay L;
+            uint8_t *px = t && xr_layout(&L, a[1], a[2], a[7], a[8], a[11], a[12]) ? malloc(L.mem + 8) : 0;
             if (px) ok = xm2v_texture_get_bytes(t, px, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
             if (!ok) sv_fail(h.op);
-            answer2(h.req, &ok, 8, px, ok ? n : 0); free(px); break; }
+            else if (L.rowlen) xr_lay_pack(&L, px, px);
+            answer2(h.req, &ok, 8, px, ok ? L.packed : 0); free(px); break; }
 
         case OP_GET_BYTES_CHANGED: {	// the texture's bytes where they are not what the client says it has
-            uint64_t *a = sv_blob(&m, 88); void *t = sv_bad ? 0 : sv_obj(a[0]);
-            uint64_t n = a[2] ? a[2] * (a[8] ? a[8] : 1) : a[1] * (a[7] ? a[7] : 1) * (a[8] ? a[8] : 1), ok = 0, np = (n + XR_PAGE - 1) / XR_PAGE;
+            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); uint64_t ok = 0; struct xr_lay L;
             static uint8_t *px, *out; static uint64_t cap;
-            if (!t || !n || n > (1ull << 31) || sv_left(m) < np * 8) { sv_null(h.op, 0); sv_answer(h.req, &ok, 8); break; }
-            if (n > cap) { free(px); free(out); cap = n; px = malloc(n + 8); out = malloc(n + np * 24 + 64); }
+            if (!t || !xr_layout(&L, a[1], a[2], a[7], a[8], a[11], a[12]) || !L.packed || sv_left(m) < (L.packed + XR_PAGE - 1) / XR_PAGE * 8) { sv_null(h.op, 0); sv_answer(h.req, &ok, 8); break; }
+            uint64_t n = L.packed, np = (n + XR_PAGE - 1) / XR_PAGE;
+            if (L.mem > cap) { free(px); free(out); cap = L.mem; px = malloc(cap + 8); out = malloc(cap + (cap / XR_PAGE + 1) * 24 + 64); }
             if (px && out) ok = xm2v_texture_get_bytes(t, px, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
             if (!ok) { sv_fail(h.op); sv_answer(h.req, &ok, 8); break; }
+            if (L.rowlen) xr_lay_pack(&L, px, px);
             uint64_t on = 0, run = ~0ull; const uint64_t *have = (const uint64_t *)m;
             for (uint64_t i = 0; i <= np; i++) {
                 uint64_t l = i < np ? (n - i * XR_PAGE < XR_PAGE ? n - i * XR_PAGE : XR_PAGE) : 0;
@@ -298,10 +303,10 @@ static void serve(void) {
         case OP_xm2v_argument_encoder_set_compute_pipeline: case OP_xm2v_argument_encoder_set_render_pipeline: {
             uint64_t eid = sv_u64(&m), a = sv_u64(&m), b = sv_u64(&m), c = sv_u64(&m), ok = 0; void *e = sv_obj(eid), *o = sv_obj(a);
             uint8_t *out = 0; size_t n = 0;
-            if (e && o && !sv_bad) {
+            if (e && (o || !a) && !sv_bad) {	// (a null handle unbinds, as the bridge takes it)
                 uint64_t el = xm2v_argument_encoder_encoded_length(e);
-                if (h.op == OP_xm2v_argument_encoder_set_argument_buffer) { sargs[eid].buf_id = a; sargs[eid].base = b; }
-                if (h.op == OP_xm2v_argument_encoder_set_argument_buffer_array_element) { sargs[eid].buf_id = a; sargs[eid].base = b + c * el; }
+                if (h.op == OP_xm2v_argument_encoder_set_argument_buffer && o) { sargs[eid].buf_id = a; sargs[eid].base = b; }
+                if (h.op == OP_xm2v_argument_encoder_set_argument_buffer_array_element && o) { sargs[eid].buf_id = a; sargs[eid].base = b + c * el; }
                 struct sbuf *s = sargs[eid].buf_id < nobj ? sbufs[sargs[eid].buf_id] : 0; uint64_t base = sargs[eid].base;
                 bool span = s && s->mem && base + el <= s->len;
                 uint8_t *before = span ? malloc(el + 1) : 0;
@@ -339,7 +344,15 @@ static void serve(void) {
         case OP_xm2v_command_buffer_new: { uint64_t nid = sv_u64(&m); void *q = sv_obj(sv_u64(&m)); void *o = q && !sv_bad ? xm2v_command_buffer_new(q) : 0; sv_set(nid, o); if (!o) sv_fail(h.op); break; }
         case OP_xm2v_command_buffer_release: { uint64_t id = sv_u64(&m); void *o = sv_obj(id); if (o) xm2v_command_buffer_release(o); sv_set(id, 0); break; }
         case OP_xm2v_command_buffer_commit: { void *o = sv_obj(sv_u64(&m)); if (!o) sv_null(h.op, 0); else if (!xm2v_command_buffer_commit(o)) sv_fail(h.op); break; }
-        case OP_xm2v_command_buffer_status: { void *o = sv_obj(sv_u64(&m)); if (o) answer_status(h.req, o, 0, 0, 0); else { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); } break; }
+        case OP_xm2v_command_buffer_status: {
+            void *o = sv_obj(sv_u64(&m)); uint64_t n = sv_count(&m, 8), nb = 0;
+            if (!o || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); break; }
+            uint64_t *ids = malloc((n + 1) * 8); struct sbuf **bufs = malloc((n + 1) * sizeof *bufs);
+            pthread_mutex_lock(&buf_mu);
+            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *b = id < nobj ? sbufs[id] : 0; if (b && b->mem) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
+            pthread_mutex_unlock(&buf_mu);
+            answer_status(h.req, o, ids, bufs, nb, false);
+            free(ids); free(bufs); break; }
         case OP_xm2v_command_buffer_wait_until_completed: {
             struct wait_job *j = calloc(1, sizeof *j);
             j->req = h.req; j->cb = sv_obj(sv_u64(&m)); j->timeout = sv_u64(&m); uint64_t n = sv_count(&m, 8);

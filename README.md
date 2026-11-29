@@ -1,44 +1,72 @@
-# xnulinux
+# xnulinux-jetson
 
-Run macOS userspace on Linux by loading the macOS kernel into it.
+NVIDIA Jetson AGX Orin (64GB) & Jetson AGX Thor (128GB) edition of
+[AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux) — running macOS 27 userspace natively on stock arm64
+L4T/Tegra Linux by loading XNU as a kernel module (`xnu.ko`) alongside `fki.ko` with no hypervisor between them.
 
-xnulinux builds XNU, the open-source kernel of macOS, from Apple's published sources and runs it as a loadable kernel
-module (`xnu.ko`) inside an unmodified arm64 Linux kernel. The hosted XNU drives the CPU and MMU directly, so macOS
-processes run natively next to Linux processes on the same CPUs, with no hypervisor between them. Linux lends XNU its
-memory, timers, files, network and GPU through a small interface module (`fki.ko`).
+> **Branches & Upstream Sync**
+> - **`main`**: Tracks [`upstream/main`](https://github.com/AFK-surf/xnulinux) (`449d055`) with all Jetson bring-up,
+>   sparse memory/balloon, I/O/GPU performance, and hosted desktop improvements organized into clean per-feature commits.
+> - **`dev`**: Active development / hardware integration branch (`jetson` legacy integration history).
+> - **Upstream contributions**: Split into standalone Draft PRs `#114`–`#134` with hardware benchmarks & review overview
+>   in [AFK-surf/xnulinux#135](https://github.com/AFK-surf/xnulinux/issues/135) and detailed bring-up logs in
+>   [`docs/jetson-orin-64g-xnulinux-worklog.md`](docs/jetson-orin-64g-xnulinux-worklog.md).
 
-With a stock Ubuntu kernel, `insmod xnu.ko` boots a macOS 27 system disk made by Apple's own installer to the
-desktop: loginwindow, WindowServer, Dock, Finder, Safari and Chrome.
+With a stock L4T / Ubuntu arm64 kernel, `insmod xnu.ko` boots a macOS 27 system disk made by Apple's own installer to the
+desktop: `loginwindow`, `WindowServer`, Dock, Finder, Safari, Chrome, and GPU-accelerated Vulkan/Metal apps.
+
+| Jetson AGX Orin 64GB | Jetson AGX Thor 128GB |
+|---|---|
+| ![Jetson AGX Orin macOS 27 Desktop](docs/images/orin-macos-desktop.jpg) | ![Jetson AGX Thor macOS 27 Desktop](docs/images/thor-macos-desktop.jpg) |
+| ![Jetson AGX Orin HiDPI Desktop](docs/images/orin-macos-hidpi.jpg) | ![Jetson AGX Thor HiDPI Desktop](docs/images/thor-macos-hidpi.jpg) |
+| ![Jetson AGX Orin M2 & GUI Apps](docs/images/orin-macos-m2-apps.jpg) | ![Jetson AGX Thor M2 & GUI Apps](docs/images/thor-macos-m2-apps.jpg) |
+
+![Jetson AGX Orin Safari WebGL](docs/images/orin-safari-webgl.jpg)
 
 ![macOS and Linux userspace side by side](docs/images/macos-and-linux.jpg)
 
-*One system, two userspaces. Left: a Terminal in the hosted macOS 27.2.1 (`sw_vers`, the Darwin kernel, launchd,
-WindowServer, Dock and Finder running). Right: from that macOS, an SSH session into the Linux it runs inside (Ubuntu,
-Linux 7.0, the `xnu` and `fki` modules loaded, and the `insmod xnu.ko` process the macOS kernel runs in).
-Straight from the hosted framebuffer, 1280×800.*
+*Upstream reference: Terminal in hosted macOS 27.2.1 side by side with SSH into the host Linux.*
 
-![The hosted macOS desktop](docs/images/desktop.jpg)
+## Key Additions in xnulinux-jetson
 
-*The hosted desktop at the end of a 30-minute stress run, rendered on the CPU (no GPU bridge).*
+- **ARMv8.2-A & Tegra Host Bring-Up**:
+  - `fki.ko` VHE EL2 opt-in/default (`allow_vhe=1`), Linux 6.8+ TTBR1 L1 window allocation & 2M-aligned contiguous
+    range scan, `MPIDR_EL1` `Aff2` multi-cluster CPU slot mapping (`0020`), and non-`CONFIG_KPROBES` kernels via
+    `kallsyms_addr` + `VBAR_EL1` exception vectors.
+  - Default `armv8.2-a+aes+sha2+pauth` codegen (`kcc.py`, `venus`) plus scalar EL0 trap-and-emulation for
+    ARMv8.2-SHA3 (`EOR3`/`BCAX`/`RAX1`/`XAR`), `FJCVTZS`, and `FRINT{32,64}{Z,X}` (`0021`) on Cortex-A78AE.
+- **Large Memory (`vm16k=1`, >55 GiB UMA) & Scheme B Sparse Shared Memory**:
+  - `vm16k=1` 16 KiB guest page mode paired with 4 KiB host DRM page mappings, 4 GiB pin/message ceiling (`0022`),
+    and >55 GiB UMA physmap below `VM_MIN_KERNEL_ADDRESS` (`0023` — tested up to `96–105+ GiB` contiguous on Thor).
+  - Opt-in `SPARSE_MEM=1` (`0025`, `0026`): 2 MiB on-demand shared memory chunks (`xnu-memd`), idle chunk
+    scavenging, and closed-loop VM balloon reclamation so guest macOS can see `56 GiB` (Orin) / `112 GiB` (Thor)
+    without statically pinning all host RAM.
+- **Zero-Copy I/O, Network, DRM, Display & NVIDIA UMA Metal**:
+  - `XnuDisk` `O_DIRECT` zero-copy scatter-gather (`SG`) + `TRIM/UNMAP` (`0024`) + `doSynchronize` `vfs_fsync`;
+    `XnuEthernet` persistent MAC, event-driven 64-frame batch RX, and jumbo MTU 9000.
+  - `fki_hostcall` 8-slot mmap SHM pool (`24 MiB` max payload), multi-worker `xnudrmd` with `ppoll` fence waiting,
+    and `metal2vulkan` NVIDIA UMA (`Orin`/`Thor`/`GB10`/`Tegra`) + safe `NoCopy` / `IOSurface` sync.
+  - `gpu/xnu-m2v-remote` extended with same-host `AF_UNIX` loopback (`unix:PATH`) and 8 MiB socket buffers alongside
+    upstream remote rendering fixes.
+- **Hosted Desktop, HiDPI, Audio, Streaming & Ops Tooling**:
+  - Zero-copy `/dev/xnu-fb` mmap/poll device + dynamic HiDPI (`FB_WIDTH`/`FB_HEIGHT`/`FB_HIDPI`) + L1-hot row-hash
+    dirty copy in `XnuDisplay`; 1000 Hz reusable-descriptor `XnuInput`; `xnu-sdl-viewer` + `xnu-evdev-forward.py`;
+    Selkies/NVENC desktop streaming (`tools/hosted/xnu-selkies.sh`), CoreAudio UDP bridge (`tools/hosted/xnu-audio/`),
+    clipboard sync (`xnu-clip-sync.py`), WebDAV share (`xnu-share.sh`), persistent identity/networking
+    (`scripts/vm-net-up.sh`, `scripts/xnu-stack.sh`, `scripts/xnu-tune-host.sh`, `scripts/macos-dev-tune.sh`).
 
-| | |
-|---|---|
-| ![Safari on Wikipedia's XNU article](docs/images/safari-xnu.jpg) | ![Safari on kernel.org](docs/images/safari-kernel-org.jpg) |
-| ![Safari on GitHub](docs/images/safari-github.jpg) | |
+### Jetson Quick Start
 
-*Safari in the hosted macOS: Wikipedia's article on XNU, kernel.org and the Linux repository on GitHub, over the
-hosted system's network link through Linux, with the GPU bridge on (`GPU=auto`).*
+```bash
+# 1. Start with on-demand 2 MiB sparse memory + balloon, HiDPI, GPU, and persistent identity:
+SPARSE_MEM=1 RAM_MB=57344 CPUS=10 GPU=auto FB_WIDTH=2560 FB_HEIGHT=1600 FB_HIDPI=1 \
+  XNU_MTU=9000 bash scripts/xnulinux-boot.sh
 
-![Hosted macOS running on bare-metal NVIDIA DGX Spark](docs/images/dgx-spark.jpg)
-
-*Bare-metal NVIDIA DGX Spark (Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`): hosted macOS 27 running with
-4 CPUs and 8 GiB of RAM (CPU rendering), shown over macOS Screen Sharing alongside an SSH session from the DGX Spark
-host into the hosted Darwin userspace.*
-
-![About This Mac and sysctl on bare-metal NVIDIA DGX Spark](docs/images/dgx-spark-about.jpg)
-
-*Inside the hosted macOS on DGX Spark: About This Mac (`Chip: Unknown`, `7.80 GB` memory, `macOS Golden Gate 27.2`)
-alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`) and `hw.optional.arm`.*
+# 2. Optional daily-driver desktop/streaming stack (SDL2 / Selkies / Audio / Clipboard / WebDAV / Host tuning):
+bash scripts/xnu-stack.sh start
+# Install systemd service + full stack:
+sudo scripts/install-service.sh --with-stack
+```
 
 ## How it works
 
@@ -128,8 +156,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    running.
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
-7. Local display/input and audio (optional): `make -C tools/hosted` builds `xnu-sdl-viewer` (60 Hz SDL2 `fb_dump`
-   viewer + HID forwarder; `tools/hosted/xnu-evdev-forward.py` forwards physical `/dev/input/event*` devices). For audio,
+7. Local display/input and audio (optional): `make -C tools/hosted` builds `xnu-sdl-viewer` (60 Hz SDL2 zero-copy
+   `/dev/xnu-fb` / `fb_dump` viewer + HID forwarder; `tools/hosted/xnu-evdev-forward.py` forwards physical
+   `/dev/input/event*` devices) and `xnu-stream-server` (for `tools/hosted/xnu-selkies.sh`). For audio,
    `tools/hosted/xnu-audio/build-darwin.sh` (on the Mac) builds `XnuAudio.driver`, `enable-audio.sh` installs it in the
    guest, and `tools/hosted/xnu-audio/xnu-audio-recv.py` plays the UDP PCM stream via `pw-play`/`aplay`.
 

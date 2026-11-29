@@ -88,6 +88,10 @@ for ret, name, params in protos:
         elif base in ('float', 'double'): c.append(f'    m = xr_f64(m, {n});')
         else: c.append(f'    m = xr_u64(m, (uint64_t){n});')
     c.append('    xr_end(m);')
+    if isnew and rbase == 'Xm2vTexture':   # its pixel format, for the size of its regions' rows
+        desc = [n for k, base, n in kinds if k == 'b' and base == 'Xm2vTextureDesc']
+        if desc: c.append(f'    nh->fmt = {desc[0]}->pixel_format;')
+        elif any(n == 'pixel_format' for k, base, n in kinds): c.append(f'    nh->fmt = pixel_format ? pixel_format : ((struct xh *){first[2]})->fmt;')
     if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name == 'xm2v_texture_new_view':
         if first and first[1] == 'Xm2vBuffer': c.append(f'    nh->buf = (struct xh *){first[2]}; xr_retain(nh->buf);')
         if first and first[1] == 'Xm2vTexture': c.append(f'    nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
@@ -107,7 +111,9 @@ for ret, name, params in protos:
     args = []
     if isnew: s.append('    uint64_t nid = sv_u64(&m);')
     for i, (k, base, n) in enumerate(kinds):
-        if k == 'h': s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}); if (!a{i}) {{ sv_null(h.op, {i}); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
+        # a null handle after the first is the caller's (it unbinds, or the bridge says what is wrong with it); an id
+        # that names nothing is not
+        if k == 'h': s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}); if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(h.op, {i}); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
         elif k == 'b': s.append(f'    {base} *a{i} = sv_blob(&m, sizeof({base}));'); args.append(f'a{i}')
         elif k == 'z': s.append(f'    const char *a{i} = sv_str(&m);'); args.append(f'a{i}')
         elif base in ('float', 'double'): s.append(f'    double a{i} = sv_f64(&m);'); args.append(f'({base})a{i}')
