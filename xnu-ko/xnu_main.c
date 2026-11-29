@@ -277,6 +277,8 @@ static unsigned long ecpus;
 module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
+static char *mac_addr;
+module_param(mac_addr, charp, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -1184,6 +1186,38 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	return 0;
 }
 
+static int parse_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static int parse_mac_addr(const char *s, unsigned char out[6])
+{
+	unsigned char nz = 0;
+
+	if (!s || !s[0])
+		return 0;
+	for (int i = 0; i < 6; i++) {
+		int hi = parse_hex_nibble(*s++);
+		int lo = hi >= 0 ? parse_hex_nibble(*s++) : -1;
+		if (hi < 0 || lo < 0)
+			return 0;
+		out[i] = (unsigned char)((hi << 4) | lo);
+		nz |= out[i];
+		if (i < 5) {
+			if (*s != ':' && *s != '-')
+				return 0;
+			s++;
+		}
+	}
+	if (*s != 0 || (out[0] & 1) || !nz)
+		return 0;
+	return 1;
+}
+
 /*
  * Boot handoff. The XNU "DRAM" region is described by (virtBase, physBase, size): XNU sees base_va as the
  * kernel virtual address of physBase. The image's vmlow sits at base_va + image_off.
@@ -1252,11 +1286,14 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1, root_uuid, 36);
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
+	unsigned char mac_bytes[6];
+	int has_mac = parse_mac_addr(mac_addr, mac_bytes);
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
-	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
+	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) + (has_mac ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+	if (has_mac) adt_prop(&a, "en0-mac-address", mac_bytes, sizeof(mac_bytes));
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);

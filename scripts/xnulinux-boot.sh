@@ -157,6 +157,7 @@ SOC_NAME=${SOC_NAME:-$(lscpu -e=CPU,MODELNAME 2>/dev/null | awk -v c="$XCPU0" '$
 NAMES=()
 [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
 [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
+[ -n "${XNU_MAC:-}" ] && NAMES+=("mac_addr=\"$XNU_MAC\"")
 # mode=3: the kernel collection; the run lasts until the hosted system halts.
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it

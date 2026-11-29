@@ -6,6 +6,7 @@
 // Why a driver and not only the kernel's own ifnet: IOTimeSyncClockManager takes the TimeSync clock identifier from a built-in
 // IOEthernetInterface's MAC, once, at its start; without one it never registers, clocksyncd waits for it and WindowServer
 // (QuartzCore's TimeSync clock) waits on clocksyncd. The collection gates IOTimeSyncRootService on the resource published here.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #pragma clang diagnostic push
@@ -80,6 +81,18 @@ bool XnuEthernet::start(IOService *provider)
     setSelectedMedium(medium);
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeed);
     medium->release();
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        OSObject *prop = chosen->copyProperty("en0-mac-address");
+        OSData *macData = OSDynamicCast(OSData, prop);
+        if (macData && macData->getLength() == kIOEthernetAddressSize) {
+            uint8_t b[kIOEthernetAddressSize];
+            memcpy(b, macData->getBytesNoCopy(), kIOEthernetAddressSize);
+            if ((b[0] & 1) == 0 && (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) != 0)
+                memcpy(fAddress.bytes, b, kIOEthernetAddressSize);
+        }
+        OSSafeReleaseNULL(prop);
+        chosen->release();
+    }
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
         IOLog("XnuEthernet: cannot attach the interface\n");
         return false;
