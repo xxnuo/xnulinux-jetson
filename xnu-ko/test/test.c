@@ -28,6 +28,7 @@
 #define asm
 #define volatile(...)		/* of `__asm__ volatile(...)`: the qualifier is never followed by a parenthesis */
 #define target(...) unused	/* __attribute__((target("branch-protection=none"))) is AArch64's */
+#define noinline __attribute__((noinline))
 #include "../xnu_main.c"
 #include "../macho.c"
 #include "../adt.c"
@@ -112,9 +113,14 @@ int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
+void *fki_file_open_direct(const char *path, int writable, fki_u64 *size) { return 0; }
 static int host_sync_calls;
 static int host_fsync_calls;
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { return -9; }
+long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
+			      void * const *linux_pages, unsigned int nr_pages,
+			      unsigned long len, fki_u64 off) { return -9; }
+int fki_file_discard(void *file, fki_u64 off, unsigned long len) { return -95; }
 long fki_file_sync(void *file) { host_sync_calls++; return 0; }
 long fki_file_fsync(void *file) { host_fsync_calls++; return 0; }
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }

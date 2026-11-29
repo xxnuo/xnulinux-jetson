@@ -1,0 +1,218 @@
+From: xnulinux
+Subject: [PATCH] linux64: event-driven net RX wakeup, batched RX, jumbo TX, and zero-copy SG/discard disk hooks
+
+- Raise L64_FRAME_MAX from ETHER_MAX_LEN+64 to 9018 so Jumbo MTU 9000 TX frames
+  are no longer rejected before reaching xnu.ko/fki_net_send.
+- Add shared linux64_net_rx_queued / linux64_net_rx_irq / linux64_net_waiter_armed
+  and linux64_net_{pending,wake,wait,deliver_irq,recv_batch} so XnuEthernet wakes
+  immediately on both TX replies and unsolicited host RX frames without 10 ms sleep
+  delays, and drains RX bursts in a single upcall.
+- Deliver linux64_net_deliver_irq() from linux64_cpu_idle, ml_set_interrupts_enabled,
+  and EL0 host-IRQ dispatch.
+- Add linux64_disk_rw_sg() and linux64_disk_discard() for zero-copy physical SG
+  disk I/O and TRIM/UNMAP in XnuDisk.
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+index aeec366..8b3d1e2 100644
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -20,11 +20,21 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <net/ethernet.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <os/atomic_private.h>
+ #include <linux64/linux64.h>
+ 
+-#define L64_FRAME_MAX   (ETHER_MAX_LEN + 64)
++#define L64_FRAME_MAX   9018
+ #define L64_ENXIO       6       /* Linux's ENXIO: the host has no such device */
+ #define L64_ENOSYS      38      /* Linux's ENOSYS: the host does not know the call */
++
++/* Shared with xnu.ko (looked up by symbol): host-driven RX readiness and wakeup state. */
++volatile unsigned int linux64_net_rx_queued;
++volatile unsigned int linux64_net_rx_irq;
++volatile unsigned int linux64_net_waiter_armed;
++static int linux64_net_wait_event;
+ 
+ /* One frame to the host: its length when sent, 0 when not. */
+ long linux64_net_send(const void *frame, unsigned long length);
+@@ -55,6 +65,70 @@ linux64_net_recv(void *buffer, unsigned long size)
+ 	return q.result > 0 ? q.result : 0;
+ }
+ 
++/* Packed [u32 len][frame][pad4] batch from host into buffer; bytes written, 0 when none, -38 if unsupported. */
++long linux64_net_recv_batch(void *buffer, unsigned long size);
++long
++linux64_net_recv_batch(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = -L64_ENOSYS };
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_NET_RECV_BATCH, &q);
++	return q.result;
++}
++
++/* Lockless check whether the host has frames queued on xnu0 (zero upcalls). */
++unsigned int linux64_net_pending(void);
++unsigned int
++linux64_net_pending(void)
++{
++	return os_atomic_load(&linux64_net_rx_queued, acquire);
++}
++
++/* Wake XnuEthernet's RX thread immediately (e.g. after TX so local host replies suffer zero poll sleep). */
++void linux64_net_wake(void);
++void
++linux64_net_wake(void)
++{
++	os_atomic_store(&linux64_net_rx_irq, 1, seq_cst);
++	if (os_atomic_load(&linux64_net_waiter_armed, seq_cst)) {
++		thread_wakeup_one((event_t)&linux64_net_wait_event);
++	}
++}
++
++/* Called from idle / virtual-IRQ delivery when the host flagged an incoming frame on xnu0. */
++void
++linux64_net_deliver_irq(void)
++{
++	if (os_atomic_load(&linux64_net_rx_irq, relaxed) &&
++	    os_atomic_xchg(&linux64_net_rx_irq, 0, acquire)) {
++		if (os_atomic_load(&linux64_net_waiter_armed, acquire)) {
++			thread_wakeup_one((event_t)&linux64_net_wait_event);
++		}
++	}
++}
++
++/* Race-free sleep for XnuEthernet's RX thread until a frame arrives, TX wakes it, or timeout_ms elapses. */
++void linux64_net_wait(uint32_t timeout_ms);
++void
++linux64_net_wait(uint32_t timeout_ms)
++{
++	assert_wait_timeout((event_t)&linux64_net_wait_event, THREAD_UNINT, timeout_ms, NSEC_PER_MSEC);
++	os_atomic_store(&linux64_net_waiter_armed, 1, seq_cst);
++	if (os_atomic_load(&linux64_net_rx_queued, seq_cst) ||
++	    os_atomic_load(&linux64_net_rx_irq, seq_cst)) {
++		os_atomic_store(&linux64_net_waiter_armed, 0, relaxed);
++		os_atomic_store(&linux64_net_rx_irq, 0, relaxed);
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		return;
++	}
++	thread_block(THREAD_CONTINUE_NULL);
++	os_atomic_store(&linux64_net_waiter_armed, 0, relaxed);
++	os_atomic_store(&linux64_net_rx_irq, 0, relaxed);
++}
++
+ /* Whole struct linux64_input_event records into buffer: their bytes, 0 when none wait. */
+ long linux64_input_read(void *buffer, unsigned long size);
+ long
+@@ -124,7 +198,43 @@ linux64_disk_sync(void)
+ 	linux64_call(LINUX64_CALL_DISK_SYNC, &result);
+ 	return (long)result;
+ }
+ 
++/* Zero-copy physical scatter-gather I/O on the system disk; returns bytes moved, or -errno (-38 if unsupported). */
++long linux64_disk_rw_sg(int write, const struct linux64_sg_ent *ents, uint32_t nents, unsigned long length, unsigned long offset);
++long
++linux64_disk_rw_sg(int write, const struct linux64_sg_ent *ents, uint32_t nents, unsigned long length, unsigned long offset)
++{
++	struct linux64_disk_sg_req q = {
++		.write = (uint64_t)write,
++		.off = offset,
++		.len = length,
++		.ents = ents,
++		.nents = nents,
++		.reserved = 0,
++		.result = -L64_ENOSYS,
++	};
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_RW_SG, &q);
++	return q.result;
++}
++
++/* Discard/TRIM `length` bytes at `offset` on the system disk; returns 0 or negative errno. */
++long linux64_disk_discard(unsigned long offset, unsigned long length);
++long
++linux64_disk_discard(unsigned long offset, unsigned long length)
++{
++	struct linux64_rw_req q = { .write = 0, .off = offset, .len = length, .buf = NULL, .result = -L64_ENOSYS };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_DISCARD, &q);
++	return q.result;
++}
++
+ /*
+  * A host call: len bytes at req to a Linux service, its reply into reply (at most max bytes). The reply's length, or a
+  * negative errno. The CPU waits in the call.
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index f1c78a5..4a9c210 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1134,6 +1134,9 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+ 						}
+ 					}
+ 					linux64_ipi_take();
++					if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed)) && get_preemption_level() == 0) {
++						linux64_net_deliver_irq();
++					}
+ 				}
+ 				if (get_preemption_level() == 0) {
+ 					while (thread->machine.CpuDatap->cpu_pending_ast & AST_URGENT) {
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 0867654..6c31f0a 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -557,13 +557,15 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
+ 		}
+ 		os_atomic_store(&linux64_idle_polling[slot], 1, seq_cst);
+ 		/* until another CPU signals this one, the timer is due, or the host has an interrupt for Linux to take */
+-		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) && !(__builtin_arm_rsr64("ISR_EL1") & 0xc0) &&
++		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
++		    !os_atomic_load(&linux64_net_rx_irq, relaxed) &&
++		    !(__builtin_arm_rsr64("ISR_EL1") & 0xc0) &&
+ 		    (now = mach_absolute_time()) < end) {
+ 			__builtin_arm_yield();
+ 		}
+ 		os_atomic_store(&linux64_idle_polling[slot], 0, seq_cst);
+ 		os_atomic_thread_fence(seq_cst);	/* the flag before the pending word: pairs with linux64_cpu_signal */
+-		signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0;
++		signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0 || os_atomic_load(&linux64_net_rx_irq, seq_cst) != 0;
+ 	}
+ 	if (!signaled) {
+ 		uint64_t ns = 0;	/* a timer already due: no sleep, only let Linux take its interrupts */
+@@ -589,6 +591,9 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
+ 	cpu_data_ptr->cpu_decrementer = -1;
+ 	rtclock_intr(FALSE);
+ 	linux64_ipi_take();		/* what ended the wait early, if it was another CPU */
++	if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed))) {
++		linux64_net_deliver_irq();
++	}
+ 	ClearIdlePop(TRUE);
+ 	cpu_idle_exit(FALSE);
+ }
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 77b8754..d58a12b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -4362,6 +4362,11 @@ linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cp
+ 			linux64_ipi_take();
+ 			cdp->cpu_int_state = NULL;
+ 		}
++		if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed))) {
++			cdp->cpu_int_state = ss;
++			linux64_net_deliver_irq();
++			cdp->cpu_int_state = NULL;
++		}
+ 		thread_exception_return();
+ 	}
+ 	if (ESR_EC(esr) == ESR_EC_SVC_64 && linux64_tracing()) {
