@@ -9,6 +9,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MESA=26.3.1
 ARCHS=${ARCHS:-arm64 arm64e}
+VENUS_MARCH=${VENUS_MARCH:-armv8.2-a+aes+sha2+pauth}
 W=${W:-$HOME/w/venus-darwin}; mkdir -p "$W"; cd "$W"; W=$PWD; OUT=${OUT:-$W/out}	# W absolute: PATH and meson's --prefix below
 UV=$(command -v uv || true)	# before PATH is narrowed: uv's own installer puts it in ~/.local/bin
 export PATH=$W/venv/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -27,9 +28,9 @@ cp "$HERE"/../xnu-drm/darwin/* "$HERE"/../xnu-drm/xnudrm_proto.h mesa/src/virtio
 for ARCH in $ARCHS; do
   cat > cross-$ARCH.txt <<X
 [binaries]
-c = ['/usr/bin/clang', '-arch', '$ARCH']
-cpp = ['/usr/bin/clang++', '-arch', '$ARCH']
-objc = ['/usr/bin/clang', '-arch', '$ARCH']
+c = ['/usr/bin/clang', '-arch', '$ARCH', '-march=$VENUS_MARCH']
+cpp = ['/usr/bin/clang++', '-arch', '$ARCH', '-march=$VENUS_MARCH']
+objc = ['/usr/bin/clang', '-arch', '$ARCH', '-march=$VENUS_MARCH']
 ar = '/usr/bin/ar'
 strip = '/usr/bin/strip'
 [host_machine]
@@ -49,7 +50,7 @@ lipo -create $(for a in $ARCHS; do echo "$W/out-$a/lib/libvulkan_virtio.dylib"; 
 lipo -info "$OUT"/lib/libvulkan_virtio.dylib
 mkdir -p "$OUT"/bin
 # the test talks to the driver directly (no loader in the hosted system): vk_icdGetInstanceProcAddr
-/usr/bin/clang -arch arm64 -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
+/usr/bin/clang -arch arm64 -march="$VENUS_MARCH" -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
 # and its shader, which it takes as its argument (glslang: brew install glslang)
 if command -v glslangValidator >/dev/null; then glslangValidator -V "$HERE"/test/compute.comp -o "$OUT"/bin/compute.spv >/dev/null
 else echo "no glslangValidator: $OUT/bin/venus-compute needs compute.spv, made from $HERE/test/compute.comp (build-linux.sh makes one too)" >&2; fi
