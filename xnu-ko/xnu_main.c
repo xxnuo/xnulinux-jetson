@@ -2318,12 +2318,12 @@ static int run_m2b(void)
 	unsigned long long *l1; fki_u64 l1pa;
 	err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
 	if (err) { logs("xnu: no L1 table for the top window"); return err; }
+	window_l1 = l1;
 	unsigned idx = (XNU_WINDOW_BASE >> 30) & 511;
 	logkv("xnu: top window L1 table at phys", l1pa);
 	logkv("xnu: L1 slot", idx);
 	if (l1[idx]) { logkv("xnu: L1 slot already used by Linux:", l1[idx]); return -16; }
 	window_slot = &l1[idx];
-	window_l1 = l1;
 	window_owned[idx] = 1;
 	fki_window_set(window_slot, l2page.pa | 3);
 	logs("xnu: bootstrap window mapped");
@@ -2400,6 +2400,7 @@ static void xnu_cleanup(void)
 		int last = -1;
 		for (int i = 0; i < 512; i++) if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
 		if (last >= 0) fki_window_set(&window_l1[last], 0);
+		fki_window_release(XNU_WINDOW_BASE);
 		window_l1 = 0;
 		window_slot = 0;
 	}
