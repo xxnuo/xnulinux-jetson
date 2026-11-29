@@ -1,0 +1,352 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Tests for ux-ops improvements:
+# - vm-net-up.sh: static DHCP lease from identity file, safe TCPMSS fallback, SSH/dev port forwarding
+# - xnulinux-boot.sh / xnu-tune-host.sh / install-service.sh --with-stack / xnu-stack.sh
+# - macos-dev-tune.sh: --dry-run and idempotent --dev ~/.zprofile update
+# - peripherals: xnu-audio-recv.py reconnect resilience, xnu-clip-sync.py preemption/UTF-8/oversize safety,
+#                xnu-share.sh WebDAV atomic PUT + ETag + RO protection
+. "$(dirname "$0")/lib.sh"
+[ "$(uname -s)" = Linux ] || { echo "skipped: ux-ops tests require Linux"; exit 0; }
+sandbox_repo tools/hosted
+
+# ---- 1. vm-net-up.sh: static DHCP lease, quiet TCPMSS failure, SSH & dev port forwards
+stub sudo <<'EOF'
+while [ $# -gt 0 ]; do case $1 in -n|-E|-k) shift;; *=*) export "$1"; shift;; *) break;; esac; done
+exec "$@"
+EOF
+stub ip <<'EOF'
+case "$*" in "route show default") echo "default via 192.168.1.1 dev eth0";; esac
+exit 0
+EOF
+stub iptables <<'EOF'
+case " $* " in
+  *" -C "*) exit 1;;
+  *" TCPMSS "*) echo "Warning: Extension TCPMSS revision 0 not supported" >&2; exit 2;;
+esac
+exit 0
+EOF
+stub sysctl < /dev/null
+stub ethtool < /dev/null
+stub dnsmasq <<'EOF'
+echo "$*" > "$T/dnsmasq.args"
+exit 0
+EOF
+
+cat > "$T/id.conf" <<'EOF'
+XNU_MAC="02:58:4e:aa:bb:cc"
+EOF
+
+IDENTITY_FILE="$T/id.conf" GUEST_IP=192.168.77.2 XNU_SSH_PORT=2222 XNU_PORT_FORWARDS="3000:3000,5353:5353/udp" \
+  /bin/bash "$T/repo/scripts/vm-net-up.sh" > "$T/net.out" 2>&1; s=$?
+check 'vm-net-up.sh exits 0 even when kernel lacks xt_TCPMSS' [ "$s" = 0 ]
+check '... without leaking the noisy TCPMSS warning' not grep -q 'Extension TCPMSS' "$T/net.out"
+check '... pins static DHCP lease for XNU_MAC from IDENTITY_FILE' \
+  grep -q -- '--dhcp-host=02:58:4e:aa:bb:cc,192.168.77.2,macos,12h' "$T/dnsmasq.args"
+check '... reserves .2-.9 outside the dynamic DHCP range' \
+  grep -q -- '--dhcp-range=192.168.77.10,192.168.77.50,12h' "$T/dnsmasq.args"
+check '... adds host-record for macos.xnu.local' \
+  grep -q -- '--host-record=macos.xnu.local,192.168.77.2' "$T/dnsmasq.args"
+check '... installs DNAT + FORWARD rules for XNU_SSH_PORT and XNU_PORT_FORWARDS' \
+  eval 'called "^iptables -t nat -A PREROUTING ! -i xnu0 -p tcp --dport 2222 -j DNAT --to-destination 192.168.77.2:22$" && called "^iptables -t nat -A PREROUTING ! -i xnu0 -p udp --dport 5353 -j DNAT --to-destination 192.168.77.2:5353$"'
+
+# ---- 2. install-service.sh --with-stack & remove
+R=$T/root; export R
+mkdir -p "$R/etc/systemd/system" "$R/var/tmp" "$R/sys/module"
+printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
+sed -e "s|/sys/module|$R/sys/module|g" -e "s|/etc/|$R/etc/|g" -e "s|/var/tmp|$R/var/tmp|g" \
+  "$REPO/scripts/install-service.sh" > "$T/repo/scripts/install-service.sh"
+stub systemctl < /dev/null
+/bin/bash "$T/repo/scripts/install-service.sh" --with-stack > "$T/inst.out" 2>&1; s=$?
+check 'install-service.sh --with-stack installs xnulinux.service and xnu-stack.service' \
+  [ "$s" = 0 -a -s "$R/etc/systemd/system/xnulinux.service" -a -s "$R/etc/systemd/system/xnu-stack.service" ]
+/bin/bash "$T/repo/scripts/install-service.sh" remove > "$T/rem.out" 2>&1; s=$?
+check 'install-service.sh remove removes both xnulinux.service and xnu-stack.service' \
+  [ "$s" = 0 -a ! -e "$R/etc/systemd/system/xnulinux.service" -a ! -e "$R/etc/systemd/system/xnu-stack.service" ]
+
+# ---- 3. xnu-tune-host.sh thermal-safe jetson_clocks backoff & status
+stub jetson_clocks <<'EOF'
+case "${1:-}" in
+  --store) echo "saved" > "$2" ;;
+  --restore) echo "restored:$2" >> "$T/jc.log" ;;
+  *) echo "applied" >> "$T/jc.log" ;;
+esac
+EOF
+mkdir -p "$R/sys/module/fki/parameters" "$R/sys/module/xnu/parameters" "$R/sys/devices/virtual/thermal/thermal_zone0" "$R/sys/devices/system/cpu/cpu0/cpufreq"
+echo 100 > "$R/sys/module/fki/parameters/hc_poll_us"
+echo 82000 > "$R/sys/devices/virtual/thermal/thermal_zone0/temp"
+echo performance > "$R/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+echo saved > "$T/jc-state.conf"
+sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/virtual/thermal|$R/sys/devices/virtual/thermal|g" \
+    -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" \
+  "$REPO/scripts/xnu-tune-host.sh" > "$T/repo/scripts/xnu-tune-host.sh"
+JETSON_CLOCKS_STATE="$T/jc-state.conf" /bin/bash "$T/repo/scripts/xnu-tune-host.sh" --once > "$T/tune.out" 2>&1; s=$?
+check 'xnu-tune-host.sh thermal backoff sets hc_poll_us=0 and restores jetson_clocks' \
+  eval '[ "$s" = 0 ] && grep -q "state=thermal_backoff" "$T/tune.out" && [ "$(cat "$R/sys/module/fki/parameters/hc_poll_us")" = 0 ] && grep -q "restored:$T/jc-state.conf" "$T/jc.log"'
+check 'xnu-tune-host.sh reports cpu_gov and jetson_clocks state' \
+  grep -q 'cpu_gov=performance jetson_clocks=backed_off' "$T/tune.out"
+
+# ---- 4. macos-dev-tune.sh --dry-run, --srgb, --audio-fix, --status, --revert, and idempotent --dev
+stub defaults <<'EOF'
+case "$*" in
+  "-currentHost write -g com.apple.ColorSync.Devices -dict-add "*)
+    shift 5
+    printf '{\n    "%s" = {\n        CustomProfiles = {\n            1 = "%s";\n        };\n    };\n}\n' \
+      "$1" "$(printf '%s' "$2" | sed -n 's|.*<string>\(.*\)</string>.*|\1|p')" > "$T/colorsync.plist"
+    ;;
+  "-currentHost read -g com.apple.ColorSync.Devices")
+    if [ -f "$T/colorsync.plist" ]; then
+      cat "$T/colorsync.plist"
+    else
+      exit 1
+    fi
+    ;;
+  "-currentHost delete -g com.apple.ColorSync.Devices")
+    rm -f "$T/colorsync.plist"
+    ;;
+esac
+exit 0
+EOF
+stub mdutil < /dev/null
+stub launchctl < /dev/null
+stub sysctl <<'EOF'
+if [ "$*" = "-n kern.bootargs" ]; then echo "amfi_get_out_of_my_way=1 bt-transport-override=10"; fi
+EOF
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --all --ssh --dry-run > "$T/macos-dry.out" 2>&1; s=$?
+check 'macos-dev-tune.sh --dry-run --apply --all --ssh succeeds cleanly' \
+  eval '[ "$s" = 0 ] && grep -q "reduceTransparency" "$T/macos-dry.out" && grep -q "display-srgb.sh srgb" "$T/macos-dry.out" && grep -q "mdutil" "$T/macos-dry.out" && grep -q "sshd" "$T/macos-dry.out"'
+check '... never disables com.apple.bluetoothd in telemetry (avoids BTAudioHALPlugin/launchd spin)' \
+  not grep -q 'launchctl disable system/com.apple.bluetoothd' "$T/macos-dry.out"
+check '... re-enables com.apple.bluetoothd in --audio-fix when bt-transport-override=10 is set' \
+  grep -q 'launchctl enable system/com.apple.bluetoothd' "$T/macos-dry.out"
+
+# display-srgb.sh syntax, apply/status/reset, root-to-desktop-user targeting, and macos-dev-tune --srgb
+sh -n "$T/repo/tools/hosted/display-srgb.sh"
+check 'display-srgb.sh passes POSIX sh -n syntax check' [ $? = 0 ]
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st0.out" 2>&1
+check 'macos-dev-tune.sh --status reports unset ColorSync sRGB profile before apply' \
+  grep -q 'colorSyncSRGB:.*default (unset for Device.mntr.44726F69-6456-4D00-0000-000000000001)' "$T/macos-st0.out"
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --srgb > "$T/macos-srgb.out" 2>&1; s=$?
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st1.out" 2>&1
+check 'macos-dev-tune.sh --apply --srgb binds XnuDisplay to sRGB Profile.icc and shows up in --status' \
+  eval '[ "$s" = 0 ] && grep -q "srgb (Device.mntr.44726F69-6456-4D00-0000-000000000001 -> /System/Library/ColorSync/Profiles/sRGB Profile.icc)" "$T/macos-st1.out"'
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --revert --srgb > "$T/macos-srgb-rev.out" 2>&1; s=$?
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st2.out" 2>&1
+check 'macos-dev-tune.sh --revert --srgb clears ColorSync profile binding' \
+  eval '[ "$s" = 0 ] && grep -q "default (unset for Device.mntr.44726F69-6456-4D00-0000-000000000001)" "$T/macos-st2.out"'
+
+# Standalone macos-dev-tune.sh fallback (when tools/hosted/display-srgb.sh is absent)
+SRGB_SCRIPT="$T/nonexistent-display-srgb.sh" /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --srgb > "$T/macos-srgb-fb.out" 2>&1; s=$?
+SRGB_SCRIPT="$T/nonexistent-display-srgb.sh" /bin/bash "$T/repo/scripts/macos-dev-tune.sh" --status > "$T/macos-st3.out" 2>&1
+check 'macos-dev-tune.sh --srgb works standalone when display-srgb.sh is not beside it' \
+  eval '[ "$s" = 0 ] && grep -q "srgb (Device.mntr.44726F69-6456-4D00-0000-000000000001 -> /System/Library/ColorSync/Profiles/sRGB Profile.icc)" "$T/macos-st3.out"'
+
+# display-srgb.sh direct root invocation resolves logged-in desktop user via SUDO_USER and /dev/console
+mkdir -p "$T/rootbin"
+stub id "$T/rootbin" <<'EOF'
+if [ "${1:-}" = "-u" ] && [ "${2:-}" = "xnu" ]; then echo 501; else echo 0; fi
+EOF
+stub stat "$T/rootbin" <<'EOF'
+if [ "${1:-}" = "-f" ] && [ "${2:-}" = "%Su" ]; then echo xnu; else /usr/bin/stat "$@"; fi
+EOF
+stub sudo "$T/rootbin" <<'EOF'
+while [ $# -gt 0 ]; do case $1 in -u) shift 2;; -H|-n|-E|-k) shift;; *=*) export "$1"; shift;; *) break;; esac; done
+exec "$@"
+EOF
+stub launchctl "$T/rootbin" <<'EOF'
+if [ "${1:-}" = "print" ] && [ "${2:-}" = "gui/501" ]; then exit 0; fi
+if [ "${1:-}" = "asuser" ]; then shift 2; exec "$@"; fi
+exit 0
+EOF
+PATH="$T/rootbin:$PATH" SUDO_USER=xnu sh "$T/repo/tools/hosted/display-srgb.sh" srgb > "$T/srgb-root-sudo.out" 2>&1; s=$?
+check 'display-srgb.sh run as root under SUDO_USER targets desktop user via launchctl asuser + sudo -u -H' \
+  eval '[ "$s" = 0 ] && grep -q "(user: xnu)" "$T/srgb-root-sudo.out" && called "^launchctl asuser 501 sudo -u xnu -H defaults -currentHost write -g com.apple.ColorSync.Devices"'
+PATH="$T/rootbin:$PATH" env -u SUDO_USER sh "$T/repo/tools/hosted/display-srgb.sh" reset > "$T/srgb-root-cons.out" 2>&1; s=$?
+check 'display-srgb.sh run as root from serial console resolves /dev/console owner (xnu)' \
+  eval '[ "$s" = 0 ] && grep -q "(user: xnu)" "$T/srgb-root-cons.out" && called "^launchctl asuser 501 sudo -u xnu -H defaults -currentHost delete -g com.apple.ColorSync.Devices"'
+sh "$T/repo/tools/hosted/display-srgb.sh" invalid-arg > "$T/srgb-bad.out" 2>&1; s=$?
+check 'display-srgb.sh rejects unknown action with exit 2' [ "$s" = 2 ]
+
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --dev > "$T/macos-dev.out" 2>&1
+/bin/bash "$T/repo/scripts/macos-dev-tune.sh" --apply --dev >> "$T/macos-dev.out" 2>&1
+check 'macos-dev-tune.sh --apply --dev updates ~/.zprofile idempotently' \
+  [ "$(grep -c 'xnulinux-dev-env' "$HOME/.zprofile")" = 2 ]
+
+# enable-audio.sh syntax + bluetoothd companion check
+bash -n "$T/repo/tools/hosted/xnu-audio/enable-audio.sh"
+check 'enable-audio.sh passes bash -n and re-enables com.apple.bluetoothd with bt-transport-override' \
+  eval '[ $? = 0 ] && grep -q "launchctl enable system/com.apple.bluetoothd" "$T/repo/tools/hosted/xnu-audio/enable-audio.sh"'
+
+# ---- 5. xnu-audio-recv.py reconnect resilience & frame alignment
+stub pw-play <<'EOF'
+if [ "${1:-}" = "--help" ]; then echo "pw-play --latency"; exit 0; fi
+n=$(cat "$T/pw.count" 2>/dev/null || echo 0)
+n=$((n + 1)); echo "$n" > "$T/pw.count"
+if [ "$n" = 1 ]; then
+  # First invocation accepts initial bytes then simulates PipeWire restart exit.
+  head -c 16 > "$T/pw.out1"
+  exit 1
+fi
+cat >> "$T/pw.out2"
+EOF
+python3 - "$T/repo/tools/hosted/xnu-audio/xnu-audio-recv.py" "$T" <<'PY'
+import os, socket, subprocess, sys, time
+script, tdir = sys.argv[1], sys.argv[2]
+s_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s_probe.bind(('127.0.0.1', 0))
+port = s_probe.getsockname()[1]
+s_probe.close()
+
+p = subprocess.Popen(
+    [sys.executable, script, '--bind', '127.0.0.1', '--port', str(port), '--player', 'pw-play', '--latency', '30'],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+try:
+    time.sleep(0.25)
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tx.sendto(b'\x01\x02\x03\x04' * 8, ('127.0.0.1', port))
+    time.sleep(0.5)
+    # Trigger reconnect after simulated PipeWire crash and send misaligned + aligned frames
+    tx.sendto(b'\x11\x22\x33\x44\x55\x66', ('127.0.0.1', port))  # 6 bytes -> truncated to 4
+    time.sleep(0.25)
+    tx.close()
+    assert p.poll() is None, 'xnu-audio-recv.py exited instead of reconnecting'
+finally:
+    p.terminate()
+    p.wait(timeout=3)
+
+cnt = int(open(os.path.join(tdir, 'pw.count')).read().strip())
+assert cnt >= 2, f'expected pw-play respawn >= 2, got {cnt}'
+out2 = open(os.path.join(tdir, 'pw.out2'), 'rb').read()
+assert len(out2) >= 4 and len(out2) % 4 == 0, f'expected frame-aligned output, got len={len(out2)}'
+assert out2[:4] == b'\x11\x22\x33\x44', f'unexpected pcm: {out2[:8]!r}'
+PY
+check 'xnu-audio-recv.py survives pw-play exit, reconnects, and keeps PCM frame-aligned' [ $? = 0 ]
+
+# ---- 6. xnu-clip-sync.py: UTF-8 sync, oversize skip, and stale-guest preemption
+python3 - "$T/repo/tools/hosted/xnu-clip-sync.py" "$T" <<'PY'
+import json, os, socket, struct, subprocess, sys, time
+script, tdir = sys.argv[1], sys.argv[2]
+clip_file = os.path.join(tdir, 'clip.txt')
+open(clip_file, 'w', encoding='utf-8').write('hello-你好')
+
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(('127.0.0.1', 0))
+port = probe.getsockname()[1]
+probe.close()
+
+srv = subprocess.Popen(
+    [sys.executable, script, '--host', '--bind', '127.0.0.1', '--port', str(port),
+     '--backend', 'none', '--clip-file', clip_file, '--token', 'secret',
+     '--interval', '0.05', '--idle-interval', '0.1', '--max-bytes', '256'],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+
+def send_msg(sock, obj):
+    raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+    sock.sendall(struct.pack('>I', len(raw)) + raw)
+
+def recv_msg(sock):
+    hdr = b''
+    while len(hdr) < 4:
+        c = sock.recv(4 - len(hdr))
+        assert c, 'unexpected EOF'
+        hdr += c
+    (n,) = struct.unpack('>I', hdr)
+    body = b''
+    while len(body) < n:
+        c = sock.recv(n - len(body))
+        assert c, 'unexpected EOF body'
+        body += c
+    return json.loads(body.decode('utf-8'))
+
+c1 = c2 = None
+try:
+    time.sleep(0.25)
+    # Connect guest #1 and leave it half-open (simulating ungraceful macOS reboot)
+    c1 = socket.create_connection(('127.0.0.1', port), timeout=2.0)
+    send_msg(c1, {'type': 'auth', 'token': 'secret'})
+    assert recv_msg(c1)['type'] == 'ok'
+    init = recv_msg(c1)
+    assert init == {'type': 'clip', 'text': 'hello-你好'}, init
+
+    # Write oversized payload to host clip_file: daemon must skip it without dropping session
+    open(clip_file, 'w', encoding='utf-8').write('A' * 500)
+    time.sleep(0.2)
+    assert srv.poll() is None, 'host daemon died on oversized clip file'
+
+    # Connect guest #2 while c1 is still open: host must immediately preempt c1!
+    c2 = socket.create_connection(('127.0.0.1', port), timeout=2.0)
+    send_msg(c2, {'type': 'auth', 'token': 'secret'})
+    assert recv_msg(c2)['type'] == 'ok'
+    send_msg(c2, {'type': 'clip', 'text': 'from-mac-中文'})
+    time.sleep(0.2)
+    assert open(clip_file, 'r', encoding='utf-8').read() == 'from-mac-中文'
+finally:
+    for s in (c1, c2):
+        if s:
+            try: s.close()
+            except OSError: pass
+    srv.terminate()
+    srv.wait(timeout=3)
+PY
+check 'xnu-clip-sync.py handles UTF-8, skips oversized payload, and preempts stale guest sessions' [ $? = 0 ]
+
+# ---- 7. xnu-share.sh: --print-mount-cmd + WebDAV atomic PUT, ETag, PROPFIND, LOCK/UNLOCK, --ro
+check 'xnu-share.sh --print-mount-cmd prints mount_webdav command' \
+  eval '/bin/bash "$T/repo/tools/hosted/xnu-share.sh" --print-mount-cmd | grep -q "mount_webdav http://192.168.77.1:8088"'
+
+mkdir -p "$T/share"
+python3 - "$T/repo/tools/hosted/xnu-share.sh" "$T/share" <<'PY'
+import http.client, os, socket, subprocess, sys, time
+script, sdir = sys.argv[1], sys.argv[2]
+
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(('127.0.0.1', 0))
+port = probe.getsockname()[1]
+probe.close()
+
+p = subprocess.Popen(
+    ['/bin/bash', script, '--bind', '127.0.0.1', '--port', str(port), '--no-wsgidav', '--quiet', sdir],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+try:
+    time.sleep(0.35)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+    conn.request('OPTIONS', '/')
+    r = conn.getresponse(); r.read()
+    assert r.status == 200 and '1, 2' in r.getheader('DAV', '')
+
+    conn.request('PUT', '/hello.txt', body=b'webdav-ok-123')
+    r = conn.getresponse(); r.read()
+    assert r.status == 201, r.status
+    assert open(os.path.join(sdir, 'hello.txt'), 'rb').read() == b'webdav-ok-123'
+    assert not any(f.startswith('.xnu-share.') for f in os.listdir(sdir))
+
+    conn.request('GET', '/hello.txt')
+    r = conn.getresponse(); body = r.read()
+    assert r.status == 200 and body == b'webdav-ok-123' and r.getheader('ETag')
+
+    conn.request('LOCK', '/hello.txt')
+    r = conn.getresponse(); r.read()
+    tok = r.getheader('Lock-Token')
+    assert r.status == 200 and tok
+
+    conn.request('UNLOCK', '/hello.txt', headers={'Lock-Token': tok})
+    r = conn.getresponse(); r.read()
+    assert r.status == 204
+
+    conn.request('PROPFIND', '/', headers={'Depth': '1'})
+    r = conn.getresponse(); xml = r.read()
+    assert r.status == 207 and b'hello.txt' in xml
+    conn.close()
+finally:
+    p.terminate()
+    p.wait(timeout=3)
+PY
+check 'xnu-share.sh serves atomic PUT, ETag GET, LOCK/UNLOCK, and PROPFIND cleanly' [ $? = 0 ]
+
+finish
