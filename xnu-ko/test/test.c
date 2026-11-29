@@ -107,9 +107,11 @@ void fki_regs_set_pc(void *regs, unsigned long pc) {}
 void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name) { return &held; }
 void fki_thread_stop(void *thread) {}
 int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
+void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms) {}
 void fki_thread_wake(void *thread) {}
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
 void *fki_file_open_direct(const char *path, int writable, fki_u64 *size) { return 0; }
@@ -1534,6 +1536,30 @@ static int c_sparse_populate_release_and_cleanup(void)
 	xnu_memd_tick(1);
 	CK(sp_pool_count == 0, "pool should drain to 0 under host pressure");
 	CK(sparse_hdr->balloon_target_chunks > prev_target, "balloon_target_chunks should inflate under pressure");
+
+	/* Guardrail 1: sp_urgent_waiters > 0 allocates even when sparse_pool_chunks==0 & under reserve */
+	sparse_pool_chunks = 0;
+	sp_urgent_waiters = 1;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 1, "urgent waiter should force 1 pool chunk even when eff_pool_want==0");
+	sp_urgent_waiters = 0;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 0, "pool should drain back to 0 once urgent waiter clears");
+	sparse_pool_chunks = 4;
+
+	/* Async free ring: release enqueues to sp_free_ring when memd_thread is active, drained by xnu-memd */
+	host_mem_avail = 16ULL << 30;
+	memd_thread = &held;
+	int held_async = host_chunk_held;
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa2, (unsigned long)&err) == 0 && err == 0,
+	   "async MEM_RELEASE failed err=%lld", err);
+	CK(sp_free_count == 1 && host_chunk_held == held_async,
+	   "async release should enqueue handle without freeing on XNU CPU");
+	xnu_memd_tick(0);
+	CK(sp_free_count == 0 && host_chunk_held == held_async - 1 + sp_pool_count,
+	   "xnu-memd tick did not drain async free ring");
+	memd_thread = 0;
 
 	host_mem_avail = 16ULL << 30; /* > mem_reserve_mb + 512 */
 	sparse_hdr->guest_want_deflate = 1;

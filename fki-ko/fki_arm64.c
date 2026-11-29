@@ -729,55 +729,84 @@ struct fki_chunk2m_args {
 static void fki_chunk2m_alloc_atomic_body(void *p)
 {
 	struct fki_chunk2m_args *a = p;
+	unsigned int order = get_order(SZ_2M);
+	struct page *pg = alloc_pages(a->gfp, order);
 
-	a->pg = alloc_pages(a->gfp, get_order(SZ_2M));
+	if (pg) {
+		if (page_to_phys(pg) & (SZ_2M - 1)) {
+			__free_pages(pg, order);
+			pg = NULL;
+		} else {
+			split_page(pg, order);
+		}
+	}
+	a->pg = pg;
 }
 
 static void fki_chunk2m_alloc_sleep_body(void *p)
 {
 	struct fki_chunk2m_args *a = p;
+	unsigned int order = get_order(SZ_2M);
+	struct page *pg;
 
 	local_irq_enable();
 	preempt_enable();
-	a->pg = alloc_pages(a->gfp, get_order(SZ_2M));
+	pg = alloc_pages(a->gfp, order);
+	if (pg) {
+		if (page_to_phys(pg) & (SZ_2M - 1)) {
+			__free_pages(pg, order);
+			pg = NULL;
+		} else {
+			split_page(pg, order);
+		}
+	}
 	preempt_disable();
 	local_irq_disable();
+	a->pg = pg;
 }
 
 static void fki_chunk2m_free_body(void *p)
 {
-	__free_pages((struct page *)p, get_order(SZ_2M));
+	struct page *pg = p;
+	unsigned long i, nr = 1UL << get_order(SZ_2M);
+
+	for (i = 0; i < nr; i++)
+		__free_page(pg + i);
 }
 
 int fki_chunk2m_alloc(fki_u64 *pa_out, void **va_out, void **handle_out, int atomic)
 {
 	struct fki_chunk2m_args a = { .pg = NULL };
+	unsigned int order = get_order(SZ_2M);
 	bool in_foreign = irqs_disabled() || in_atomic();
-	u64 pa;
 
 	if (!pa_out || !va_out || !handle_out)
 		return -EINVAL;
 	if (atomic) {
-		a.gfp = GFP_NOWAIT | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN;
+		/* Pure non-blocking freelist pop: NO kswapd wakeups, NO direct reclaim, NO compaction, NO __GFP_COMP. */
+		a.gfp = __GFP_ZERO | __GFP_NOWARN;
 		fki_arch_linux_runs(fki_chunk2m_alloc_atomic_body, &a);
 	} else {
-		a.gfp = GFP_KERNEL | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL;
-		if (in_foreign)
+		a.gfp = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL;
+		if (in_foreign) {
 			fki_linux_runs_ext(fki_chunk2m_alloc_sleep_body, &a);
-		else
-			a.pg = alloc_pages(a.gfp, get_order(SZ_2M));
+		} else {
+			struct page *pg = alloc_pages(a.gfp, order);
+
+			if (pg) {
+				if (page_to_phys(pg) & (SZ_2M - 1)) {
+					__free_pages(pg, order);
+					pg = NULL;
+				} else {
+					split_page(pg, order);
+				}
+			}
+			a.pg = pg;
+		}
 	}
 	if (!a.pg)
 		return -ENOMEM;
-	pa = page_to_phys(a.pg);
-	if (pa & (SZ_2M - 1)) {
-		if (in_foreign)
-			fki_arch_linux_runs(fki_chunk2m_free_body, a.pg);
-		else
-			__free_pages(a.pg, get_order(SZ_2M));
-		return -ENOMEM;
-	}
-	*pa_out = pa;
+	*pa_out = page_to_phys(a.pg);
 	*va_out = page_address(a.pg);
 	*handle_out = a.pg;
 	return 0;
@@ -791,7 +820,7 @@ void fki_chunk2m_free(void *handle, int in_foreign)
 	if (in_foreign)
 		fki_arch_linux_runs(fki_chunk2m_free_body, handle);
 	else
-		__free_pages((struct page *)handle, get_order(SZ_2M));
+		fki_chunk2m_free_body(handle);
 }
 EXPORT_SYMBOL(fki_chunk2m_free);
 

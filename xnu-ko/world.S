@@ -437,7 +437,7 @@ xnu_el1_vectors:
 	.endr
 
 .macro SAVE_VBAR_FRAME
-	sub	sp, sp, #272
+	sub	sp, sp, #800
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
 	stp	x4, x5, [sp, #32]
@@ -458,11 +458,51 @@ xnu_el1_vectors:
 	str	x0, [sp, #248]
 	mrs	x0, elr_el1
 	str	x0, [sp, #256]
+	mrs	x1, fpsr
+	mrs	x2, fpcr
+	stp	x1, x2, [sp, #272]
+	stp	q0, q1, [sp, #288]
+	stp	q2, q3, [sp, #320]
+	stp	q4, q5, [sp, #352]
+	stp	q6, q7, [sp, #384]
+	stp	q8, q9, [sp, #416]
+	stp	q10, q11, [sp, #448]
+	stp	q12, q13, [sp, #480]
+	stp	q14, q15, [sp, #512]
+	stp	q16, q17, [sp, #544]
+	stp	q18, q19, [sp, #576]
+	stp	q20, q21, [sp, #608]
+	stp	q22, q23, [sp, #640]
+	stp	q24, q25, [sp, #672]
+	stp	q26, q27, [sp, #704]
+	stp	q28, q29, [sp, #736]
+	stp	q30, q31, [sp, #768]
+	/* PAN on, matching xnu_fault_tramp; eret restores the faulting context's PSTATE (PAN included). */
+	.inst	0xd500419f		/* msr pan, #1 */
 .endm
 
 .macro RESTORE_VBAR_FRAME
 	ldr	x0, [sp, #248]
 	msr	spsr_el1, x0
+	ldp	x1, x2, [sp, #272]
+	msr	fpsr, x1
+	msr	fpcr, x2
+	ldp	q0, q1, [sp, #288]
+	ldp	q2, q3, [sp, #320]
+	ldp	q4, q5, [sp, #352]
+	ldp	q6, q7, [sp, #384]
+	ldp	q8, q9, [sp, #416]
+	ldp	q10, q11, [sp, #448]
+	ldp	q12, q13, [sp, #480]
+	ldp	q14, q15, [sp, #512]
+	ldp	q16, q17, [sp, #544]
+	ldp	q18, q19, [sp, #576]
+	ldp	q20, q21, [sp, #608]
+	ldp	q22, q23, [sp, #640]
+	ldp	q24, q25, [sp, #672]
+	ldp	q26, q27, [sp, #704]
+	ldp	q28, q29, [sp, #736]
+	ldp	q30, q31, [sp, #768]
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -479,7 +519,7 @@ xnu_el1_vectors:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #272
+	add	sp, sp, #800
 	eret
 .endm
 

@@ -192,11 +192,15 @@ void fki_kick_cpu(int cpu);
  * fn should loop on !fki_thread_should_stop() and sleep with fki_msleep().
  */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name);
+/* Start a helper thread pinned to a true non-XNU host CPU (outside cpu_list). */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name);
 void fki_thread_stop(void *thread);
 int fki_thread_should_stop(void);
 /* In a helper thread: sleep until *flag is non-zero or the thread is told to stop; fki_thread_wake() wakes it (callable
  * with interrupts off, after setting the flag) */
 void fki_thread_wait(const volatile unsigned long *flag);
+/* Sleep up to ms milliseconds or until *flag is non-zero / woken via fki_thread_wake() / stop requested. */
+void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms);
 void fki_thread_wake(void *thread);
 void fki_msleep(unsigned int ms);
 /*

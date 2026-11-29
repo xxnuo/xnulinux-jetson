@@ -132,6 +132,47 @@ void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name)
 }
 EXPORT_SYMBOL(fki_thread_start);
 
+static bool fki_cpu_in_list(int cpu)
+{
+	int i;
+
+	for (i = 0; i < cpu_list_n; i++) {
+		if (cpu_list[i] == cpu)
+			return true;
+	}
+	return false;
+}
+
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name)
+{
+	struct task_struct *t;
+	int cpu, host_cpu = -1;
+
+	if (cpu_list_n > 0) {
+		for_each_online_cpu(cpu) {
+			if (!fki_cpu_in_list(cpu)) {
+				host_cpu = cpu;
+				break;
+			}
+		}
+	} else {
+		host_cpu = cpumask_last(cpu_online_mask);
+	}
+	t = kthread_create(fn, arg, "%s", name);
+	if (IS_ERR(t))
+		return NULL;
+	if (host_cpu >= 0 && host_cpu < nr_cpu_ids && cpu_online(host_cpu)) {
+		kthread_bind(t, host_cpu);
+		pr_info("fki: started host thread %s on Linux CPU %d\n", name, host_cpu);
+	} else {
+		pr_info("fki: started host thread %s (unbound)\n", name);
+	}
+	get_task_struct(t);
+	wake_up_process(t);
+	return t;
+}
+EXPORT_SYMBOL(fki_thread_start_host);
+
 void fki_thread_stop(void *thread)
 {
 	if (thread) {
@@ -158,6 +199,19 @@ void fki_thread_wait(const volatile unsigned long *flag)
 	__set_current_state(TASK_RUNNING);
 }
 EXPORT_SYMBOL(fki_thread_wait);
+
+void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms)
+{
+	unsigned long timeout = msecs_to_jiffies(ms);
+
+	if (!timeout)
+		timeout = 1;
+	set_current_state(TASK_INTERRUPTIBLE);
+	if ((!flag || !READ_ONCE(*flag)) && !kthread_should_stop())
+		schedule_timeout(timeout);
+	__set_current_state(TASK_RUNNING);
+}
+EXPORT_SYMBOL(fki_thread_wait_timeout);
 
 void fki_thread_wake(void *thread)
 {

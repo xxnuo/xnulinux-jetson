@@ -44,7 +44,7 @@ static int balloon_target_mb = -1;	/* -1: auto closed-loop; >= 0: manual MiB ove
 module_param(balloon_target_mb, int, 0644);
 static int balloon_auto_scavenge = 1;
 module_param(balloon_auto_scavenge, int, 0644);
-static int sparse_pool_chunks = 16;
+static int sparse_pool_chunks = 64;
 module_param(sparse_pool_chunks, int, 0644);
 static unsigned long mem_populated_mb, mem_balloon_mb;
 static unsigned long mem_populate_hits, mem_release_hits, mem_physmap_faults;
@@ -409,6 +409,7 @@ module_param(vm16k, int, 0444);
 
 /* ---- Scheme B: 2 MiB sparse XPA <-> HPA demand allocator + xnu-memd ---- */
 #define SPARSE_POOL_MAX 128
+#define SPARSE_FREE_RING_MAX 512
 #define SPARSE_MIN_GUEST_CHUNKS 768U	/* keep >= 1536 MiB available to macOS */
 #define SPARSE_EMERGENCY_FLOOR_MB 1024ULL
 #define SPARSE_HYSTERESIS_MB 512ULL
@@ -433,6 +434,10 @@ static u64_t sp_pm_pa, sp_pm_va, sp_pm_len, sp_pm_end, sp_pm_l2_attrs;
 static u64_t sp_populated_chunks;
 static struct sparse_pool_ent sp_pool[SPARSE_POOL_MAX];
 static int sp_pool_count;
+static void *sp_free_ring[SPARSE_FREE_RING_MAX];
+static int sp_free_count;
+static int sp_urgent_waiters;
+static int sp_memd_oom;
 static void *memd_thread;
 static volatile unsigned long memd_wake_flag;
 static unsigned int sp_surplus_ticks;
@@ -548,6 +553,22 @@ static void sparse_install_chunk_locked(u32_t idx, fki_u64 hpa, void *handle, in
 	}
 }
 
+static inline void sparse_wake_memd(void)
+{
+	WRITE_ONCE(memd_wake_flag, 1);
+	if (memd_thread)
+		fki_thread_wake(memd_thread);
+}
+
+static inline int sparse_enqueue_free_locked(void *handle)
+{
+	if (memd_thread && sp_free_count < SPARSE_FREE_RING_MAX) {
+		sp_free_ring[sp_free_count++] = handle;
+		return 1;
+	}
+	return 0;
+}
+
 static void sparse_emergency_bump_balloon(u64_t avail_mb)
 {
 	if (READ_ONCE(balloon_target_mb) >= 0 || !sparse_hdr)
@@ -568,7 +589,52 @@ static void sparse_emergency_bump_balloon(u64_t avail_mb)
 		next = cap;
 	if (next > cur)
 		WRITE_ONCE(sparse_hdr->balloon_target_chunks, next);
-	WRITE_ONCE(memd_wake_flag, 1);
+	sparse_wake_memd();
+}
+
+static long sparse_commit_chunk(u32_t idx, fki_u64 hpa, void *cva, void *handle)
+{
+	unsigned long flags;
+	int enqueued = 0;
+
+	if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
+		sparse_lock_irqsave(flags);
+		enqueued = sparse_enqueue_free_locked(handle);
+		sparse_unlock_irqrestore(flags);
+		if (enqueued)
+			sparse_wake_memd();
+		else
+			fki_chunk2m_free(handle, 1);
+		return -12;
+	}
+
+	sparse_lock_irqsave(flags);
+	if (sparse_x2h[idx] != 0) {
+		/* Another CPU populated idx concurrently; recycle into pool or async free ring */
+		int want = READ_ONCE(sparse_pool_chunks);
+		if (want > SPARSE_POOL_MAX)
+			want = SPARSE_POOL_MAX;
+		if (sp_pool_count < want) {
+			sp_pool[sp_pool_count].hpa = hpa;
+			sp_pool[sp_pool_count].va = cva;
+			sp_pool[sp_pool_count].handle = handle;
+			sp_pool_count++;
+			handle = 0;
+		} else if (sparse_enqueue_free_locked(handle)) {
+			enqueued = 1;
+			handle = 0;
+		}
+		sparse_unlock_irqrestore(flags);
+		if (enqueued)
+			sparse_wake_memd();
+		if (handle)
+			fki_chunk2m_free(handle, 1);
+		return 0;
+	}
+	sparse_install_chunk_locked(idx, hpa, handle, 0);
+	sparse_unlock_irqrestore(flags);
+	sparse_wake_memd();
+	return 0;
 }
 
 static long xnu_sparse_populate_chunk(u32_t idx)
@@ -576,14 +642,17 @@ static long xnu_sparse_populate_chunk(u32_t idx)
 	unsigned long flags;
 	fki_u64 hpa = 0, total_b = 0, avail_b = 0;
 	void *cva = 0, *handle = 0;
-	int err;
+	int err, pool_want, need_wake;
 
 	if (!sparse_active || !sparse_x2h || !sparse_h2x || !sparse_handles || idx >= sp_total_chunks)
 		return -22;
 	if (likely(sp_load_u64_acq(&sparse_x2h[idx]) != 0))
 		return 0;
 
-	/* Tier 1: O(1) pop from pre-zeroed pool maintained by xnu-memd */
+	/* Tier 1: O(1) pop from pre-zeroed pool maintained by xnu-memd on a non-XNU host CPU */
+	pool_want = READ_ONCE(sparse_pool_chunks);
+	if (pool_want > SPARSE_POOL_MAX)
+		pool_want = SPARSE_POOL_MAX;
 	sparse_lock_irqsave(flags);
 	if (sparse_x2h[idx] != 0) {
 		sparse_unlock_irqrestore(flags);
@@ -592,8 +661,10 @@ static long xnu_sparse_populate_chunk(u32_t idx)
 	if (sp_pool_count > 0) {
 		struct sparse_pool_ent e = sp_pool[--sp_pool_count];
 		sparse_install_chunk_locked(idx, e.hpa, e.handle, 1);
+		need_wake = (sp_pool_count < (pool_want >> 1) || sp_pool_count < 8);
 		sparse_unlock_irqrestore(flags);
-		WRITE_ONCE(memd_wake_flag, 1);
+		if (need_wake)
+			sparse_wake_memd();
 		return 0;
 	}
 	mem_pool_misses++;
@@ -616,43 +687,64 @@ static long xnu_sparse_populate_chunk(u32_t idx)
 			sparse_emergency_bump_balloon(avail_mb);
 	}
 
-	/* Tier 2: non-blocking GFP_NOWAIT order-9 allocation (outside lock) */
+	/* Tier 2: pure non-blocking buddy freelist pop (no kswapd wakeup, no direct reclaim, no compaction) */
 	err = fki_chunk2m_alloc(&hpa, &cva, &handle, 1);
-	/* Tier 3: sleeping GFP_KERNEL fallback via fki_linux_runs (outside lock) */
-	if (err != 0) {
-		err = fki_chunk2m_alloc(&hpa, &cva, &handle, 0);
-		if (err != 0) {
-			WRITE_ONCE(memd_wake_flag, 1);
-			return -12;
+	if (err == 0)
+		return sparse_commit_chunk(idx, hpa, cva, handle);
+
+	/*
+	 * Tier 3: NEVER run blocking/compacting alloc_pages(GFP_KERNEL, 9) on an XNU CPU (avoids AB-BA
+	 * deadlock with lru_add_drain_all/drain_all_pages flush_work). Delegate to xnu-memd on the non-XNU
+	 * host CPU and yield IRQs/preemption via fki_yield() while waiting.
+	 */
+	if (memd_thread) {
+		u64_t deadline = fki_counter() + fki_counter_frequency() * 2ULL;
+
+		sparse_lock_irqsave(flags);
+		sp_urgent_waiters++;
+		WRITE_ONCE(sp_memd_oom, 0);
+		sparse_unlock_irqrestore(flags);
+		sparse_wake_memd();
+
+		for (;;) {
+			int oom;
+
+			fki_yield();
+			sparse_lock_irqsave(flags);
+			if (sparse_x2h[idx] != 0) {
+				if (sp_urgent_waiters > 0)
+					sp_urgent_waiters--;
+				sparse_unlock_irqrestore(flags);
+				return 0;
+			}
+			if (sp_pool_count > 0) {
+				struct sparse_pool_ent e = sp_pool[--sp_pool_count];
+				sparse_install_chunk_locked(idx, e.hpa, e.handle, 0);
+				if (sp_urgent_waiters > 0)
+					sp_urgent_waiters--;
+				sparse_unlock_irqrestore(flags);
+				sparse_wake_memd();
+				return 0;
+			}
+			oom = READ_ONCE(sp_memd_oom);
+			sparse_unlock_irqrestore(flags);
+
+			if (oom || READ_ONCE(stop_run) || fki_counter() >= deadline) {
+				sparse_lock_irqsave(flags);
+				if (sp_urgent_waiters > 0)
+					sp_urgent_waiters--;
+				sparse_unlock_irqrestore(flags);
+				return -12;
+			}
+			sparse_wake_memd();
 		}
-	}
-	if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
-		fki_chunk2m_free(handle, 1);
-		return -12;
 	}
 
-	sparse_lock_irqsave(flags);
-	if (sparse_x2h[idx] != 0) {
-		/* Another CPU populated idx concurrently; keep extra chunk in pool if there is room */
-		int want = READ_ONCE(sparse_pool_chunks);
-		if (want > SPARSE_POOL_MAX)
-			want = SPARSE_POOL_MAX;
-		if (sp_pool_count < want) {
-			sp_pool[sp_pool_count].hpa = hpa;
-			sp_pool[sp_pool_count].va = cva;
-			sp_pool[sp_pool_count].handle = handle;
-			sp_pool_count++;
-			handle = 0;
-		}
-		sparse_unlock_irqrestore(flags);
-		if (handle)
-			fki_chunk2m_free(handle, 1);
-		return 0;
-	}
-	sparse_install_chunk_locked(idx, hpa, handle, 0);
-	sparse_unlock_irqrestore(flags);
-	WRITE_ONCE(memd_wake_flag, 1);
-	return 0;
+	/* Fallback only when xnu-memd is not running (e.g., user-space unit tests / early boot) */
+	err = fki_chunk2m_alloc(&hpa, &cva, &handle, 0);
+	if (err != 0)
+		return -12;
+	return sparse_commit_chunk(idx, hpa, cva, handle);
 }
 
 static long xnu_sparse_release_chunk(u32_t idx)
@@ -661,6 +753,7 @@ static long xnu_sparse_release_chunk(u32_t idx)
 	u64_t hpa, pm_va = 0, hc;
 	void *handle;
 	unsigned long long *tte2;
+	int enqueued = 0;
 
 	if (!sparse_active || !sparse_x2h || !sparse_h2x || !sparse_handles || idx >= sp_total_chunks)
 		return -22;
@@ -691,10 +784,31 @@ static long xnu_sparse_release_chunk(u32_t idx)
 		WRITE_ONCE(sparse_hdr->mem_populated_chunks, sp_populated_chunks);
 		WRITE_ONCE(sparse_hdr->mem_release_hits, mem_release_hits);
 	}
+	enqueued = sparse_enqueue_free_locked(handle);
 	sparse_unlock_irqrestore(flags);
 
-	fki_chunk2m_free(handle, 1);
+	if (enqueued)
+		sparse_wake_memd();
+	else
+		fki_chunk2m_free(handle, 1);
 	return 0;
+}
+
+static void xnu_memd_drain_free_ring(void)
+{
+	unsigned long flags;
+
+	for (;;) {
+		void *handle = 0;
+
+		sparse_lock_irqsave(flags);
+		if (sp_free_count > 0)
+			handle = sp_free_ring[--sp_free_count];
+		sparse_unlock_irqrestore(flags);
+		if (!handle)
+			break;
+		fki_chunk2m_free(handle, 0);
+	}
 }
 
 static void sparse_sync_physmap_after_tables(void)
@@ -720,9 +834,10 @@ static void sparse_sync_physmap_after_tables(void)
 	sparse_unlock_irqrestore(flags);
 }
 
-static void xnu_memd_pool_adjust(int eff_want)
+static void xnu_memd_pool_adjust(int eff_want, int urgent)
 {
 	unsigned long flags;
+	int alloc_failed = 0;
 
 	if (eff_want < 0)
 		eff_want = 0;
@@ -742,8 +857,8 @@ static void xnu_memd_pool_adjust(int eff_want)
 		fki_chunk2m_free(handle, 0);
 	}
 
-	/* Refill up to eff_want chunks (outside sparse_lock) */
-	for (int added = 0; added < 16; added++) {
+	/* Refill up to eff_want chunks on the non-XNU host CPU (outside sparse_lock) */
+	for (int added = 0; added < 64; added++) {
 		int cur;
 		fki_u64 hpa = 0;
 		void *cva = 0, *handle = 0;
@@ -753,10 +868,13 @@ static void xnu_memd_pool_adjust(int eff_want)
 		sparse_unlock_irqrestore(flags);
 		if (cur >= eff_want)
 			break;
-		if (fki_chunk2m_alloc(&hpa, &cva, &handle, 0) != 0)
+		if (fki_chunk2m_alloc(&hpa, &cva, &handle, 0) != 0) {
+			alloc_failed = 1;
 			break;
+		}
 		if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
 			fki_chunk2m_free(handle, 0);
+			alloc_failed = 1;
 			break;
 		}
 		sparse_lock_irqsave(flags);
@@ -765,6 +883,7 @@ static void xnu_memd_pool_adjust(int eff_want)
 			sp_pool[sp_pool_count].va = cva;
 			sp_pool[sp_pool_count].handle = handle;
 			sp_pool_count++;
+			WRITE_ONCE(sp_memd_oom, 0);
 			handle = 0;
 		}
 		sparse_unlock_irqrestore(flags);
@@ -773,16 +892,26 @@ static void xnu_memd_pool_adjust(int eff_want)
 			break;
 		}
 	}
+
+	if (urgent && alloc_failed) {
+		sparse_lock_irqsave(flags);
+		if (sp_pool_count == 0)
+			WRITE_ONCE(sp_memd_oom, 1);
+		sparse_unlock_irqrestore(flags);
+	}
 }
 
 static void xnu_memd_tick(int do_pressure)
 {
 	fki_u64 total_b = 0, avail_b = 0;
 	u64_t avail_mb = 0;
-	int resv, manual_mb, scavenge, pool_want, eff_pool_want;
+	int resv, manual_mb, scavenge, pool_want, eff_pool_want, urgent;
 
 	if (!sparse_active || !sparse_hdr)
 		return;
+
+	/* Free released chunks on the non-XNU host CPU first so buddy sees them immediately */
+	xnu_memd_drain_free_ring();
 
 	fki_mem_info(&total_b, &avail_b);
 	avail_mb = avail_b >> 20;
@@ -801,6 +930,19 @@ static void xnu_memd_tick(int do_pressure)
 	eff_pool_want = pool_want;
 	if (total_b > 0 && avail_mb < (u64_t)resv + SPARSE_HYSTERESIS_MB)
 		eff_pool_want = 0;
+
+	/* Guardrail: avoid Tier 3 <-> eff_pool_want==0 livelock while respecting 1024 MiB floor */
+	urgent = READ_ONCE(sp_urgent_waiters);
+	if (urgent > 0) {
+		if (total_b > 0 && avail_mb < SPARSE_EMERGENCY_FLOOR_MB) {
+			WRITE_ONCE(sp_memd_oom, 1);
+		} else {
+			if (eff_pool_want < urgent)
+				eff_pool_want = urgent;
+			if (eff_pool_want > SPARSE_POOL_MAX)
+				eff_pool_want = SPARSE_POOL_MAX;
+		}
+	}
 
 	if (do_pressure) {
 		u32_t max_b = sparse_max_balloon_chunks();
@@ -859,29 +1001,30 @@ static void xnu_memd_tick(int do_pressure)
 		}
 	}
 
-	xnu_memd_pool_adjust(eff_pool_want);
+	xnu_memd_pool_adjust(eff_pool_want, urgent > 0);
 }
 
 static int xnu_memd_fn(void *arg)
 {
-	unsigned int slice = 0;
+	u64_t interval = fki_counter_frequency() / 4ULL;	/* 250 ms */
+	u64_t last_pressure = fki_counter();
 
 	(void)arg;
 	/* Initial pool warm-up and header sync */
 	xnu_memd_tick(1);
 	while (!fki_thread_should_stop()) {
-		fki_msleep(50);
+		u64_t now;
+		int do_pressure;
+
+		fki_thread_wait_timeout(&memd_wake_flag, 250);
 		if (fki_thread_should_stop())
 			break;
-		slice++;
-		if (slice >= 5U) {
-			slice = 0;
-			WRITE_ONCE(memd_wake_flag, 0);
-			xnu_memd_tick(1);
-		} else if (READ_ONCE(memd_wake_flag)) {
-			WRITE_ONCE(memd_wake_flag, 0);
-			xnu_memd_tick(0);
-		}
+		WRITE_ONCE(memd_wake_flag, 0);
+		now = fki_counter();
+		do_pressure = (now - last_pressure >= interval);
+		if (do_pressure)
+			last_pressure = now;
+		xnu_memd_tick(do_pressure);
 	}
 	return 0;
 }
@@ -1035,6 +1178,14 @@ static void sparse_detach_va(void)
 
 static void sparse_free_all(void)
 {
+	for (int i = 0; i < sp_free_count; i++) {
+		if (sp_free_ring[i])
+			fki_chunk2m_free(sp_free_ring[i], 0);
+		sp_free_ring[i] = 0;
+	}
+	sp_free_count = 0;
+	sp_urgent_waiters = 0;
+	sp_memd_oom = 0;
 	for (int i = 0; i < sp_pool_count; i++) {
 		if (sp_pool[i].handle)
 			fki_chunk2m_free(sp_pool[i].handle, 0);
@@ -1601,6 +1752,18 @@ static noinline long disk_rw_direct(struct linux64_rw_req *q)
 			else
 				__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
 						 : "=r"(par) : "r"(va) : "memory");
+			if ((par & 1ULL) && sparse_mem && sp_pm_len && va >= sp_pm_va && va < sp_pm_end) {
+				u64_t xpa = sp_pm_pa + ((va - sp_pm_va) & ~LINUX64_SPARSE_CHUNK_MASK);
+				if (xpa >= sp_xpa_base && xpa - sp_xpa_base < sp_total_size &&
+				    xnu_sparse_populate_chunk((u32_t)((xpa - sp_xpa_base) >> LINUX64_SPARSE_SHIFT)) == 0) {
+					if (!q->write)
+						__asm__ volatile("at s1e1w, %1\n\tisb\n\tmrs %0, par_el1"
+								 : "=r"(par) : "r"(va) : "memory");
+					else
+						__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+								 : "=r"(par) : "r"(va) : "memory");
+				}
+			}
 			if (par & 1ULL)
 				goto fallback;
 			pa = par & 0x0000fffffffff000ULL;
@@ -3774,7 +3937,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		if (xnu_fb_ready() && fb_dump && fb_dump[0] && fb_dump_ms > 0)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
 		if (sparse_mem && sparse_active)
-			memd_thread = fki_thread_start(xnu_memd_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-memd");
+			memd_thread = fki_thread_start_host(xnu_memd_fn, 0, "xnu-memd");
 		xnu_fb_register();
 	}
 	{
