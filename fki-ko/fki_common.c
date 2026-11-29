@@ -132,6 +132,47 @@ void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name)
 }
 EXPORT_SYMBOL(fki_thread_start);
 
+static bool fki_cpu_in_list(int cpu)
+{
+	int i;
+
+	for (i = 0; i < cpu_list_n; i++) {
+		if (cpu_list[i] == cpu)
+			return true;
+	}
+	return false;
+}
+
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name)
+{
+	struct task_struct *t;
+	int cpu, host_cpu = -1;
+
+	if (cpu_list_n > 0) {
+		for_each_online_cpu(cpu) {
+			if (!fki_cpu_in_list(cpu)) {
+				host_cpu = cpu;
+				break;
+			}
+		}
+	} else {
+		host_cpu = cpumask_last(cpu_online_mask);
+	}
+	t = kthread_create(fn, arg, "%s", name);
+	if (IS_ERR(t))
+		return NULL;
+	if (host_cpu >= 0 && host_cpu < nr_cpu_ids && cpu_online(host_cpu)) {
+		kthread_bind(t, host_cpu);
+		pr_info("fki: started host thread %s on Linux CPU %d\n", name, host_cpu);
+	} else {
+		pr_info("fki: started host thread %s (unbound)\n", name);
+	}
+	get_task_struct(t);
+	wake_up_process(t);
+	return t;
+}
+EXPORT_SYMBOL(fki_thread_start_host);
+
 void fki_thread_stop(void *thread)
 {
 	if (thread) {
@@ -159,10 +200,28 @@ void fki_thread_wait(const volatile unsigned long *flag)
 }
 EXPORT_SYMBOL(fki_thread_wait);
 
+void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms)
+{
+	unsigned long timeout = msecs_to_jiffies(ms);
+
+	if (!timeout)
+		timeout = 1;
+	set_current_state(TASK_INTERRUPTIBLE);
+	if ((!flag || !READ_ONCE(*flag)) && !kthread_should_stop())
+		schedule_timeout(timeout);
+	__set_current_state(TASK_RUNNING);
+}
+EXPORT_SYMBOL(fki_thread_wait_timeout);
+
+static void fki_thread_wake_body(void *p)
+{
+	wake_up_process((struct task_struct *)p);
+}
+
 void fki_thread_wake(void *thread)
 {
 	if (thread)
-		wake_up_process(thread);
+		fki_arch_linux_runs(fki_thread_wake_body, thread);
 }
 EXPORT_SYMBOL(fki_thread_wake);
 
@@ -761,6 +820,36 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 	return ret < 0 && !done ? ret : (long)done;
 }
 
+static void fki_file_sync_thunk(void *p)
+{
+	struct fki_file_args *a = p;
+
+	local_irq_enable();
+	preempt_enable();
+	a->ret = vfs_fsync(a->file, 0);
+	preempt_disable();
+	local_irq_disable();
+}
+
+long fki_file_sync(void *file)
+{
+	struct fki_file_args a = { .file = file, .ret = -EIO };
+
+	if (!file)
+		return -EBADF;
+	fki_linux_runs(fki_file_sync_thunk, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_file_sync);
+
+long fki_file_fsync(void *file)
+{
+	if (!file)
+		return -EBADF;
+	return vfs_fsync(file, 0);
+}
+EXPORT_SYMBOL(fki_file_fsync);
+
 struct fki_file_direct_args {
 	void *file;
 	void *dio_file;
@@ -866,36 +955,6 @@ static long fki_file_rw_direct_body(const struct fki_file_direct_args *a)
 	}
 	return ret < 0 && !done ? ret : (long)done;
 }
-
-static void fki_file_sync_thunk(void *p)
-{
-	struct fki_file_args *a = p;
-
-	local_irq_enable();
-	preempt_enable();
-	a->ret = vfs_fsync(a->file, 0);
-	preempt_disable();
-	local_irq_disable();
-}
-
-long fki_file_sync(void *file)
-{
-	struct fki_file_args a = { .file = file, .ret = -EIO };
-
-	if (!file)
-		return -EBADF;
-	fki_linux_runs(fki_file_sync_thunk, &a);
-	return a.ret;
-}
-EXPORT_SYMBOL(fki_file_sync);
-
-long fki_file_fsync(void *file)
-{
-	if (!file)
-		return -EBADF;
-	return vfs_fsync(file, 0);
-}
-EXPORT_SYMBOL(fki_file_fsync);
 
 static void fki_file_rw_direct_thunk(void *p)
 {
@@ -1006,6 +1065,20 @@ int fki_file_discard(void *file, fki_u64 off, unsigned long len)
 }
 EXPORT_SYMBOL(fki_file_discard);
 
+int fki_file_has_data(void *file, fki_u64 off)
+{
+	struct file *f = file;
+	struct inode *inode;
+
+	if (!f)
+		return 0;
+	inode = file_inode(f);
+	if (!inode || !S_ISREG(inode->i_mode))
+		return 1;
+	return i_size_read(inode) > (loff_t)off;
+}
+EXPORT_SYMBOL(fki_file_has_data);
+
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	loff_t pos = off;
@@ -1045,7 +1118,7 @@ static int __init fki_init(void)
 	strscpy(dev->name, "xnu0", IFNAMSIZ);
 	dev->netdev_ops = &fki_net_ops;
 	eth_hw_addr_random(dev);
-	dev->min_mtu = 68;
+	dev->min_mtu = ETH_MIN_MTU;
 	dev->max_mtu = 9000;
 	err = register_netdev(dev);
 	if (err) {

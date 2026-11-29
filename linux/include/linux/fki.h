@@ -161,9 +161,7 @@ void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
  */
 long fki_net_send(const void *frame, unsigned long len);
 long fki_net_recv(void *buf, unsigned long len);
-long fki_net_recv_batch(void *buf, unsigned long len);
 long fki_net_pending(void);
-void fki_net_set_rx_notify(void (*fn)(void));
 /* Keep the calling task on one CPU (the hosted kernel sees that CPU's MPIDR). */
 int fki_bind_cpu(int cpu);
 /* CPUs: how many are online, and a CPU's MPIDR (from ordinary Linux context) */
@@ -206,13 +204,7 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  * (with IRQs off again), and returns the bytes moved or a negative errno.
  */
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
-void *fki_file_open_direct(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
-long fki_file_rw_direct(void *file, void *dio_file, int write, void *buf, unsigned long len, fki_u64 off);
-long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
-			      void * const *linux_pages, unsigned int nr_pages,
-			      unsigned long len, fki_u64 off);
-int fki_file_discard(void *file, fki_u64 off, unsigned long len);
 /* What was written to a host file goes to stable storage (fsync); from inside fki_enter(), as fki_file_rw. 0 or -errno. */
 long fki_file_sync(void *file);
 /* Flush a host file to stable storage from ordinary Linux context (not inside fki_enter()); 0 or -errno. */
