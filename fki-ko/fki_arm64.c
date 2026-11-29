@@ -62,6 +62,10 @@ static unsigned long p_stext, p_end;
 static u64 *p_kimage_voffset;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
+static int allow_vhe;
+module_param(allow_vhe, int, 0444);
+MODULE_PARM_DESC(allow_vhe, "Allow running under VHE EL2 via EL1-alias registers (default 0)");
+
 static int fki_resolve(void)
 {
 	static unsigned long (*lookup)(const char *);
@@ -645,8 +649,11 @@ int fki_arch_init(void)
 	 *   off on the first entry.
 	 */
 	if (is_kernel_in_hyp_mode()) {
-		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
-		return -ENODEV;
+		if (!allow_vhe) {
+			pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, pass allow_vhe=1, or use a guest\n");
+			return -ENODEV;
+		}
+		pr_info("fki: Linux runs at EL2 (VHE); allow_vhe=1 enables EL1-alias execution\n");
 	}
 	if (!system_supports_address_auth()) {
 		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
