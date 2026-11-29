@@ -285,13 +285,19 @@ private:
     uint32_t fSurfaceFormat;
     bool fDisplayOn;
     uint64_t fFrames;
-    uint64_t fLayerShape;             // bring-up: the layers of the last swap, logged when they change
+    uint64_t fMainLayerShape;         // bring-up: main desktop surface geometry/format, logged only on mode/format change
+    uint64_t fCursorLayerShape;       // bring-up: cursor surface geometry/format, logged only when cursor size/format changes
     uint64_t fLastLit, fLastCenter;   // bring-up: lit pixels and centre pixel of the last frame shown
     uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
     uint64_t fPrepareNs, fReadNs, fConvertNs, fWriteNs;   // diagnostic: the parts of fCopyNs
+    uint64_t fDirtyRowsTotal, fTotalRowsTotal;            // diagnostic: rows written vs scanned in BGRA dirty-row copy
+    uint64_t *fRowHash;                                   // per-row 64-bit hashes in cacheable DRAM (never read from WC fScanout)
+    uint64_t fRowHashCap;                                 // allocated entries in fRowHash
+    uint64_t fScanoutWidth, fScanoutHeight;               // last copied BGRA geometry for dirty-row diffing
+    bool fScanoutSynced;                                  // true once fScanout + fRowHash hold a valid full BGRA frame
     // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn); readBytes of each row of an
     // unmapped descriptor was most of the copy's time.
     struct SurfaceMap {
@@ -436,6 +442,13 @@ void XnuDisplay::stop(IOService *provider)
     fCursorSurface = nullptr;
     OSSafeReleaseNULL(fScanoutMap);
     fScanout = nullptr;
+    if (fRowHash)
+        IOFree(fRowHash, fRowHashCap * sizeof(uint64_t));
+    fRowHash = nullptr;
+    fRowHashCap = 0;
+    fScanoutSynced = false;
+    fScanoutWidth = 0;
+    fScanoutHeight = 0;
 }
 
 // Called by IOMobileFramebufferLegacy::start before it creates the default surface and registers the service (it tests bit 0).
@@ -535,37 +548,34 @@ IOReturn XnuDisplay::swap_begin_gated()
     }
     if (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         fStalled++;
-    if (++fTicks % (10 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // about every 10 s while swaps arrive
+    if (++fTicks % (60 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // every ~60 s while swaps arrive
         fReported = fSubmitted + fFrames + fDropped + fStalled;
-        IOLog("XnuDisplay: %llu swaps submitted, %llu shown, %llu dropped, %llu ticks stalled (current %p), last frame %llu lit centre %#llx; "
-              "%llu copies mean %llu us (prepare %llu read %llu convert %llu write %llu) max %llu us, %llu waits released\n",
-              fSubmitted, fFrames, fDropped, fStalled, at<IOMFBSwapIORequest *>(this, kCurrentSwap), fLastLit, fLastCenter,
+        IOLog("XnuDisplay: %llu swaps (%llu shown %llu drop %llu stall), %llu copies mean %llu us (prep %llu rd %llu cvt %llu wr %llu) max %llu us (dirty %llu/%llu rows), %llu skipped, peak %llu fps, %llu waits rel\n",
+              fSubmitted, fFrames, fDropped, fStalled,
               fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0, fCopies ? fPrepareNs / fCopies / 1000 : 0,
               fCopies ? fReadNs / fCopies / 1000 : 0, fCopies ? fConvertNs / fCopies / 1000 : 0, fCopies ? fWriteNs / fCopies / 1000 : 0,
-              fCopyMaxNs / 1000, fWaitReleased);
-        if (fCopiesSkipped)
-            IOLog("XnuDisplay: %llu copies skipped for newer ones\n", fCopiesSkipped);
+              fCopyMaxNs / 1000, fDirtyRowsTotal, fTotalRowsTotal, fCopiesSkipped, fPeakFps, fWaitReleased);
+        if (fFenceWaits || fWakeLate || fVBLLate) {
+            IOLog("XnuDisplay: waits: %llu fence mean %llu us max %llu us; sched wake>20ms %llu (%llu ms) vbl>20ms %llu (%llu ms)\n",
+                  fFenceWaits, fFenceWaits ? fFenceWaitNs / fFenceWaits / 1000 : 0, fFenceWaitMaxNs / 1000,
+                  fWakeLate, fWakeMaxNs / 1000000, fVBLLate, fVBLLateMaxNs / 1000000);
+        }
         if (fFlushes)
             IOLog("XnuDisplay: %llu virtio-gpu flushes mean %llu us max %llu us, %llu commands; %llu frame gaps of 50-500 ms, longest %llu ms\n",
                   fFlushes, fFlushNs / fFlushes / 1000, fFlushMaxNs / 1000, fGpu.commands(), fHitches, fFrameGapMaxNs / 1000000);
         if (fCursorUpdates)
             IOLog("XnuDisplay: cursor %ux%u, %llu image updates, %llu moves, position %d,%d\n",
                 fCursorWidth, fCursorHeight, fCursorUpdates, fCursorMoves, fCursorOffsetX, fCursorOffsetY);
-        IOLog("XnuDisplay: at most %llu frames in a second\n", fPeakFps);
-        if (fFenceWaits)
-            IOLog("XnuDisplay: %llu swaps from submit to programmed mean %llu us max %llu us\n", fFenceWaits,
-                  fFenceWaitNs / fFenceWaits / 1000, fFenceWaitMaxNs / 1000);
         fFenceWaits = fFenceWaitNs = fFenceWaitMaxNs = 0;
         if (fGpuWaits)
             IOLog("XnuDisplay: %llu frames waited for their GPU work, mean %llu us max %llu us, %llu given up\n", fGpuWaits,
                   fGpuWaitNs / fGpuWaits / 1000, fGpuWaitMaxNs / 1000, fGpuLate);
         fGpuWaits = fGpuWaitNs = fGpuWaitMaxNs = fGpuLate = 0;
         fPeakFps = 0;
-        IOLog("XnuDisplay: scheduling: %llu copy wakeups over 20 ms (longest %llu ms), %llu VBL ticks over 20 ms late (latest by %llu ms)\n",
-              fWakeLate, fWakeMaxNs / 1000000, fVBLLate, fVBLLateMaxNs / 1000000);
         fFlushes = fFlushNs = fFlushMaxNs = fHitches = fFrameGapMaxNs = 0;
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
+        fDirtyRowsTotal = fTotalRowsTotal = 0;
     }
     uint64_t period;
     nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
@@ -751,34 +761,31 @@ void XnuDisplay::program_hardware_gated()
         if (waited > fFenceWaitMaxNs)
             fFenceWaitMaxNs = waited;
     }
-    // Layer 1 is the independent cursor. The largest surface is the desktop; cursor-only swaps leave its scanout unchanged.
+    // Layer 1 is the independent cursor. Only forward cursor updates to virtio-gpu when it is ready;
+    // otherwise host cursor / software composition avoids repeated DMA cursor buffer allocations.
     uint8_t layers = at<uint8_t>(swap, kSwapLayers);
-    if (layers & 2)
+    if ((layers & 2) && fGpu.ready())
         updateCursor(at<IOSurface *>(swap, kSwapMainSurface + 8), at<int32_t>(swap, 97), at<int32_t>(swap, 101));
     IOSurface *surface = nullptr;
-    uint64_t area = 0, shape = layers;
+    uint64_t area = 0;
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
         IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
         if (!candidate)
             continue;
         uint64_t width = ioSurfaceWidth(candidate), height = ioSurfaceHeight(candidate);
-        shape = shape * 31 + width * 65537 + height;
         if (width * height > area) {
             area = width * height;
             surface = candidate;
         }
     }
-    if (shape != fLayerShape) {   // bring-up: each new combination of layers
-        fLayerShape = shape;
-        IOLog("XnuDisplay: swap layers %#x:", layers);
-        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
-            IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
-            if (candidate)
-                IOLog(" %u: %llux%llu %#x", layer, ioSurfaceWidth(candidate), ioSurfaceHeight(candidate), ioSurfacePixelFormat(candidate));
-        }
-        IOLog("\n");
-    }
     if (surface && area * 4 >= static_cast<uint64_t>(fVideo.v_width) * fVideo.v_height) {   // a quarter of the screen at least
+        uint64_t mw = ioSurfaceWidth(surface), mh = ioSurfaceHeight(surface);
+        uint32_t mf = ioSurfacePixelFormat(surface);
+        uint64_t mainShape = (mw << 32) ^ (mh << 16) ^ mf;
+        if (mainShape != fMainLayerShape) {
+            fMainLayerShape = mainShape;
+            IOLog("XnuDisplay: desktop layer %llux%llu %#x (layers %#x)\n", mw, mh, mf, layers);
+        }
         if (!fFrames++)   // WindowServer's first frame: the verbose boot console stops drawing over the framebuffer (it goes to serial)
             PE_initialize_console(nullptr, kPEDisableScreen);
         uint64_t now = mach_absolute_time(), gap = 0;
@@ -807,6 +814,17 @@ void XnuDisplay::program_hardware_gated()
             fShown = surface;
         }
         fRefreshLeft = kRefreshTicks;
+    } else if ((layers & 2) && fGpu.ready()) {
+        IOSurface *cur = at<IOSurface *>(swap, kSwapMainSurface + 8);
+        if (cur) {
+            uint64_t cw = ioSurfaceWidth(cur), ch = ioSurfaceHeight(cur);
+            uint32_t cf = ioSurfacePixelFormat(cur);
+            uint64_t curShape = (cw << 32) ^ (ch << 16) ^ cf;
+            if (curShape != fCursorLayerShape) {
+                fCursorLayerShape = curShape;
+                IOLog("XnuDisplay: cursor layer %llux%llu %#x\n", cw, ch, cf);
+            }
+        }
     }
     swap_complete_gated();
 }
@@ -1089,6 +1107,35 @@ bool XnuDisplay::scanOut(IOSurface *surface)
     return true;
 }
 
+// Fast 4-lane integer-only row hash in cacheable DRAM (~8 KiB for 1080p, fits in L1D).
+// Avoids reading back from write-combining fScanout and avoids an 8 MiB shadow buffer copy.
+static inline uint64_t hashRow64(const uint8_t *row, uint64_t bytes)
+{
+    const uint64_t *p = reinterpret_cast<const uint64_t *>(row);
+    uint64_t n = bytes >> 3;
+    uint64_t a0 = 0x9e3779b97f4a7c15ULL, a1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t a2 = 0x94d049bb133111ebULL, a3 = 0xd6e8feb86659fd93ULL;
+    uint64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        a0 = (a0 + p[i + 0]) ^ (a0 >> 7);
+        a1 = (a1 + p[i + 1]) ^ (a1 >> 11);
+        a2 = (a2 + p[i + 2]) ^ (a2 >> 13);
+        a3 = (a3 + p[i + 3]) ^ (a3 >> 17);
+    }
+    for (; i < n; i++)
+        a0 = (a0 + p[i]) ^ (a0 >> 7);
+    if (bytes & 4) {
+        uint32_t tail = 0;
+        memcpy(&tail, row + (n << 3), 4);
+        a1 = (a1 + tail) ^ (a1 >> 11);
+    }
+    uint64_t h = a0 ^ (a1 * 0x9e3779b97f4a7c15ULL) ^ (a2 * 0xbf58476d1ce4e5b9ULL) ^ (a3 * 0x94d049bb133111ebULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
 void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
 {
     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
@@ -1161,51 +1208,93 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
         return;
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
-    for (uint64_t y = 0; y < copyHeight; y++) {
-        uint8_t *line = fScanout + y * fVideo.v_rowBytes;
-        const uint8_t *source = bytes + base + y * rowBytes;
-        if (format == kFormatBGRA) {
-            memcpy(fLine, source, copyWidth * 4);
-            lap(fReadNs);
-            memcpy(line, fLine, copyWidth * 4);
-            lap(fWriteNs);
-            continue;
+    if (format == kFormatBGRA) {
+        const uint64_t copyRowBytes = copyWidth * 4;
+        const uint8_t *srcBase = bytes + base;
+        uint64_t dirtyRows = 0;
+        if (copyHeight > fRowHashCap) {
+            if (fRowHash)
+                IOFree(fRowHash, fRowHashCap * sizeof(uint64_t));
+            fRowHash = static_cast<uint64_t *>(IOMalloc(copyHeight * sizeof(uint64_t)));
+            fRowHashCap = fRowHash ? copyHeight : 0;
+            fScanoutSynced = false;
         }
-        if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
-            memcpy(fLine, source, copyWidth * 4);
+        const bool canDiff = fRowHash && fScanoutSynced && fScanoutWidth == copyWidth && fScanoutHeight == copyHeight;
+        if (!fRowHash) {
+            if (rowBytes == copyRowBytes && fVideo.v_rowBytes == copyRowBytes) {
+                memcpy(fScanout, srcBase, copyRowBytes * copyHeight);
+            } else {
+                for (uint64_t y = 0; y < copyHeight; y++)
+                    memcpy(fScanout + y * fVideo.v_rowBytes, srcBase + y * rowBytes, copyRowBytes);
+            }
+            dirtyRows = copyHeight;
+            fScanoutSynced = false;
+        } else if (!canDiff) {
+            for (uint64_t y = 0; y < copyHeight; y++) {
+                const uint8_t *srcRow = srcBase + y * rowBytes;
+                fRowHash[y] = hashRow64(srcRow, copyRowBytes);
+                memcpy(fScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
+            }
+            dirtyRows = copyHeight;
+            fScanoutWidth = copyWidth;
+            fScanoutHeight = copyHeight;
+            fScanoutSynced = true;
+        } else {
+            // Steady-state dirty-row copy: hash each row in cacheable DRAM (never read WC fScanout).
+            for (uint64_t y = 0; y < copyHeight; y++) {
+                const uint8_t *srcRow = srcBase + y * rowBytes;
+                uint64_t h = hashRow64(srcRow, copyRowBytes);
+                if (h != fRowHash[y]) {
+                    fRowHash[y] = h;
+                    memcpy(fScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
+                    dirtyRows++;
+                }
+            }
+        }
+        fDirtyRowsTotal += dirtyRows;
+        fTotalRowsTotal += copyHeight;
+        lap(fWriteNs);
+    } else {
+        fScanoutSynced = false;
+        for (uint64_t y = 0; y < copyHeight; y++) {
+            uint8_t *line = fScanout + y * fVideo.v_rowBytes;
+            const uint8_t *source = bytes + base + y * rowBytes;
+            if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
+                memcpy(fLine, source, copyWidth * 4);
+                lap(fReadNs);
+                for (uint64_t x = 0; x < copyWidth; x++) {
+                    uint32_t bgr = fLine[x];
+                    fLine[x] = 0xff000000u | fXr10ToByte[bgr >> 20 & 1023] << 16 | fXr10ToByte[bgr >> 10 & 1023] << 8 | fXr10ToByte[bgr & 1023];
+                    if (sample) {
+                        lit += (fLine[x] & 0xffffff) != 0;
+                        raw += bgr != 0;
+                        if (y == copyHeight / 2 && x == copyWidth / 2)
+                            center = bgr;
+                    }
+                }
+                lap(fConvertNs);
+                memcpy(line, fLine, copyWidth * 4);
+                lap(fWriteNs);
+                continue;
+            }
+            memcpy(fRow, source, copyWidth * 8);
             lap(fReadNs);
+            const uint64_t *pixels = reinterpret_cast<const uint64_t *>(fRow);
             for (uint64_t x = 0; x < copyWidth; x++) {
-                uint32_t bgr = fLine[x];
-                fLine[x] = 0xff000000u | fXr10ToByte[bgr >> 20 & 1023] << 16 | fXr10ToByte[bgr >> 10 & 1023] << 8 | fXr10ToByte[bgr & 1023];
+                uint64_t rgba = pixels[x];
+                fLine[x] = 0xff000000u | fHalfToByte[rgba >> 2 & 0x3fff] << 16 | fHalfToByte[rgba >> 18 & 0x3fff] << 8 |
+                           fHalfToByte[rgba >> 34 & 0x3fff];
                 if (sample) {
                     lit += (fLine[x] & 0xffffff) != 0;
-                    raw += bgr != 0;
+                    raw += rgba != 0;
                     if (y == copyHeight / 2 && x == copyWidth / 2)
-                        center = bgr;
+                        center = rgba;
                 }
             }
             lap(fConvertNs);
             memcpy(line, fLine, copyWidth * 4);
             lap(fWriteNs);
-            continue;
         }
-        memcpy(fRow, source, copyWidth * 8);
-        lap(fReadNs);
-        const uint64_t *pixels = reinterpret_cast<const uint64_t *>(fRow);
-        for (uint64_t x = 0; x < copyWidth; x++) {
-            uint64_t rgba = pixels[x];
-            fLine[x] = 0xff000000u | fHalfToByte[rgba >> 2 & 0x3fff] << 16 | fHalfToByte[rgba >> 18 & 0x3fff] << 8 |
-                       fHalfToByte[rgba >> 34 & 0x3fff];
-            if (sample) {
-                lit += (fLine[x] & 0xffffff) != 0;
-                raw += rgba != 0;
-                if (y == copyHeight / 2 && x == copyWidth / 2)
-                    center = rgba;
-            }
-        }
-        lap(fConvertNs);
-        memcpy(line, fLine, copyWidth * 4);
-        lap(fWriteNs);
     }
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
