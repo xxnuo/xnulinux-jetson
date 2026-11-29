@@ -12,9 +12,16 @@
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pageblock-flags.h>
+#include <linux/pfn.h>
+#include <linux/pgtable.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -50,8 +57,11 @@ EXPORT_SYMBOL(fki_cpu_id);
  */
 typedef int (*set_memory_fn)(unsigned long addr, int numpages);
 typedef struct page *(*alloc_contig_fn)(unsigned long nr_pages, gfp_t gfp, int nid, nodemask_t *nodemask);
+typedef int (*alloc_contig_range_fn)(unsigned long start, unsigned long end, unsigned migratetype, gfp_t gfp_mask);
 typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
+typedef void (*set_swapper_pgd_fn)(pgd_t *pgdp, pgd_t pgd);
 static alloc_contig_fn p_alloc_contig;
+static alloc_contig_range_fn p_alloc_contig_range;
 static free_contig_fn p_free_contig;
 struct cma;
 static struct cma **p_cma_area;	/* the default CMA area (cma= on the command line), if any */
@@ -60,6 +70,8 @@ static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
 static set_memory_fn p_set_memory_x, p_set_memory_nx;
 static unsigned long p_stext, p_end;
 static u64 *p_kimage_voffset;
+static pgd_t *p_swapper_pg_dir;
+static set_swapper_pgd_fn p_set_swapper_pgd;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
 static int fki_resolve(void)
@@ -79,6 +91,7 @@ static int fki_resolve(void)
 	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
 	if (!p_alloc_contig)
 		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
+	p_alloc_contig_range = (alloc_contig_range_fn)lookup("alloc_contig_range");
 	p_free_contig = (free_contig_fn)lookup("free_contig_range");
 	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
 	p_cma_alloc = (void *)lookup("cma_alloc");
@@ -87,6 +100,8 @@ static int fki_resolve(void)
 	p_stext = lookup("_stext");
 	p_end = lookup("_end");
 	p_kimage_voffset = (u64 *)lookup("kimage_voffset");
+	p_swapper_pg_dir = (pgd_t *)lookup("swapper_pg_dir");
+	p_set_swapper_pgd = (set_swapper_pgd_fn)lookup("set_swapper_pgd");
 	p_efi_mem_type = (void *)lookup("efi_mem_type");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
@@ -379,6 +394,186 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 	return 0;
 }
 
+#define FKI_MAX_RAM_RANGES 64
+
+struct fki_ram_range {
+	unsigned long start_pfn;
+	unsigned long end_pfn;
+};
+
+struct fki_ram_vec {
+	struct fki_ram_range r[FKI_MAX_RAM_RANGES];
+	int nr;
+};
+
+static int fki_collect_ram_range(struct resource *res, void *arg)
+{
+	struct fki_ram_vec *v = arg;
+	unsigned long start_pfn, end_pfn;
+
+	if (res->end < res->start)
+		return 0;
+	start_pfn = PFN_UP(res->start);
+	end_pfn = (res->end >> PAGE_SHIFT) +
+		  ((res->end & (PAGE_SIZE - 1)) == PAGE_SIZE - 1 ? 1UL : 0UL);
+	if (end_pfn <= start_pfn)
+		return 0;
+	if (v->nr > 0) {
+		struct fki_ram_range *prev = &v->r[v->nr - 1];
+
+		if (start_pfn >= prev->start_pfn && end_pfn <= prev->end_pfn)
+			return 0;
+		if (start_pfn <= prev->end_pfn && end_pfn > prev->end_pfn) {
+			prev->end_pfn = end_pfn;
+			return 0;
+		}
+	}
+	if (v->nr >= FKI_MAX_RAM_RANGES)
+		return 0;
+	v->r[v->nr].start_pfn = start_pfn;
+	v->r[v->nr].end_pfn = end_pfn;
+	v->nr++;
+	return 0;
+}
+
+static bool fki_block_movable_candidate(unsigned long blk, unsigned long end_pfn)
+{
+	unsigned long pfn;
+
+	for (pfn = blk; pfn < end_pfn; pfn++) {
+		struct page *pg;
+
+		if (!pfn_valid(pfn))
+			return false;
+		pg = pfn_to_page(pfn);
+		if (PageReserved(pg) || PageSlab(compound_head(pg)) || PageTable(pg))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Fallback for large contiguous allocations when alloc_contig_pages() steps over
+ * free high-memory runs by +nr_pages (e.g. above a KASLR kernel image). Collect
+ * System RAM ranges first so no resource lock is held across alloc_contig_range().
+ */
+static struct page *fki_contig_alloc_scan(unsigned long n)
+{
+	const unsigned long align = max_t(unsigned long, pageblock_nr_pages, SZ_2M >> PAGE_SHIFT);
+	bool has_kimage = p_stext && p_end && p_kimage_voffset && p_end > p_stext;
+	unsigned long k_start_pfn = 0, k_end_pfn = 0;
+	struct fki_ram_vec *v;
+	int i;
+
+	if (!n)
+		return NULL;
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return NULL;
+	if (has_kimage) {
+		k_start_pfn = PHYS_PFN(p_stext - *p_kimage_voffset);
+		k_end_pfn = PFN_UP(p_end - *p_kimage_voffset);
+	}
+	walk_iomem_res_desc(IORES_DESC_NONE, IORESOURCE_SYSTEM_RAM | IORESOURCE_BUSY,
+			    0, ~0ULL, v, fki_collect_ram_range);
+
+	for (i = 0; i < v->nr; i++) {
+		unsigned long r_start = v->r[i].start_pfn;
+		unsigned long r_end = v->r[i].end_pfn;
+		unsigned long start = ALIGN(r_start, align);
+		unsigned long clean_end = start;
+
+		if (start < r_start || r_end <= start || r_end - start < n)
+			continue;
+
+		while (start <= r_end - n) {
+			unsigned long end = start + n;
+			unsigned long blk, checked = 0;
+			struct zone *z;
+			bool bad = false;
+
+			cond_resched();
+			if (fatal_signal_pending(current)) {
+				kfree(v);
+				return NULL;
+			}
+			if (has_kimage && start < k_end_pfn && k_start_pfn < end) {
+				unsigned long next = ALIGN(k_end_pfn, align);
+
+				if (next <= start)
+					break;
+				start = next;
+				clean_end = start;
+				continue;
+			}
+			if (!pfn_valid(start)) {
+				if (start > ULONG_MAX - align)
+					break;
+				start += align;
+				clean_end = start;
+				continue;
+			}
+			if (!pfn_valid(end - 1)) {
+				unsigned long next = ALIGN(end, align);
+
+				if (next <= start)
+					break;
+				start = next;
+				clean_end = start;
+				continue;
+			}
+			z = page_zone(pfn_to_page(start));
+			if (z != page_zone(pfn_to_page(end - 1))) {
+				unsigned long z_end = ALIGN(zone_end_pfn(z), align);
+
+				if (z_end > start) {
+					start = z_end;
+				} else {
+					if (start > ULONG_MAX - align)
+						break;
+					start += align;
+				}
+				clean_end = start;
+				continue;
+			}
+
+			blk = max(start, clean_end);
+			for (; blk < end; blk += align) {
+				unsigned long blk_end = min(blk + align, end);
+
+				if (!fki_block_movable_candidate(blk, blk_end)) {
+					unsigned long next = blk + align;
+
+					if (next <= start) {
+						kfree(v);
+						return NULL;
+					}
+					start = next;
+					clean_end = start;
+					bad = true;
+					break;
+				}
+				if ((++checked & 63) == 0)
+					cond_resched();
+			}
+			if (bad)
+				continue;
+
+			clean_end = ALIGN_DOWN(end, align);
+			if (p_alloc_contig_range(start, end, MIGRATE_MOVABLE,
+						 GFP_KERNEL | __GFP_NOWARN) == 0) {
+				kfree(v);
+				return pfn_to_page(start);
+			}
+			if (start > ULONG_MAX - align)
+				break;
+			start += align;
+		}
+	}
+	kfree(v);
+	return NULL;
+}
+
 int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
 	unsigned long n = 1;
@@ -427,13 +622,22 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			return 0;
 		}
 	}
-	if (!p_alloc_contig)
+	if (!p_alloc_contig && !(p_alloc_contig_range && p_free_contig && size > PAGE_SIZE))
 		return -ENOENT;
-	while ((n << PAGE_SHIFT) < size)
-		n <<= 1;
-	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
+	/* Align multi-page regions to 2 MiB instead of rounding up to a power of two (saves GiBs on 64G hosts). */
+	n = (size > PAGE_SIZE ? ALIGN(size, SZ_2M) : PAGE_ALIGN(size)) >> PAGE_SHIFT;
+	pg = p_alloc_contig ? p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL) : NULL;
+	if (!pg && p_alloc_contig_range && p_free_contig && size > PAGE_SIZE)
+		pg = fki_contig_alloc_scan(n);
 	if (!pg)
 		return -ENOMEM;
+	if (size > PAGE_SIZE && (page_to_phys(pg) & (SZ_2M - 1))) {
+		pr_warn("fki: alloc_contig_pages(%lu) returned unaligned phys %#llx\n",
+			n, (u64)page_to_phys(pg));
+		if (p_free_contig)
+			p_free_contig(page_to_pfn(pg), n);
+		return -ENOMEM;
+	}
 	r->va = page_address(pg);
 	memset(r->va, 0, n << PAGE_SHIFT);
 	r->pa = page_to_phys(pg);
@@ -463,16 +667,76 @@ void fki_contig_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_contig_free);
 
+static DEFINE_MUTEX(fki_win_lock);
+static struct page *fki_win_l1_pg;
+static int fki_win_l0_idx = -1;
+static u64 fki_win_l0_pa;
+
+static void fki_write_l0_slot(u64 *l0_virt, u64 l0_pa, unsigned int idx, u64 desc)
+{
+	if (p_set_swapper_pgd && p_swapper_pg_dir && p_kimage_voffset &&
+	    ((unsigned long)p_swapper_pg_dir - *p_kimage_voffset) == l0_pa) {
+		p_set_swapper_pgd(&p_swapper_pg_dir[idx], __pgd(desc));
+	} else {
+		WRITE_ONCE(l0_virt[idx], desc);
+		dsb(ishst);
+	}
+	__tlbi(vmalle1is);
+	dsb(ish);
+	isb();
+}
+
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
-	u64 ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
-	u64 *l0 = phys_to_virt(ttbr1 & ~0xfffULL);
-	u64 e = READ_ONCE(l0[(va >> 39) & 511]);
+	u64 tcr, ttbr1, l0_pa, e;
+	u64 *l0;
+	unsigned int idx;
+	int err;
 
-	if ((e & 3) != 3)
-		return -ENOENT;
-	*l1_pa = e & GENMASK_ULL(47, 12);
-	*l1_va = phys_to_virt(*l1_pa);
+	if (!l1_va || !l1_pa)
+		return -EINVAL;
+	/* 48-bit VA, 4-level TTBR1 kernel address (T1SZ == 16). */
+	tcr = read_sysreg(tcr_el1);
+	if (((tcr >> 16) & 0x3f) != 16 || (va >> 48) != 0xffffUL)
+		return -EOPNOTSUPP;
+	err = fki_resolve();
+	if (err)
+		return err;
+
+	ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
+	l0_pa = ttbr1 & ~0xfffULL;
+	l0 = phys_to_virt(l0_pa);
+	idx = (va >> 39) & 511;
+
+	mutex_lock(&fki_win_lock);
+	e = READ_ONCE(l0[idx]);
+	if ((e & 3) == 3) {
+		*l1_pa = e & GENMASK_ULL(47, 12);
+		*l1_va = phys_to_virt(*l1_pa);
+		mutex_unlock(&fki_win_lock);
+		return 0;
+	}
+	if (e != 0 || fki_win_l1_pg) {
+		mutex_unlock(&fki_win_lock);
+		return -EBUSY;
+	}
+	/*
+	 * Linux 6.8 places fixmap/vmemmap/PCI I/O below L0[511] (0xffffff8000000000),
+	 * so L0[511] is empty; allocate and install a blank L1 table page for it.
+	 */
+	fki_win_l1_pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!fki_win_l1_pg) {
+		mutex_unlock(&fki_win_lock);
+		return -ENOMEM;
+	}
+	*l1_pa = page_to_phys(fki_win_l1_pg);
+	*l1_va = page_address(fki_win_l1_pg);
+	dsb(ishst);	/* make the zeroed L1 page visible before installing it in L0 */
+	fki_win_l0_idx = (int)idx;
+	fki_win_l0_pa = l0_pa;
+	fki_write_l0_slot(l0, l0_pa, idx, *l1_pa | 3ULL);
+	pr_info("fki: installed L1 table at phys %#llx into TTBR1 L0[%u]\n", *l1_pa, idx);
+	mutex_unlock(&fki_win_lock);
 	return 0;
 }
 EXPORT_SYMBOL(fki_window_l1);
@@ -486,6 +750,42 @@ void fki_window_set(unsigned long long *slot, fki_u64 desc)
 	isb();
 }
 EXPORT_SYMBOL(fki_window_set);
+
+static void fki_window_release_locked(void)
+{
+	u64 *l0, *l1, e;
+	int i, idx = fki_win_l0_idx;
+
+	if (!fki_win_l1_pg || idx < 0)
+		return;
+	l1 = page_address(fki_win_l1_pg);
+	for (i = 0; i < 512; i++) {
+		if (READ_ONCE(l1[i])) {
+			pr_warn("fki: L1 table at L0[%d] still has entry %d=%#llx; keeping\n",
+				idx, i, READ_ONCE(l1[i]));
+			return;
+		}
+	}
+	l0 = phys_to_virt(fki_win_l0_pa);
+	e = READ_ONCE(l0[idx]);
+	if ((e & GENMASK_ULL(47, 12)) == page_to_phys(fki_win_l1_pg))
+		fki_write_l0_slot(l0, fki_win_l0_pa, (unsigned int)idx, 0);
+	__free_page(fki_win_l1_pg);
+	fki_win_l1_pg = NULL;
+	fki_win_l0_idx = -1;
+	fki_win_l0_pa = 0;
+}
+
+void fki_window_release(unsigned long va)
+{
+	unsigned int idx = (va >> 39) & 511;
+
+	mutex_lock(&fki_win_lock);
+	if (fki_win_l0_idx == (int)idx)
+		fki_window_release_locked();
+	mutex_unlock(&fki_win_lock);
+}
+EXPORT_SYMBOL(fki_window_release);
 
 /* ---- Linux-compliant alternate stack & DAIF preservation ---- */
 
@@ -667,6 +967,9 @@ int fki_arch_init(void)
 
 void fki_arch_exit(void)
 {
+	mutex_lock(&fki_win_lock);
+	fki_window_release_locked();
+	mutex_unlock(&fki_win_lock);
 	if (resv_pg && !resv_used)
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
 	fki_free_alt_stacks();
