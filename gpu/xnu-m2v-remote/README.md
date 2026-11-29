@@ -77,9 +77,11 @@ of a private network between the two machines, never a public one.
   copy of the frame for it: two command buffers a swap, each waited for and read back. A read-back sends only the 4 KB
   pages that differ from what the destination holds (71% of a 4 MB frame while a window moves), which did not change
   the frame rate: 33 to 36 a second with a viewer either way, 57 to 61 without one.
-- The library polls for answers (the bridge makes one host call at a time and none may wait): every 30 to 200 us while
-  a call waits for one, and every 4 ms otherwise, for a shared event's notification. That is 250 host calls a second
-  for each process with a Metal device that does nothing: about 5000 a second on a desktop of 20 such processes.
+- The library polls for answers (the bridge makes one host call at a time behind a global mutex, so `xm2v-relay` uses
+  non-blocking `recv(..., MSG_DONTWAIT)` and none may wait): every 30 to 200 us while a call waits for an answer
+  (and `xr_wait` wakes `xr_reader` immediately from its 4 ms idle sleep via `pthread_cond_signal`), and every 4 ms
+  otherwise, for a shared event's notification. That is 250 host calls a second for each process with a Metal device
+  that does nothing: about 5000 a second on a desktop of 20 such processes.
 - Buffers a shader writes come back only where the call says so: a blit's destination, everything bound to a compute
   pass, a render pass's `useResource` with write. A buffer a vertex or fragment function writes through
   `setVertexBuffer`/`setFragmentBuffer` alone does not come back.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // libxnu_m2v with the renderer on another machine: every function of xnu_m2v.h, sent as a message to xm2v-server there
-// (proto.h). The address is $XM2V_REMOTE or the first line of /etc/xnu-m2v-remote ("host:port").
+// (proto.h). The address is $XM2V_REMOTE or the first line of /etc/xnu-m2v-remote ("host:port" or "unix:path").
 //
 // Objects: the caller's handle is a struct xh here, with the id the server knows the object by. Buffers keep their
 // contents in this process; a command buffer remembers the buffers its encoders name, and at commit the pages of those
@@ -19,6 +19,8 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef XR_SWITCH	// built into the library that is either (switch.c): these are the remote ones, under other names
 #include "gen_rename.h"
@@ -71,6 +73,7 @@ unsigned long xm2v_remote_answers, xm2v_remote_bytes_out, xm2v_remote_bytes_in, 
 
 struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };	// status_of: nobody waits, the answer is the status of the command buffer with that id and serial
 static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t xr_read_wake = PTHREAD_COND_INITIALIZER;
 static struct waiter *rp_waiters;
 static int xr_nwait;	// answers being waited for
 struct notify { uint64_t token; Xm2vSharedEventNotifyFn fn; void *ctx; uint64_t value; struct notify *next; };
@@ -81,6 +84,7 @@ static void xr_die(const char *what) {
     xr_dead = true;
     pthread_mutex_lock(&rp_mu);
     for (struct waiter *w = rp_waiters; w; w = w->next) { w->done = true; pthread_cond_signal(&w->cv); }
+    pthread_cond_broadcast(&xr_read_wake);
     pthread_mutex_unlock(&rp_mu);
 }
 static void xr_write(const void *p, size_t n) {
@@ -169,6 +173,7 @@ static uint64_t xr_req(void) {
 static uint8_t *xr_wait(uint64_t req, uint64_t *len) {
     xr_flush(); xr_unlock();
     pthread_mutex_lock(&rp_mu);
+    pthread_cond_signal(&xr_read_wake);	// wake xr_reader from 4 ms idle sleep as soon as a waiter blocks
     struct waiter **pw = &rp_waiters, *w;
     while ((w = *pw) && w->req != req) pw = &w->next;
     while (!w->done && !xr_dead) pthread_cond_wait(&w->cv, &rp_mu);
@@ -196,8 +201,24 @@ static bool xr_read(void *p, size_t n) {
         long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
         if (r < 0) return false;
         xr_kpos = 0; xr_klen = r;
-        // nothing there: ask again soon while somebody waits for an answer, now and then otherwise (a shared event's notification)
-        if (!r) { if (xr_nwait || idle < 20) { usleep(idle++ < 50 ? 30 : 200); } else usleep(4000); }
+        // nothing there: ask again soon while somebody waits for an answer (30..200 us), or wait up to 4 ms otherwise
+        // (wakeable via xr_read_wake when a synchronous call flushes). Keeps fki_hostcall uncontested when idle.
+        if (!r) {
+            pthread_mutex_lock(&rp_mu);
+            int nw = xr_nwait;
+            if (!nw && idle >= 20) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 4000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&xr_read_wake, &rp_mu, &ts);
+                if (xr_nwait) idle = 0;
+                pthread_mutex_unlock(&rp_mu);
+            } else {
+                pthread_mutex_unlock(&rp_mu);
+                usleep(idle++ < 50 ? 30 : 200);
+            }
+        }
     }
     if (xr_conn) return true;
 #endif
@@ -383,8 +404,30 @@ static bool xr_connect(void) {
 #endif
     if (e) snprintf(addr, sizeof addr, "%s", e);
     else { FILE *f = fopen("/etc/xnu-m2v-remote", "r"); if (f) { if (!fgets(addr, sizeof addr, f)) addr[0] = 0; fclose(f); } addr[strcspn(addr, "\r\n ")] = 0; }
+    if (strncmp(addr, "unix:", 5) == 0) {
+        const char *upath = addr + 5;
+        struct sockaddr_un sun = { .sun_family = AF_UNIX };
+        if (!upath[0] || strlen(upath) >= sizeof sun.sun_path) {
+            snprintf(xr_err, sizeof xr_err, "invalid unix socket path: %s", addr);
+            return false;
+        }
+        memcpy(sun.sun_path, upath, strlen(upath) + 1);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&sun, sizeof sun)) {
+            snprintf(xr_err, sizeof xr_err, "renderer %s: %s", addr, strerror(errno));
+            if (fd >= 0) close(fd);
+            return false;
+        }
+#ifdef SO_NOSIGPIPE
+        int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        int sz = 8 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+        xr_fd = fd;
+        xr_start_threads();
+        return true;
+    }
     char *c = strrchr(addr, ':');
-    if (!c) { snprintf(xr_err, sizeof xr_err, "no renderer address (XM2V_REMOTE or /etc/xnu-m2v-remote: host:port)"); return false; }
+    if (!c) { snprintf(xr_err, sizeof xr_err, "no renderer address (XM2V_REMOTE or /etc/xnu-m2v-remote: host:port or unix:path)"); return false; }
     *c = 0;
     struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *ai = 0;
     if (getaddrinfo(addr, c + 1, &hints, &ai) || !ai) { snprintf(xr_err, sizeof xr_err, "renderer address %s: not found", addr); return false; }
@@ -395,7 +438,7 @@ static bool xr_connect(void) {
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-    int sz = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    int sz = 8 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     xr_fd = fd;
     xr_start_threads();
     return true;
