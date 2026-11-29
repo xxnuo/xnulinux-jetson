@@ -214,6 +214,10 @@ long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_b
 			      void * const *linux_pages, unsigned int nr_pages,
 			      unsigned long len, fki_u64 off);
 int fki_file_discard(void *file, fki_u64 off, unsigned long len);
+/* What was written to a host file goes to stable storage (fsync); from inside fki_enter(), as fki_file_rw. 0 or -errno. */
+long fki_file_sync(void *file);
+/* Flush a host file to stable storage from ordinary Linux context (not inside fki_enter()); 0 or -errno. */
+long fki_file_fsync(void *file);
 int fki_file_has_data(void *file, fki_u64 off);
 void fki_file_close(void *file);
 /* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */

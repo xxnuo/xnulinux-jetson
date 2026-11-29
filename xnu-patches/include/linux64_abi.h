@@ -57,6 +57,8 @@ enum linux64_call {
 	LINUX64_CALL_NET_RECV_BATCH = 823,	/* a1 = struct linux64_buf_req: packed [u32 len][frame][pad4] RX batch */
 	LINUX64_CALL_DISK_DISCARD   = 824,	/* a1 = struct linux64_rw_req (off, len): discard/TRIM blocks on system disk */
 	LINUX64_CALL_DISK_RW_SG     = 825,	/* a1 = struct linux64_disk_sg_req: zero-copy physical scatter-gather disk I/O */
+	LINUX64_CALL_DISK_SYNC      = 826,	/* a1 = i64 *: what was written to the system disk goes to stable storage: 0 or a
+						 * negative errno into *a1 (a host from before the call leaves it as it is) */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */

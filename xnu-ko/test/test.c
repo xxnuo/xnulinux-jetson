@@ -118,6 +118,8 @@ static int host_rw_calls;
 static int host_discard_calls;
 static fki_u64 host_discard_off;
 static unsigned long host_discard_len;
+static int host_sync_calls;
+static int host_fsync_calls;
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { host_rw_calls++; return -9; }
 long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
 			      void * const *linux_pages, unsigned int nr_pages,
@@ -129,6 +131,8 @@ int fki_file_discard(void *file, fki_u64 off, unsigned long len)
 	host_discard_len = len;
 	return 0;
 }
+long fki_file_sync(void *file) { host_sync_calls++; return 0; }
+long fki_file_fsync(void *file) { host_fsync_calls++; return 0; }
 int fki_file_has_data(void *file, fki_u64 off) { return host_has_data; }
 int fki_cpu_map(unsigned long va, fki_u64 pa) { return -95; }
 void fki_cpu_unmap(unsigned long va) {}
@@ -1267,6 +1271,22 @@ static int c_quiet_and_fastpaths(void)
 	img.region.va = ev; img.region.pa = 0x100000000ULL; img.region.size = 1ULL << 20;
 	if (xnu_hook_body(LINUX64_CALL_DISK_RW_SG, (unsigned long)&sq, 0) != 0) return 8;
 	if (sq.result != -22) return 9;
+
+	/* DISK_SYNC honors runtime disk_sync toggle, counts disk_sync_hits, and xnu_cleanup() fsyncs even when disk_sync=0 */
+	long long sync_res = -38;
+	host_sync_calls = 0; host_fsync_calls = 0; disk_sync_hits = 0;
+	disk_sync = 1;
+	if (xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&sync_res, 0) != 0) return 10;
+	if (sync_res != 0 || host_sync_calls != 1 || disk_sync_hits != 1) return 11;
+	disk_sync = 0; sync_res = -38;
+	if (xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&sync_res, 0) != 0) return 12;
+	if (sync_res != 0 || host_sync_calls != 1 || disk_sync_hits != 1) return 13;
+	img.region.va = 0; /* avoid freeing stack buffer ev inside xnu_cleanup() */
+	xnu_cleanup();
+	if (host_fsync_calls != 1 || dk_file != 0) return 14;
+	sync_res = 0;
+	if (xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&sync_res, 0) != 0) return 15;
+	if (sync_res != -6) return 16;
 	return 0;
 }
 

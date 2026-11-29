@@ -212,10 +212,18 @@ static int disk_discard = 1;
 module_param(disk_discard, int, 0644);
 static int disk_discard_min_kb = 64;
 module_param(disk_discard_min_kb, int, 0644);
-static unsigned long disk_dio_hits, disk_dio_fallbacks, disk_sg_hits;
+/*
+ * A flush the hosted system asks of that disk (LINUX64_CALL_DISK_SYNC: DKIOCSYNCHRONIZE, F_FULLFSYNC, a journal's or a
+ * checkpoint's barrier) is an fsync of the file: what the system was told is on the disk then survives the host. 0: the
+ * flush is answered at once (faster when O_DIRECT + zero-copy SG is active; xnu_cleanup() / halt still fsyncs on exit).
+ */
+static int disk_sync = 1;
+module_param(disk_sync, int, 0644);
+static unsigned long disk_dio_hits, disk_dio_fallbacks, disk_sg_hits, disk_sync_hits;
 module_param(disk_dio_hits, ulong, 0444);
 module_param(disk_dio_fallbacks, ulong, 0444);
 module_param(disk_sg_hits, ulong, 0444);
+module_param(disk_sync_hits, ulong, 0444);
 static void *dk_file, *dk_dio_file; static fki_u64 dk_size;
 static volatile unsigned int *xnu_net_rx_queued, *xnu_net_rx_irq, *xnu_net_waiter_armed;
 
@@ -1266,6 +1274,21 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		}
 		return 0;
 	}
+	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
+		if (a1) {
+			if (!dk_file) {
+				*(long long *)a1 = -6;
+			} else if (READ_ONCE(disk_sync)) {
+				long r = fki_file_sync(dk_file);
+				if (r == 0)
+					disk_sync_hits++;
+				*(long long *)a1 = r;
+			} else {
+				*(long long *)a1 = 0;
+			}
+		}
+		return 0;
+	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (!q) return 0;
@@ -1403,6 +1426,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 	if (call == LINUX64_CALL_HALT) {	/* the hosted system shut down: XNU would spin with this CPU's interrupts masked */
+		if (dk_file)
+			fki_file_sync(dk_file);
 		logs(a1 ? "xnu: the hosted system asked for a restart: run ended" : "xnu: the hosted system halted: run ended");
 		return 1;
 	}
@@ -3136,7 +3161,7 @@ static void xnu_cleanup(void)
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (dk_dio_file) { fki_file_close(dk_dio_file); dk_dio_file = 0; }
-	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
+	if (dk_file) { fki_file_fsync(dk_file); fki_file_close(dk_file); dk_file = 0; }
 	if (ci_file) { fki_file_close(ci_file); ci_file = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
 }

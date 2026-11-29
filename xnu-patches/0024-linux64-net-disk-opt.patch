@@ -13,10 +13,10 @@ Subject: [PATCH] linux64: event-driven net RX wakeup, batched RX, jumbo TX, and 
   disk I/O and TRIM/UNMAP in XnuDisk.
 ---
 diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
-index 00cb495..8b3d1e2 100644
+index aeec366..8b3d1e2 100644
 --- a/bsd/kern/linux64_host.c
 +++ b/bsd/kern/linux64_host.c
-@@ -21,10 +21,21 @@
+@@ -20,11 +20,21 @@
  #include <sys/param.h>
  #include <sys/systm.h>
  #include <net/ethernet.h>
@@ -29,7 +29,7 @@ index 00cb495..8b3d1e2 100644
 -#define L64_FRAME_MAX   (ETHER_MAX_LEN + 64)
 +#define L64_FRAME_MAX   9018
  #define L64_ENXIO       6       /* Linux's ENXIO: the host has no such device */
-+#define L64_ENOSYS      38      /* Linux's ENOSYS: host module does not implement optional call */
+ #define L64_ENOSYS      38      /* Linux's ENOSYS: the host does not know the call */
 +
 +/* Shared with xnu.ko (looked up by symbol): host-driven RX readiness and wakeup state. */
 +volatile unsigned int linux64_net_rx_queued;
@@ -39,7 +39,7 @@ index 00cb495..8b3d1e2 100644
  
  /* One frame to the host: its length when sent, 0 when not. */
  long linux64_net_send(const void *frame, unsigned long length);
-@@ -53,6 +64,70 @@ linux64_net_recv(void *buffer, unsigned long size)
+@@ -55,6 +65,70 @@ linux64_net_recv(void *buffer, unsigned long size)
  	return q.result > 0 ? q.result : 0;
  }
  
@@ -110,8 +110,9 @@ index 00cb495..8b3d1e2 100644
  /* Whole struct linux64_input_event records into buffer: their bytes, 0 when none wait. */
  long linux64_input_read(void *buffer, unsigned long size);
  long
-@@ -107,6 +173,42 @@ linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long off
- 	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
+@@ -124,7 +198,43 @@ linux64_disk_sync(void)
+ 	linux64_call(LINUX64_CALL_DISK_SYNC, &result);
+ 	return (long)result;
  }
  
 +/* Zero-copy physical scatter-gather I/O on the system disk; returns bytes moved, or -errno (-38 if unsupported). */
