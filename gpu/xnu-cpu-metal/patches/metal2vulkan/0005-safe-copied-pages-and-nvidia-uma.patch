@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+diff --git a/crates/metal2vulkan-runtime/src/capabilities.rs b/crates/metal2vulkan-runtime/src/capabilities.rs
+index 88ca67b..0a5f8bb 100644
+--- a/crates/metal2vulkan-runtime/src/capabilities.rs
++++ b/crates/metal2vulkan-runtime/src/capabilities.rs
+@@ -363,10 +363,19 @@ impl DeviceProperties {
+         } else {
+             1
+         };
++        let has_unified_memory = identity.kind.has_unified_memory()
++            || (identity.kind == DeviceKind::Virtual
++                && description.driver_id == Some(metal2vulkan::vk::DriverId::MESA_VENUS)
++                && (identity.vendor_id == 0x106b
++                    || (identity.vendor_id == 0x10de
++                        && (identity.name.contains("Orin")
++                            || identity.name.contains("Thor")
++                            || identity.name.contains("GB10")
++                            || identity.name.contains("Tegra")))));
+         DeviceProperties {
+             name: identity.name,
+             kind: identity.kind,
+-            has_unified_memory: identity.kind.has_unified_memory(),
++            has_unified_memory,
+             lossless_compression,
+             vendor_id: identity.vendor_id,
+             device_id: identity.device_id,
+diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
+index 53e236a..e5e7b2c 100644
+--- a/crates/metal2vulkan-runtime/src/copied.rs
++++ b/crates/metal2vulkan-runtime/src/copied.rs
+@@ -373,6 +373,9 @@ struct Entry {
+     /// [`Copied::set_twinned`]): counted where a command buffer's reach of memory no use names
+     /// alone compares the copy (`WorkCounts::copied_unnamed_reach_twin_copy_ins`).
+     twinned: bool,
++    /// Set once a read of `pages` failed (caller unmapped or protected its backing memory while
++    /// the copy was live): skipped on later commits and completions without touching `pages`.
++    unmapped: bool,
+ }
+ 
+ /// A copy's logs of its pages, and its writer in them.
+@@ -1283,6 +1286,7 @@ impl CopiedBuffers {
+             log: None,
+             keys: Vec::new(),
+             twinned: false,
++            unmapped: false,
+         });
+         self.live.fetch_add(1, Ordering::Relaxed);
+         if let Some(log) = &self.log {
+@@ -1354,7 +1358,9 @@ impl CopiedBuffers {
+         }
+         #[cfg(test)]
+         let began = std::time::Instant::now();
+-        let reaches = |entry: &Entry| used.meets(&entry.keys) || written.meets(&entry.keys);
++        let reaches = |entry: &Entry| {
++            !entry.unmapped && (used.meets(&entry.keys) || written.meets(&entry.keys))
++        };
+         let in_flight = in_flight();
+         let asked: Vec<Asked> = (lock(&self.entries).iter())
+             .filter(|entry| reaches(entry))
+@@ -1395,6 +1401,7 @@ impl CopiedBuffers {
+                 Some(bytes) => &bytes[..],
+                 None => std::slice::from_ref(&whole),
+             };
++            let unmapped = AtomicBool::new(false);
+             let mut compared = 0u64;
+             for range in ranges {
+                 let bytes = range.start as usize..range.end as usize;
+@@ -1412,6 +1419,7 @@ impl CopiedBuffers {
+                             length,
+                             bytes: agreed,
+                             on_host,
++                            unmapped: &unmapped,
+                         };
+                         // SAFETY: as above; `sides` and `tags` are the entry's base's.
+                         let tally = two_passes(sides, |fetch| unsafe {
+@@ -1426,13 +1434,20 @@ impl CopiedBuffers {
+                     None => {
+                         // SAFETY: as above; the copy has no base, so no command buffer
+                         // committed writes it, and its copies in hold the copies' lock.
+-                        let tally = unsafe { copy_in_untagged(pages, copy, bytes) };
++                        let tally = unsafe { copy_in_untagged(pages, copy, bytes, &unmapped) };
+                         started += tally.started;
+                         tally.written
+                     }
+                 };
++                if unmapped.load(Ordering::Relaxed) {
++                    entry.unmapped = true;
++                    break;
++                }
+                 compared += range.end - range.start;
+             }
++            if entry.unmapped {
++                continue;
++            }
+             bytes_compared += compared;
+             skipped += length as u64 - compared;
+             if let Some(reads_only) = used.unnamed_alone(&entry.keys) {
+@@ -1518,6 +1533,10 @@ impl CopiedBuffers {
+         let (mut compared, mut skipped, mut started) = (0u64, 0u64, 0u64);
+         let mut reports = Vec::new();
+         for entry in lock(&self.entries).iter_mut() {
++            if entry.unmapped {
++                skipped += 1;
++                continue;
++            }
+             let Some(base) = entry.base.as_mut() else {
+                 skipped += 1;
+                 continue;
+@@ -1526,19 +1545,33 @@ impl CopiedBuffers {
+                 skipped += 1;
+                 continue;
+             }
++            let (copy, pages, length) = (entry.copy, entry.pages, entry.length);
++            if !entry.drops_writes {
++                let start = pages.as_ptr() as u64;
++                let end = start.saturating_add(length as u64);
++                if !mapped_writable(start, end) {
++                    if !mapped_readable(start, end) {
++                        entry.unmapped = true;
++                        skipped += 1;
++                        continue;
++                    }
++                    entry.drops_writes = true;
++                }
++            }
+             compared += 1;
+             let Base {
+                 tags,
+                 bytes,
+                 on_host,
+             } = base;
+-            let (copy, pages, length) = (entry.copy, entry.pages, entry.length);
++            let unmapped = AtomicBool::new(false);
+             let sides = Sides {
+                 pages,
+                 copy,
+                 length,
+                 bytes,
+                 on_host,
++                unmapped: &unmapped,
+             };
+             let drops = entry.drops_writes;
+             // SAFETY: the entry's pointers are live while it is registered (`Entry`), and
+@@ -1554,6 +1587,10 @@ impl CopiedBuffers {
+             started += tally.started;
+             // SAFETY: as above.
+             unsafe { self.keep_on_host((bytes, on_host), length, tally.kept) };
++            if unmapped.load(Ordering::Relaxed) {
++                entry.unmapped = true;
++                continue;
++            }
+             if entry.drops_writes {
+                 dropped += tally.written;
+                 continue;
+@@ -1794,17 +1831,82 @@ pub(crate) const SYNC_BLOCK: usize = 4096;
+ /// A copy's pages and the copy, both mapped, which a comparison with no base shares among its
+ /// threads ([`copy_in_untagged`]).
+ #[derive(Clone, Copy)]
+-struct Ends {
++struct Ends<'a> {
+     pages: NonNull<u8>,
+     copy: NonNull<u8>,
++    unmapped: &'a AtomicBool,
+ }
+ 
+ // SAFETY: the pointers are an entry's, live while it is registered (`Entry`), and a comparison
+ // holds the copies' lock until each thread it started has ended ([`in_threads`]); each thread
+ // reads and writes only its own bytes of the copy.
+-unsafe impl Send for Ends {}
++unsafe impl Send for Ends<'_> {}
+ // SAFETY: as above.
+-unsafe impl Sync for Ends {}
++unsafe impl Sync for Ends<'_> {}
++
++/// Read `into.len()` bytes at `pages` without faulting if the caller unmapped or protected the
++/// mapping ([`read_caller`]).
++fn safe_read_caller(pages: NonNull<u8>, into: &mut [u8]) -> bool {
++    // SAFETY: `read_caller` probes through the kernel (`read_pages`), falling back to plain loads
++    // only where `mapped_readable` reports the range mapped with read permission.
++    unsafe { read_caller(pages, into, read_pages, mapped_readable) }
++}
++
++/// Read `span` bytes at `pages.wrapping_add(at)` into `into` (zero-padding the tail) without
++/// faulting if the caller's pages vanished.
++fn safe_read_block(pages: *mut u8, at: usize, span: usize, into: &mut [u8; TAG_BLOCK]) -> bool {
++    let Some(src) = NonNull::new(pages.wrapping_add(at)) else {
++        return false;
++    };
++    if !safe_read_caller(src, &mut into[..span]) {
++        return false;
++    }
++    into[span..].fill(0);
++    true
++}
++
++/// Buffered reader over a copy's `pages` in [`copy_in_blocks`], reading 16 KiB windows via
++/// [`safe_read_caller`] so sequential scans take one kernel call per 4 host pages with zero raw
++/// pointer dereferences of caller memory.
++struct PageReader {
++    pages: *mut u8,
++    length: usize,
++    buf: [u8; 16 * TAG_BLOCK],
++    base: usize,
++    len: usize,
++}
++
++impl PageReader {
++    fn new(pages: *mut u8, length: usize) -> Self {
++        Self {
++            pages,
++            length,
++            buf: [0u8; 16 * TAG_BLOCK],
++            base: 0,
++            len: 0,
++        }
++    }
++
++    fn read(&mut self, at: usize, span: usize, into: &mut [u8; TAG_BLOCK]) -> bool {
++        if at < self.base || at + span > self.base + self.len {
++            let want = (self.length.saturating_sub(at)).min(self.buf.len());
++            let Some(src) = NonNull::new(self.pages.wrapping_add(at)) else {
++                return false;
++            };
++            if want >= span && safe_read_caller(src, &mut self.buf[..want]) {
++                self.base = at;
++                self.len = want;
++            } else {
++                self.len = 0;
++                return safe_read_block(self.pages, at, span, into);
++            }
++        }
++        let off = at - self.base;
++        into[..span].copy_from_slice(&self.buf[off..off + span]);
++        into[span..].fill(0);
++        true
++    }
++}
+ 
+ /// A copy in of a copy with no base, which holds the bytes its pages and it agree on: write into
+ /// `copy` each byte of `pages` that differs from it, in `bytes` (from a multiple of
+@@ -1816,8 +1918,17 @@ unsafe impl Sync for Ends {}
+ /// # Safety
+ ///
+ /// `pages` and `copy` are mapped memory over `bytes`, and no other thread writes the copy's.
+-unsafe fn copy_in_untagged(pages: NonNull<u8>, copy: NonNull<u8>, bytes: Range<usize>) -> Tally {
+-    let ends = Ends { pages, copy };
++unsafe fn copy_in_untagged(
++    pages: NonNull<u8>,
++    copy: NonNull<u8>,
++    bytes: Range<usize>,
++    unmapped: &AtomicBool,
++) -> Tally {
++    let ends = Ends {
++        pages,
++        copy,
++        unmapped,
++    };
+     let length = bytes.end - bytes.start;
+     let threads = (length / SPLIT_BYTES).clamp(1, split_threads());
+     // SAFETY: the caller's, for each run's own bytes.
+@@ -1833,37 +1944,47 @@ unsafe fn copy_in_untagged(pages: NonNull<u8>, copy: NonNull<u8>, bytes: Range<u
+     in_threads(threads, runs, run)
+ }
+ 
+-/// [`copy_in_untagged`] of the bytes `bytes`, on the calling thread: read a block of
+-/// [`SYNC_BLOCK`] bytes of each side at a time, compared whole (slice equality, which the compiler
+-/// vectorizes); a block that differs takes the pages' block whole, in one copy. No command buffer
+-/// committed writes a copy with no base (the first that may write it makes one, after its copy
+-/// in), and its copies in hold the copies' lock, so nothing writes the copy's block meanwhile:
+-/// its bytes that agree with the pages' are stored as they are, which changes nothing a reader
+-/// of it sees, in place of the stores of the bytes that differ alone ([`merge_block`]). The bytes
+-/// that differ.
++/// [`copy_in_untagged`] of the bytes `bytes`, on the calling thread: read caller pages safely in
++/// bounded chunks via [`safe_read_caller`] and compare each [`SYNC_BLOCK`] slice against the copy;
++/// a block that differs takes the pages' block whole, in one copy. If reading `pages` fails (caller
++/// unmapped or protected backing memory), sets `ends.unmapped` and stops without faulting.
+ ///
+ /// # Safety
+ ///
+ /// As [`copy_in_untagged`]'s, and no other thread reaches these bytes of the copy.
+-unsafe fn copy_in_run(ends: Ends, bytes: Range<usize>) -> u64 {
++unsafe fn copy_in_run(ends: Ends<'_>, bytes: Range<usize>) -> u64 {
+     let (pages, copy) = (ends.pages.as_ptr(), ends.copy.as_ptr());
+     let mut written = 0u64;
+-    let (mut now, mut was) = ([0u8; SYNC_BLOCK], [0u8; SYNC_BLOCK]);
++    let mut chunk = [0u8; SYNC_BLOCK * 4];
+     let mut at = bytes.start;
+     while at < bytes.end {
+-        let span = (bytes.end - at).min(SYNC_BLOCK);
+-        // SAFETY: `span` bytes at `at` lie in both (the caller's); the blocks are this call's own.
+-        unsafe {
+-            std::ptr::copy_nonoverlapping(pages.add(at), now.as_mut_ptr(), span);
+-            std::ptr::copy_nonoverlapping(copy.add(at), was.as_mut_ptr(), span);
++        if ends.unmapped.load(Ordering::Relaxed) {
++            break;
+         }
+-        let (fresh, held) = (&now[..span], &was[..span]);
+-        if fresh != held {
+-            written += fresh.iter().zip(held).filter(|(a, b)| a != b).count() as u64;
+-            // SAFETY: as above; nothing else writes the copy's bytes meanwhile (the caller's).
+-            unsafe { std::ptr::copy_nonoverlapping(fresh.as_ptr(), copy.add(at), span) };
++        let chunk_len = (bytes.end - at).min(chunk.len());
++        let Some(src) = NonNull::new(pages.wrapping_add(at)) else {
++            ends.unmapped.store(true, Ordering::Relaxed);
++            break;
++        };
++        if !safe_read_caller(src, &mut chunk[..chunk_len]) {
++            ends.unmapped.store(true, Ordering::Relaxed);
++            break;
++        }
++        let mut off = 0;
++        while off < chunk_len {
++            let span = (chunk_len - off).min(SYNC_BLOCK);
++            let fresh = &chunk[off..off + span];
++            // SAFETY: `span` bytes at `at + off` lie in `copy` (the caller's), and nothing else
++            // writes `copy` while `copy_in` holds the lock.
++            let held = unsafe { std::slice::from_raw_parts(copy.add(at + off), span) };
++            if fresh != held {
++                written += fresh.iter().zip(held).filter(|(a, b)| a != b).count() as u64;
++                // SAFETY: as above; nothing else writes the copy's bytes meanwhile.
++                unsafe { std::ptr::copy_nonoverlapping(fresh.as_ptr(), copy.add(at + off), span) };
++            }
++            off += span;
+         }
+-        at += span;
++        at += chunk_len;
+     }
+     written
+ }
+@@ -1891,6 +2012,7 @@ struct Sides<'a> {
+     length: usize,
+     bytes: &'a BaseBytes,
+     on_host: &'a HashMap<usize, HostBlock>,
++    unmapped: &'a AtomicBool,
+ }
+ 
+ // SAFETY: the pointers are an entry's, live while it is registered (`Entry`), and a comparison
+@@ -2309,21 +2431,21 @@ unsafe fn copy_in_blocks(
+     let (pages, copy) = (sides.pages.as_ptr(), sides.copy.as_ptr());
+     let mut tally = Tally::default();
+     let (mut now, mut was) = ([0u8; TAG_BLOCK], [0u8; TAG_BLOCK]);
++    let mut reader = PageReader::new(pages, sides.length);
+     each_block(first, tags, fetch.deferred(), |index, agreed| {
++        if sides.unmapped.load(Ordering::Relaxed) {
++            return;
++        }
+         #[cfg(test)]
+         let mut lap = clock::Lap::new(clock::COPY_IN, index);
+         let at = index * TAG_BLOCK;
+         let span = (sides.length - at).min(TAG_BLOCK);
+-        // SAFETY: `span` bytes at `at` lie in the pages (the caller's).
+-        if unsafe { tag_in_place(pages.add(at), span, &mut now) } == *agreed {
++        if !reader.read(at, span, &mut now) {
++            sides.unmapped.store(true, Ordering::Relaxed);
+             return;
+         }
+-        // The block's bytes, read once: those merged, and those the base takes.
+-        // SAFETY: as above.
+-        unsafe { read_block(pages.add(at), span, &mut now) };
+         let changed = tag(&now);
+         if changed == *agreed {
+-            // Written back since its tag was read.
+             return;
+         }
+         #[cfg(test)]
+@@ -2395,6 +2517,9 @@ unsafe fn merge_blocks(
+     let mut tally = Tally::default();
+     let (mut now, mut was) = ([0u8; TAG_BLOCK], [0u8; TAG_BLOCK]);
+     each_block(first, tags, fetch.deferred(), |index, agreed| {
++        if sides.unmapped.load(Ordering::Relaxed) {
++            return;
++        }
+         #[cfg(test)]
+         let mut lap = clock::Lap::new(clock::MERGE_BACK, index);
+         let at = index * TAG_BLOCK;
+@@ -2412,10 +2537,12 @@ unsafe fn merge_blocks(
+         }
+         #[cfg(test)]
+         lap.next();
+-        // The agreed bytes: the pages' block, read once, where its tag still agrees (the CPU
++        // The agreed bytes: the pages' block, read safely once, where its tag still agrees (the CPU
+         // did not change it since), else the base's (both sides changed it).
+-        // SAFETY: as above, in the pages.
+-        unsafe { read_block(pages.add(at), span, &mut was) };
++        if !safe_read_block(pages, at, span, &mut was) {
++            sides.unmapped.store(true, Ordering::Relaxed);
++            return;
++        }
+         let (mut kept, mut moved) = (sides.kept(index), None);
+         if tag(&was) != *agreed {
+             // SAFETY: as above, the block of the base's bytes, this run's own.
+@@ -2478,6 +2605,9 @@ unsafe fn restore_blocks(
+     let mut tally = Tally::default();
+     let (mut now, mut agreed) = ([0u8; TAG_BLOCK], [0u8; TAG_BLOCK]);
+     each_block(first, tags, fetch.deferred(), |index, tagged| {
++        if sides.unmapped.load(Ordering::Relaxed) {
++            return;
++        }
+         let at = index * TAG_BLOCK;
+         let span = (sides.length - at).min(TAG_BLOCK);
+         // SAFETY: `span` bytes at `at` lie in the copy (the caller's).
+@@ -2486,8 +2616,10 @@ unsafe fn restore_blocks(
+         }
+         // SAFETY: as above.
+         unsafe { read_block(copy.add(at), span, &mut now) };
+-        // SAFETY: as above, in the pages.
+-        unsafe { read_block(pages.add(at), span, &mut agreed) };
++        if !safe_read_block(pages, at, span, &mut agreed) {
++            sides.unmapped.store(true, Ordering::Relaxed);
++            return;
++        }
+         if tag(&agreed) != *tagged {
+             let kept = sides.kept(index);
+             // SAFETY: as above, the block of the base's bytes, this run's own.
+diff --git a/crates/metal2vulkan-runtime/src/host_memory.rs b/crates/metal2vulkan-runtime/src/host_memory.rs
+index 936d61d..d06214f 100644
+--- a/crates/metal2vulkan-runtime/src/host_memory.rs
++++ b/crates/metal2vulkan-runtime/src/host_memory.rs
+@@ -841,8 +841,16 @@ pub(super) fn mapped_readable(start: u64, end: u64) -> bool {
+     mappings_permitted(start, end, Access::Read, &mut 0) == Some(true)
+ }
+ 
++/// [`mapped_readable`] on macOS: the regions of this task over `[start, end)`, without a gap, each
++/// with read protection now (`mach_vm_region`, `VM_REGION_BASIC_INFO_64`); `false` where the kernel
++/// answers no region.
++#[cfg(target_os = "macos")]
++pub(super) fn mapped_readable(start: u64, end: u64) -> bool {
++    region_permitted(start, end, libc::VM_PROT_READ)
++}
++
+ /// [`mapped_readable`] where the runtime does not ask the system for its mappings: `false`.
+-#[cfg(not(target_os = "linux"))]
++#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+ pub(super) fn mapped_readable(_start: u64, _end: u64) -> bool {
+     false
+ }
+@@ -861,6 +869,13 @@ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
+ /// kernel answers no region.
+ #[cfg(target_os = "macos")]
+ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
++    region_permitted(start, end, libc::VM_PROT_WRITE)
++}
++
++/// Whether the regions of this task over `[start, end)` cover it without a gap, each with `prot`
++/// in its current protection (`mach_vm_region`, `VM_REGION_BASIC_INFO_64`).
++#[cfg(target_os = "macos")]
++fn region_permitted(start: u64, end: u64, prot: libc::vm_prot_t) -> bool {
+     unsafe extern "C" {
+         /// `<mach/mach_init.h>`: the port of this process's task.
+         static mach_task_self_: libc::mach_port_t;
+@@ -901,10 +916,14 @@ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
+         if answer != libc::KERN_SUCCESS || address > covered || size == 0 {
+             return false;
+         }
+-        if info[0] & libc::VM_PROT_WRITE == 0 {
++        if info[0] & prot == 0 {
++            return false;
++        }
++        let next = address.saturating_add(size);
++        if next <= covered {
+             return false;
+         }
+-        covered = address.saturating_add(size);
++        covered = next;
+     }
+     true
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/copied.rs b/crates/metal2vulkan-runtime/src/tests/copied.rs
+index 99c72c0..051b8d1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/copied.rs
++++ b/crates/metal2vulkan-runtime/src/tests/copied.rs
+@@ -1419,6 +1419,84 @@ fn a_copy_s_keys_are_those_of_the_pages_lying_in_it() {
+     drop(copied);
+ }
+ 
++/// A copy whose backing pages are unmapped by the caller while it is live does not fault during
++/// `copy_in` or `merge_back` and stops touching the vanished pages once detected.
++#[test]
++fn unmapped_caller_pages_do_not_fault_on_copy_in_or_merge_back() {
++    let length = 2 * 4096;
++    // SAFETY: anonymous `rw` mapping of `length` bytes, unmapped before `copy_in` / `merge_back`.
++    let raw = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            length,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        )
++    };
++    assert_ne!(raw, libc::MAP_FAILED);
++    let pages = NonNull::new(raw.cast::<u8>()).unwrap();
++    let mut copy = vec![0_u8; length];
++    let buffers = Arc::new(CopiedBuffers::default());
++    let counts = Counters::default();
++    // SAFETY: `pages` is `length` mapped bytes during `add_reading`.
++    let copied = unsafe {
++        add_reading(
++            &buffers,
++            pages,
++            at(&mut copy),
++            length,
++            |p, into| crate::copied::read_pages(p, into),
++            false,
++        )
++    }
++    .unwrap();
++    // Simulate a caller unmapping its `deallocator:nil` buffer while `Copied` is still live.
++    // SAFETY: `raw` is the `length`-byte mapping above.
++    assert_eq!(unsafe { libc::munmap(raw, length) }, 0);
++    // Must not SIGSEGV on untagged copy_in, and must skip cleanly on subsequent calls.
++    commit_writing(&buffers, &counts);
++    commit_writing(&buffers, &counts);
++    buffers.merge_back(&counts, &CopiesReached::all());
++    drop(copied);
++
++    // Also verify tagged copy_in / merge_back after a Base has been created.
++    // SAFETY: anonymous `rw` mapping of `length` bytes.
++    let raw2 = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            length,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        )
++    };
++    assert_ne!(raw2, libc::MAP_FAILED);
++    let pages2 = NonNull::new(raw2.cast::<u8>()).unwrap();
++    let mut copy2 = vec![0_u8; length];
++    // SAFETY: `pages2` is `length` mapped bytes during `add_reading`.
++    let copied2 = unsafe {
++        add_reading(
++            &buffers,
++            pages2,
++            at(&mut copy2),
++            length,
++            |p, into| crate::copied::read_pages(p, into),
++            false,
++        )
++    }
++    .unwrap();
++    commit_writing(&buffers, &counts);
++    copy2[0] = 0x7f;
++    // SAFETY: `raw2` is the `length`-byte mapping above.
++    assert_eq!(unsafe { libc::munmap(raw2, length) }, 0);
++    commit_writing(&buffers, &counts);
++    buffers.merge_back(&counts, &CopiesReached::all());
++    drop(copied2);
++}
++
+ /// A copy in of a copy with no base (no command buffer that may write it was committed) of four
+ /// times `SPLIT_BYTES` and more splits its bytes across threads where the host runs two or more
+ /// at once (`WorkCounts::copied_compare_threads`), as a comparison with a base does, and answers
+diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
+index 400c164..01895ed 100644
+--- a/crates/metal2vulkan/src/device/description.rs
++++ b/crates/metal2vulkan/src/device/description.rs
+@@ -218,17 +218,26 @@ impl DeviceDescription {
+     ///   exposes `VK_EXT_fragment_shader_interlock`, the host driver is MoltenVK (Asahi Linux
+     ///   Honeykrisp on Apple Silicon does not expose `VK_EXT_fragment_shader_interlock`), so this
+     ///   returns `Some(DriverId::MOLTENVK)` (unless `XNU_CPU_METAL_VENUS_HOST_DRIVER=raw`).
++    /// - When `driver_id == DriverId::MESA_VENUS` and `vendor_id == 0x10de` (NVIDIA), the host
++    ///   driver is NVIDIA proprietary, so this returns `Some(DriverId::NVIDIA_PROPRIETARY)` (unless
++    ///   `XNU_CPU_METAL_VENUS_HOST_DRIVER=raw`).
+     /// - Otherwise returns `self.driver_id`.
+     pub fn underlying_driver_id(&self) -> Option<vk::DriverId> {
+         const APPLE_VENDOR_ID: u32 = 0x106b;
++        const NVIDIA_VENDOR_ID: u32 = 0x10de;
+         if self.driver_id == Some(vk::DriverId::MESA_VENUS)
+-            && self.vendor_id == APPLE_VENDOR_ID
+-            && self
+-                .extensions
+-                .contains(&VkExtension::ExtFragmentShaderInterlock)
+             && std::env::var("XNU_CPU_METAL_VENUS_HOST_DRIVER").as_deref() != Ok("raw")
+         {
+-            return Some(vk::DriverId::MOLTENVK);
++            if self.vendor_id == APPLE_VENDOR_ID
++                && self
++                    .extensions
++                    .contains(&VkExtension::ExtFragmentShaderInterlock)
++            {
++                return Some(vk::DriverId::MOLTENVK);
++            }
++            if self.vendor_id == NVIDIA_VENDOR_ID {
++                return Some(vk::DriverId::NVIDIA_PROPRIETARY);
++            }
+         }
+         self.driver_id
+     }
+diff --git a/crates/metal2vulkan/src/device/tests/driver_facts.rs b/crates/metal2vulkan/src/device/tests/driver_facts.rs
+index 13cca8f..f357c34 100644
+--- a/crates/metal2vulkan/src/device/tests/driver_facts.rs
++++ b/crates/metal2vulkan/src/device/tests/driver_facts.rs
+@@ -955,4 +955,14 @@ fn venus_underlying_driver_distinguishes_moltenvk_honeykrisp_and_native() {
+     assert_eq!(native_mvk.underlying_driver_id(), Some(DriverId::MOLTENVK));
+     assert!(defects(&native_mvk).contains(&DriverWorkaround::FunctionsInlinedAtEveryCall));
+     assert!(!native_mvk.interpolates_at_offset_centered());
++
++    // 4. Venus over NVIDIA proprietary (vendor 0x10de).
++    let mut venus_nv = DeviceDescription::new(ApiVersion::V1_3);
++    venus_nv.driver_id = Some(DriverId::MESA_VENUS);
++    venus_nv.vendor_id = 0x10de;
++    assert_eq!(venus_nv.driver_id, Some(DriverId::MESA_VENUS));
++    assert_eq!(
++        venus_nv.underlying_driver_id(),
++        Some(DriverId::NVIDIA_PROPRIETARY)
++    );
+ }
