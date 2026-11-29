@@ -172,6 +172,20 @@ grep -qw 'mem=' /proc/cmdline && EXP_CARVE='carve_base=0x200000000 carve_mb=8156
 check '... and with the default one where there is no such unit (and the start goes on)' \
   [ "$(grep -c "^insmod fki-ko/fki.ko $EXP_CARVE" "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
 
+# ---- SPARSE_MEM=1 boot arguments and skipping drop_caches/compact_memory
+host
+SPARSE_MEM=1 MEM_RESERVE_MB=6144 BALLOON_TARGET_MB=0 BALLOON_AUTO_SCAVENGE=1 boot; s=$?
+check 'SPARSE_MEM=1 starts cleanly and passes sparse_mem=1 plus overrides to xnu.ko' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*sparse_mem=1 mem_reserve_mb=6144 balloon_target_mb=0 balloon_auto_scavenge=1' "$T/calls")" = 1 ]
+check '... and skips drop_caches and compact_memory' \
+  [ ! -e "$R/proc/sys/vm/drop_caches" -a ! -e "$R/proc/sys/vm/compact_memory" ]
+boot stop
+host
+boot; s=$?
+check 'default SPARSE_MEM=0 omits sparse_mem=1 and runs drop_caches/compact_memory' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*sparse_mem=' "$T/calls")" = 0 -a -e "$R/proc/sys/vm/drop_caches" -a -e "$R/proc/sys/vm/compact_memory" ]
+boot stop
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?

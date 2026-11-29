@@ -94,6 +94,21 @@ int fki_random_wait(void);
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
+ * 2 MiB sparse physical memory primitives (Scheme B, native EL1 arm64):
+ * - fki_ram_bounds: System RAM [min_pa, max_pa] bounds from iomem.
+ * - fki_chunk2m_alloc/free: individual order-9 (2 MiB) zeroed compound pages; atomic=1 uses GFP_NOWAIT,
+ *   atomic=0 uses GFP_KERNEL (via fki_linux_runs when called inside fki_enter()).
+ * - fki_phys_to_virt: linear-map virtual address for a valid physical RAM address.
+ * - fki_tlbi_va_all: SMP inner-shareable all-ASID TLB invalidation for va.
+ * - fki_mem_info: total and available host RAM in bytes (si_mem_available).
+ */
+int fki_ram_bounds(fki_u64 *min_pa, fki_u64 *max_pa);
+int fki_chunk2m_alloc(fki_u64 *pa_out, void **va_out, void **handle_out, int atomic);
+void fki_chunk2m_free(void *handle, int in_foreign);
+void *fki_phys_to_virt(fki_u64 pa);
+void fki_tlbi_va_all(unsigned long va);
+void fki_mem_info(fki_u64 *total_bytes, fki_u64 *avail_bytes);
+/*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. If that L0 entry is empty,
  * fki_window_l1() allocates and installs an L1 table page for it (which fki_window_release() tears down). A foreign
  * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
