@@ -74,7 +74,7 @@ int fki_blob_get(const char *name, const void **data, unsigned long *size, void 
 {
 	for (unsigned i = 0; i < sizeof(firmware) / sizeof(firmware[0]); i++)
 		if (firmware[i].name && !strcmp(firmware[i].name, name)) {
-			*data = *handle = memcpy(malloc(firmware[i].size), firmware[i].data, firmware[i].size);
+			*data = *handle = firmware[i].data ? memcpy(malloc(firmware[i].size), firmware[i].data, firmware[i].size) : calloc(1, firmware[i].size);
 			*size = firmware[i].size; held++;
 			return 0;
 		}
@@ -402,10 +402,9 @@ static int boot_data(uint64_t image_end)
 	CK(xr_ba64(ba, XR_BA_MEMSIZE) == size, "memSize %#llx is not the region's size %#llx", X(xr_ba64(ba, XR_BA_MEMSIZE)), X(size));
 	CK(!xr_ba64(ba, XR_BA_MEMSIZEACTUAL) || xr_ba64(ba, XR_BA_MEMSIZEACTUAL) == size, "memSizeActual %#llx is not the region's size",
 	    X(xr_ba64(ba, XR_BA_MEMSIZEACTUAL)));
-	/* arm_vm_init: mem_size = ((gPhysBase + memSize) & ~PAGE_MASK) - gPhysBase, and a panic when it reaches half of the kernel's window */
-	CK(((phys + size) & ~0xfffULL) - phys < (0xfffffffbffffffffULL - 0xffffffe000000000ULL) / 2,
-	    "memSize %#llx: XNU's arm_vm_init panics (\"Unsupported memory configuration\") from "
-	    "(VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS) / 2 = %#llx", X(size), X((0xfffffffbffffffffULL - 0xffffffe000000000ULL) / 2));
+	/* large-memory physmap in TTBR1 L0[511]: XNU_MEM_MAX is 128.5 GiB */
+	CK(((phys + size) & ~0xfffULL) - phys < XNU_MEM_MAX,
+	    "memSize %#llx: exceeds XNU_MEM_MAX = %#llx", X(size), X(XNU_MEM_MAX));
 	CK(top > lo && top <= phys + size && !(top & 0x3fff), "topOfKernelData %#llx is not a 16 KB page after the image (%#llx), in the memory (to %#llx)",
 	    X(top), X(lo), X(phys + size));
 	CK(!xr_ba64(ba, XR_BA_BOOTFLAGS), "bootFlags %#llx (bit 0 is a dark boot)", X(xr_ba64(ba, XR_BA_BOOTFLAGS)));
@@ -923,7 +922,7 @@ static int c_el0_nopac(void) { small(); host_caps = FKI_CAP_EL0; return insmod(-
 /* ram_mb: XNU's memory after the image and the boot data, as much as XNU can manage */
 static int c_ram_bad(void)
 {
-	static const int no[] = { 0, -1, 65537, 0x7fffffff, (int)0x80000000 };
+	static const int no[] = { 0, -1, (int)(XNU_MEM_MAX >> 20), 0x7fffffff, (int)0x80000000 };
 
 	for (unsigned i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
 		small(); ram_mb = no[i];
@@ -931,21 +930,23 @@ static int c_ram_bad(void)
 	}
 	return 0;
 }
-static int c_ram_55g(void) { small(); ram_mb = 55 << 10; host_head = 8 << 20; return insmod(0, handed); }
+static int c_ram_64g(void) { small(); ram_mb = 64 << 10; host_head = 8 << 20; return insmod(0, handed); }
 static int said_ram(void)
 {
 	if (!strstr(last_log, "ram_mb")) { printf("test: the last log line does not name ram_mb: \"%s\"\n", last_log); return 1; }
 	return 0;
 }
-static int c_ram_56g(void)	/* arm_vm_init's limit: half of the kernel's address window */
+static int c_ram_128g_over(void)	/* XNU_MEM_MAX (128.5 GiB): 128 GiB + 512 MiB ramdisk exceeds limit */
 {
-	small(); ram_mb = 56 << 10; host_head = 8 << 20;
+	small();
+	firmware[1].name = "test-big-rd"; firmware[1].data = 0; firmware[1].size = 512ULL << 20;
+	ramdisk = "test-big-rd"; ram_mb = 128 << 10; host_head = 8 << 20;
 	return insmod(-22, handed) || said_ram();
 }
-static int c_ram_56g_less(void)	/* 1 MB below it: over it with the image and the boot data */
+static int c_ram_128g(void)	/* 128 GiB with minimal head fits under XNU_MEM_MAX */
 {
-	small(); ram_mb = (56 << 10) - 1; host_head = 8 << 20;
-	return insmod(-22, handed) || said_ram();
+	small(); ram_mb = 128 << 10; host_head = 8 << 20;
+	return insmod(0, handed);
 }
 
 /*
@@ -986,9 +987,19 @@ static int mode3(int el0, int mb, int err, u64_t ask)
 #define M3_HEAD ((KV & 0x1fffff) + 4 * PG + 0x60000)	/* the collection in its window, the boot data's room */
 static int c_mode3_ask(void) { return mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20)); }
 static int c_mode3_ask_el0(void) { return mode3(1, 4096, -12, M3_HEAD + (4096ULL << 20)); }
-static int c_mode3_56g(void) { return mode3(0, 56 << 10, -22, 0) || said_ram(); }
-static int c_mode3_56g_el0(void) { return mode3(1, 56 << 10, -22, 0) || said_ram(); }
-static int c_mode3_55g(void) { return mode3(0, 55 << 10, -12, M3_HEAD + (55ULL << 30)); }
+static int c_mode3_128g_over(void)
+{
+	firmware[1].name = "test-big-rd"; firmware[1].data = 0; firmware[1].size = 512ULL << 20;
+	ramdisk = "test-big-rd";
+	return mode3(0, 128 << 10, -22, 0) || said_ram();
+}
+static int c_mode3_128g_over_el0(void)
+{
+	firmware[1].name = "test-big-rd"; firmware[1].data = 0; firmware[1].size = 512ULL << 20;
+	ramdisk = "test-big-rd";
+	return mode3(1, 128 << 10, -22, 0) || said_ram();
+}
+static int c_mode3_64g(void) { return mode3(0, 64 << 10, -12, M3_HEAD + (64ULL << 30)); }
 
 /* ---- a kernel collection: its entries, its symbols, where it is placed, and what an EL0 host patches in it ---- */
 
@@ -1239,16 +1250,16 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "the longest bootargs that fit fill the command line to its last character", c_args_edge },
 	{ "an EL0 host: the kernel told so, the EL0 upcall, its trap and ID register read patched", c_el0_handed },
 	{ "an EL0 host without pointer authentication is refused", c_el0_nopac },
-	{ "ram_mb of 0, below 0 and above 65536 is refused", c_ram_bad },
-	{ "ram_mb of 55 GiB: memSize and dram-size say so", c_ram_55g },
-	{ "ram_mb of 56 GiB, where XNU's arm_vm_init panics, is refused, and said", c_ram_56g },
-	{ "ram_mb 1 MiB below that, over it with the image and the boot data, as well", c_ram_56g_less },
+	{ "ram_mb of 0, below 0 and above 131072 is refused", c_ram_bad },
+	{ "ram_mb of 64 GiB: memSize and dram-size say so", c_ram_64g },
+	{ "ram_mb of 128 GiB: memSize and dram-size say so", c_ram_128g },
+	{ "ram_mb + boot data over 128.5 GiB (XNU_MEM_MAX) is refused, and said", c_ram_128g_over },
 	{ "mode 3's boot data: the image in its window, memory at its own physical address", c_mode3_data },
 	{ "mode 3 asks the host for the image, the boot data's room and ram_mb", c_mode3_ask },
 	{ "mode 3 on an EL0 host asks for the same", c_mode3_ask_el0 },
-	{ "mode 3, ram_mb of 55 GiB: asked of the host", c_mode3_55g },
-	{ "mode 3, ram_mb of 56 GiB: refused before the host is asked, and said", c_mode3_56g },
-	{ "mode 3 on an EL0 host, ram_mb of 56 GiB: the same", c_mode3_56g_el0 },
+	{ "mode 3, ram_mb of 64 GiB: asked of the host", c_mode3_64g },
+	{ "mode 3, over XNU_MEM_MAX (128.5 GiB): refused before the host is asked, and said", c_mode3_128g_over },
+	{ "mode 3 on an EL0 host, over XNU_MEM_MAX (128.5 GiB): the same", c_mode3_128g_over_el0 },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
 };

@@ -124,7 +124,7 @@ static struct fki_region l2page;
 static unsigned long long *window_slot, *window_l1;
 static unsigned char window_owned[512];
 static u64_t diag_va[6];
-#define XNU_L1_FIRST 384	/* VM_MIN_KERNEL_ADDRESS 0xffffffe000000000 */
+#define XNU_L1_FIRST 0		/* TTBR1 L0[511] L1[0..383] (physmap 0xffffff8000000000..) .. L1[384..495] (kernel) */
 #define XNU_L1_LAST 495	/* VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff */
 static void *blob;
 /* A root RAM disk (firmware blob): placed in XNU's DRAM after the ADT, /chosen/memory-map RAMDisk, boot-arg rd=md0. */
@@ -326,13 +326,12 @@ static unsigned long (*xnu_kfault_recover)(unsigned long pc, unsigned long far, 
 static unsigned long kfaults;
 static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on another CPU (the monitor's moved=) */
 
-#define XNU_VA_LO 0xffffffe000000000ULL
+#define XNU_VA_LO 0xffffff8000000000ULL
 #define XNU_VA_HI 0xfffffffc00000000ULL
 /*
- * XNU takes less memory than half of that window, the image and the boot data included (56 GiB): from there its
- * arm_vm_init panics ("Unsupported memory configuration").
+ * Up to 128 GiB guest RAM (plus image + boot data) in the >55 GiB large-memory physmap aperture.
  */
-#define XNU_MEM_MAX ((XNU_VA_HI - XNU_VA_LO) / 2)
+#define XNU_MEM_MAX ((131072ULL << 20) + (512ULL << 20))
 /*
  * A kernel fault XNU's vm_fault should resolve is not resolved here, inside Linux's exception handler (a kprobe: no
  * sleeping, no rescheduling, and a nested fault in it is a missed kprobe and an oops), because vm_fault may page in
@@ -2201,7 +2200,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * over (fki's probe on Linux's fault path did not register on this kernel) the first one is a Linux oops with
 		 * XNU's keys and stack live: XNU is not started there.
 		 */
-		int ferr = fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
+		int ferr = fki_fault_register(XNU_VA_LO, XNU_VA_HI, xnu_fault);
 		if (ferr) {
 			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
 			fki_thread_stop(monitor); monitor = 0;
@@ -2289,6 +2288,10 @@ static int run_m2b(void)
 	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
+	if (want >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb with the image and the boot data is more than XNU takes, by (bytes)", want - XNU_MEM_MAX + 1);
+		return -22;
+	}
 	int err = fki_contig_alloc(want, &img.region);
 	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
 	logkv("xnu: contiguous DRAM at phys", img.region.pa);
@@ -2342,12 +2345,16 @@ static int run_m2b_el0(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
 	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
-	if (ram_mb <= 0 || ram_mb > 65536) { logs("xnu: invalid ram_mb"); return -22; }
+	if (ram_mb <= 0 || ram_mb > 131072) { logs("xnu: invalid ram_mb"); return -22; }
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t ram_bytes = (u64_t)ram_mb << 20;
 	u64_t overhead = image_off + image_size + 0x60000 + BOOT_EXTRA;
 	if (overhead < image_off || ram_bytes > (~0ULL) - overhead) { logs("xnu: ram_mb overflow"); return -22; }
 	u64_t want = overhead + ram_bytes;
+	if (want >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb with the image and the boot data is more than XNU takes, by (bytes)", want - XNU_MEM_MAX + 1);
+		return -22;
+	}
 	/*
 	 * All of DRAM goes below the kernel (LINUX64_EL0_APERTURE_VA: XNU's physical aperture, the host's permanent
 	 * linear mapping in 2 MiB frames), so that it takes none of the room after the kernel's link address, which

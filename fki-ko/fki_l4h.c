@@ -241,7 +241,7 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 
 	fki_utcb_release_sc();
 	asm volatile("mov %0, sp" : "=r"(sp));
-	if (sp >= 0xffffffe000000000ULL && fki_alt_stack[cpu])
+	if (sp >= 0xffffff8000000000ULL && fki_alt_stack[cpu])
 		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
 	else
 		fn(arg);
