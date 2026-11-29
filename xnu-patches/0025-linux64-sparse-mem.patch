@@ -673,3 +673,18 @@ index 8492d15..bd086af 100644
  
  /*
   *  L2 Translation table
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index f66dfba..8616ffc 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -988,8 +988,8 @@ ptep_get_pmap(const pt_entry_t *ptep)
+ static inline pt_desc_t *
+ tte_get_ptd(const tt_entry_t tte)
+ {
+-	const vm_offset_t pt_base_va = (vm_offset_t)(tte & ~((tt_entry_t)PAGE_MASK));
+-	pv_entry_t **pvh = pai_to_pvh(pa_index(pt_base_va));
++	const pmap_paddr_t pt_base_pa = tte_to_pa(tte) & ~((pmap_paddr_t)PAGE_MASK);
++	pv_entry_t **pvh = pai_to_pvh(pa_index(pt_base_pa));
+ 
+ 	if (__improbable(!pvh_test_type(pvh, PVH_TYPE_PTDP))) {
+ 		panic("%s: invalid PV head 0x%llx for TTE 0x%llx", __func__, (uint64_t)(*pvh), (uint64_t)tte);
