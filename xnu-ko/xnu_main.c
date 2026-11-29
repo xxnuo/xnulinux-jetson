@@ -555,9 +555,13 @@ static void sparse_install_chunk_locked(u32_t idx, fki_u64 hpa, void *handle, in
 
 static inline void sparse_wake_memd(void)
 {
-	WRITE_ONCE(memd_wake_flag, 1);
-	if (memd_thread)
+#ifdef __KERNEL__
+	if (!xchg(&memd_wake_flag, 1UL) && memd_thread)
 		fki_thread_wake(memd_thread);
+#else
+	if (!__atomic_exchange_n(&memd_wake_flag, 1UL, __ATOMIC_ACQ_REL) && memd_thread)
+		fki_thread_wake(memd_thread);
+#endif
 }
 
 static inline int sparse_enqueue_free_locked(void *handle)
@@ -1278,9 +1282,14 @@ static struct { unsigned long far, esr, pc, pstate; } xnu_deferred_slot[LINUX64_
 extern void xnu_fault_tramp(void);
 extern void xnu_world_fault_abort(void);
 int xnu_vbar_mode;
-unsigned long xnu_fault_deferred(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
-unsigned long xnu_vbar_sync_handler(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
-unsigned long xnu_vbar_unexpected_handler(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
+#if defined(__has_attribute) && __has_attribute(no_stack_protector)
+#define XNU_NO_FAULT_SANITIZE __attribute__((no_sanitize("shadow-call-stack"), no_stack_protector))
+#else
+#define XNU_NO_FAULT_SANITIZE __attribute__((no_sanitize("shadow-call-stack")))
+#endif
+unsigned long xnu_fault_deferred(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
+unsigned long xnu_vbar_sync_handler(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
+unsigned long xnu_vbar_unexpected_handler(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
 
 static void log_xnu_backtrace(unsigned long fp_val)
 {
@@ -1315,28 +1324,42 @@ static unsigned long xnu_log_unhandled(unsigned long *frame, unsigned long far, 
 }
 
 /*
- * No shadow call stack here: vm_fault may block, and the thread may come back on another CPU, whose Linux task's shadow
- * stack x18 then points into (the return address pushed on the first CPU's would be popped from the second's). XNU never
- * saves x18 per thread, so the register follows the CPU: what this calls pushes and pops on the current CPU's.
+ * Keep stack-variable address (&err) out of xnu_resolve_deferred_fault(): xnu_kfault() may migrate
+ * the XNU thread to another Linux CPU (changing sp_el0 -> current->stack_canary), so neither this
+ * helper nor any deferred fault handler may carry a stack-protector canary across xnu_kfault().
+ */
+static noinline int xnu_sparse_physmap_fault(unsigned long far) XNU_NO_FAULT_SANITIZE;
+static noinline int xnu_sparse_physmap_fault(unsigned long far)
+{
+	long long err = -38;
+	u64_t xpa = sp_pm_pa + ((far - sp_pm_va) & ~LINUX64_SPARSE_CHUNK_MASK);
+	void (*upcall)(unsigned long, unsigned long, unsigned long) =
+		(void (*)(unsigned long, unsigned long, unsigned long))(void *)xnu_world_upcall;
+
+	upcall(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err);
+	if (err == 0) {
+		mem_physmap_faults++;
+		if (sparse_hdr)
+			WRITE_ONCE(sparse_hdr->mem_physmap_faults, mem_physmap_faults);
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * No shadow call stack or stack protector here: vm_fault may block, and the thread may come back on another CPU,
+ * whose Linux task's shadow stack x18 and sp_el0 stack_canary differ from the entry CPU's. XNU never saves x18 per
+ * thread, so the register follows the CPU: what this calls pushes and pops on the current CPU's.
  */
 static unsigned long xnu_resolve_deferred_fault(unsigned long *frame, unsigned long far, unsigned long esr, unsigned long pc)
-	__attribute__((no_sanitize("shadow-call-stack")));
+	XNU_NO_FAULT_SANITIZE;
 static unsigned long xnu_resolve_deferred_fault(unsigned long *frame, unsigned long far, unsigned long esr, unsigned long pc)
 {
 	/* Scheme B: transparent demand-population for unmapped 2 MiB physmap L2 translation faults */
 	if (sparse_mem && sp_pm_len && far >= sp_pm_va && far < sp_pm_end &&
 	    ((esr >> 26) & 0x3f) == 0x25 && (esr & 0x3f) == 0x06) {
-		long long err = -38;
-		u64_t xpa = sp_pm_pa + ((far - sp_pm_va) & ~LINUX64_SPARSE_CHUNK_MASK);
-		void (*upcall)(unsigned long, unsigned long, unsigned long) =
-			(void (*)(unsigned long, unsigned long, unsigned long))(void *)xnu_world_upcall;
-		upcall(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err);
-		if (err == 0) {
-			mem_physmap_faults++;
-			if (sparse_hdr)
-				WRITE_ONCE(sparse_hdr->mem_physmap_faults, mem_physmap_faults);
+		if (xnu_sparse_physmap_fault(far))
 			return pc;
-		}
 	}
 
 	/* per CPU: with one global record, two CPUs faulting at once reset each other's count, and a CPU looping on one
@@ -1388,14 +1411,14 @@ static unsigned long xnu_resolve_deferred_fault(unsigned long *frame, unsigned l
 	return xnu_log_unhandled(frame, far, esr, pc, "xnu: XNU took a fault vm_fault cannot resolve; ending the run");
 }
 
-unsigned long xnu_fault_deferred(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
+unsigned long xnu_fault_deferred(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
 unsigned long xnu_fault_deferred(unsigned long *frame)
 {
 	frame[31] = xnu_deferred.pstate;	/* the SPSR the trampoline returns with */
 	return xnu_resolve_deferred_fault(frame, xnu_deferred.far, xnu_deferred.esr, xnu_deferred.pc);
 }
 
-unsigned long xnu_vbar_sync_handler(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
+unsigned long xnu_vbar_sync_handler(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
 unsigned long xnu_vbar_sync_handler(unsigned long *frame)
 {
 	unsigned long far, esr, pc = frame[32];
@@ -1426,7 +1449,7 @@ unsigned long xnu_vbar_sync_handler(unsigned long *frame)
 	return xnu_log_unhandled(frame, far, esr, pc, "xnu: XNU took a fault it cannot handle; ending the run");
 }
 
-unsigned long xnu_vbar_unexpected_handler(unsigned long *frame) __attribute__((no_sanitize("shadow-call-stack")));
+unsigned long xnu_vbar_unexpected_handler(unsigned long *frame) XNU_NO_FAULT_SANITIZE;
 unsigned long xnu_vbar_unexpected_handler(unsigned long *frame)
 {
 	unsigned long far, esr;
