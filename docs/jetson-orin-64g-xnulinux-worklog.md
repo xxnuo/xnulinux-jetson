@@ -349,3 +349,54 @@ fki: xnu: no L1 table for the top window
 | 硬件身份 (`SPHardwareDataType`) | `LazyCat AI Pod X3` | `LazyCat AI Pod X3` (32.09 GB) | `LazyCat AI Pod X5 T5000` | `LazyCat AI Pod X5 T5000` (64.09 GB) |
 
 - **运维说明**：原厂 `6.8.12-1021-tegra` 未开启 `CONFIG_MODULE_SRCVERSION_ALL`，原地替换 `fki.ko` 前需先 `rmmod fki` 再执行 `xnulinux-boot.sh`。
+
+---
+
+## 17. 上游 PR 精选集成（#111 / #98 / #95 / #100 / #78 / #94 / #89 / #102）与双机实测验证（2026-11-29）
+
+在 `orin` 基线 `eedcac6` 上精选移植并集成 8 项上游 PR（`9e4dfc7`..`e346368`），保留现有 `orin` 全部 ABI v7 与零拷贝 SG/O_DIRECT 优化，完成本地全量单测、ARM64 实机重编部署及 Orin（`gpu`，`LazyCat AI Pod X3`）与 Thor（`thor1-2`，`LazyCat AI Pod X5 T5000`）双机 A/B 回归验证（`kc.bin.pre-pr` 与客体 `/var/tmp/metal-pre-pr` 已备份，仅操作 `mac-work.img`）：
+
+### 17.1 集成 PR 清单与架构裁决
+- **PR #111（提交 `9e4dfc7`）— 显示器 ColorSync sRGB 配置与运维集成**：新增 [display-srgb.sh](file:///home/xxnuo/projects/xnulinux/tools/hosted/display-srgb.sh) 并接入 [macos-dev-tune.sh](file:///home/xxnuo/projects/xnulinux/scripts/macos-dev-tune.sh) `--srgb` 与 [ux-ops.test.sh](file:///home/xxnuo/projects/xnulinux/tests/scripts/ux-ops.test.sh)；在 root 串口自动定位用户 `xnu`（`uid=501`）写入 `Device.mntr.44726F69-6456-4D00-0000-000000000001 -> /System/Library/ColorSync/Profiles/sRGB Profile.icc`，重启后持久化生效，双机 `WindowServer` 空闲 CPU 稳定在 `1.1–1.7%`（Orin）/ `0.9–1.0%`（Thor）。
+- **PR #98（提交 `f9a1343`）— `xnu_fault_tramp` FP/SIMD 状态完整保存/恢复**：在 [world.S](file:///home/xxnuo/projects/xnulinux/xnu-ko/world.S) 保存/恢复 `q0–q31`、`fpsr`、`fpcr`（784 字节栈帧，保留 BTI `hint #38`），新增 ARM64 实机验证套件 [run.sh](file:///home/xxnuo/projects/xnulinux/xnu-ko/test/tramp/run.sh)。
+- **PR #95（提交 `78c310c`）— XNU 补丁集 hunk 计数与 k27 顺序应用校验**：新增 [hunks.py](file:///home/xxnuo/projects/xnulinux/tests/xnu-patches/hunks.py) 与 [apply.sh](file:///home/xxnuo/projects/xnulinux/tests/xnu-patches/apply.sh)，验证全部 24 个补丁（`0001..0024`）hunk 计数正确并干净应用于 k27。
+- **PR #100（提交 `f79b596`）— `XnuDisk::doSynchronize` 对接宿主机 `vfs_fsync` 与运行时 `disk_sync` 开关**：
+  - 分配 `LINUX64_CALL_DISK_SYNC = 826`（[linux64_abi.h](file:///home/xxnuo/projects/xnulinux/xnu-patches/include/linux64_abi.h)，不与 823–825 冲突，ABI 保持 v7），贯通 [fki_common.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_common.c)、[xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c)、[XnuDisk.cpp](file:///home/xxnuo/projects/xnulinux/kexts/XnuDisk/XnuDisk.cpp)、[0002-linux64-host-devices.patch](file:///home/xxnuo/projects/xnulinux/xnu-patches/0002-linux64-host-devices.patch)、[0024-linux64-net-disk-opt.patch](file:///home/xxnuo/projects/xnulinux/xnu-patches/0024-linux64-net-disk-opt.patch) 与 [disk-flush.c](file:///home/xxnuo/projects/xnulinux/tests/hosted/disk-flush.c)。
+  - **默认值裁决：保留 `disk_sync=1`**。A/B 实测显示开启真实 NVMe `vfs_fsync` 对 `500x4K` 小文件、`fsync`、`4K` 随机读写及顺序读写零回退，仅在显式 `F_FULLFSYNC` 引入预期的物理落盘耗时（Orin `+0.40 ms` / Thor `+1.97 ms`）；运行时写入 `disk_sync=0` 可即时关闭（`disk_sync_hits` 增量归零）。
+- **PR #78 / #94 / #89（提交 `8eeb89b`、`909232b`、`455c3b8`）— CPU Metal 诊断日志、API 补全与参数透传**：在 [XnuCpuMetalPlugin.mm](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm)、[xnu_m2v.h](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/xnu_m2v.h) 与 [lib.rs](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs) 中加入 `XNU_CPU_METAL_STDERR` 文件重定向、NoCopy 释放保活及完整 Metal 描述符/Blit 参数转发与校验单测。
+- **PR #102（提交 `e346368`）— 同队列 CommandBuffer 回调按提交顺序串行化（实机裁决：`[pass-pr102]` 通过并合入）**：在 [XnuCpuMetalPlugin.mm](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm) 与 [test_command_buffer.mm](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/test/test_command_buffer.mm) 中串行化回调派发。双机带桌面 `WindowServer`（Finder/Calculator/TextEdit/Activity Monitor/System Settings 多开 + `test_command_buffer` 3/3 + `test_stress_mt` 4/4 `640/640`）零崩溃、零死锁、`WindowServer` PID 不变，双机均激活含 #102 的通用 `XnuCpuMetal.bundle`。
+
+### 17.2 单测与 PR #100 A/B 实测结果
+- **本地全量单测（100% 通过）**：`xnu-ko/test/run.sh` **63/63**、`tests/scripts/run.sh` **11/11** 套件（149 项）、`gpu/xnu-drm/test/run.sh` **24/24**、`tests/xnu-patches/hunks.py` **24/24**、Python 单测（`apple-kc` 11 项含 1 项跳过、`free-kc` 5/5、`kclink` 145/145、`tools` 15/15）。
+- **双机 ARM64 实机测试（全部通过）**：`tests/xnu-patches/hostcall-fp.sh` **9/9**、`xnu-ko/test/tramp/run.sh` **`tramptest: ok`**（`0/32` 向量寄存器损坏、`FPSR 0x1f`、`FPCR 0xc00000`）；Venus 实机 Metal 测试（`test_command_buffer` 3/3、`test_api_forms` 5/5、`test_refused_arguments` 4/4、`test_descriptor_fields` 5/5、`test_blit_copies` 4/4、`test_stress_mt` 4/4、`XNU_CPU_METAL_STDERR` 日志写入）双机全过。
+
+| PR #100 A/B 指标 | Orin `disk_sync=1` | Orin `disk_sync=0` | Thor `disk_sync=1` | Thor `disk_sync=0` |
+|---|---|---|---|---|
+| `disk_sync_hits` 增量 | **+232** (`586->818`) | 0 (`818->818`) | **+120** (`628->748`) | 0 (`748->748`) |
+| `500x4K` 小文件总耗时 | **273.6 ms** | 283.5 ms | **127.5 ms** | 128.2 ms |
+| `fsync` 50x p50 | **0.106 ms** | 0.104 ms | **0.037 ms** | 0.037 ms |
+| `F_FULLFSYNC` 50x p50 | **1.535 ms**（真实落盘） | 1.140 ms（无落盘） | **2.395 ms**（真实落盘） | 0.429 ms（无落盘） |
+| `F_NOCACHE` 4K randR / randW | **8,681 / 5,145 IOPS** | 8,385 / 5,012 IOPS | **12,776 / 10,509 IOPS** | 11,305 / 10,540 IOPS |
+| `F_NOCACHE` seqW / seqR | **1590.5 / 1704.3 MB/s** | 1198.0 / 1766.1 MB/s | 809.2–2905.3 / 3283.2 MB/s | 1470.5 / 3446.9 MB/s |
+
+### 17.3 双机整机前后对比（BEFORE `eedcac6` vs AFTER `e346368`，`disk_sync=1` + sRGB + PR #102）
+
+| 指标 | Orin BEFORE (`eedcac6`) | Orin AFTER (`e346368`) | Thor BEFORE (`eedcac6`) | Thor AFTER (`e346368`) |
+|---|---|---|---|---|
+| 硬件身份 / 静态 IP / SSH `:2222` | `LazyCat AI Pod X3` / `.77.2` / 开放 | **`LazyCat AI Pod X3` (32.09 GB) / `.77.2` / 开放** | `LazyCat AI Pod X5 T5000` / `.77.2` / 开放 | **`LazyCat AI Pod X5 T5000` (64.09 GB) / `.77.2` / 开放** |
+| 网络 客体→宿主 `ping` (avg / p99) | 0.301 / 0.314 ms | **0.296 / 0.312 ms** | 0.171 / 0.194 ms | **0.180 / 0.193 ms** |
+| 网络 TCP 64 MiB DL / UL | 588.5–643.3 / 111.7–163.4 MB/s | **619.69 / 148.65 MB/s** | 905.9–909.5 / 194.3–218.0 MB/s | **950.15 / 194.89 MB/s** |
+| CPU int / fp64 全核 (`darwin-bench`) | 61.30 GOPS / 75.95–78.48 GF | **59.98 GOPS / 76.98 GF** | 100.5–108.9 GOPS / 118.5–123.4 GF | **107.36 GOPS / 123.52 GF** |
+| RAM memcpy 全核 | 31.56 GB/s | **32.55 GB/s** | 55.94–67.12 GB/s | **112.63 GB/s** |
+| 磁盘 `F_NOCACHE` seqW / seqR | 1867.3 / 1702.0 MB/s | **1816.9 / 1633.2 MB/s** | 2946.9 / 3405.6 MB/s | **2905.3 / 3385.5 MB/s** |
+| 磁盘 `F_NOCACHE` 4K randR / randW | 8,521–8,743 / 5,099–5,283 | **8,195–8,681 / 4,641–5,145 IOPS** | 10,979–15,802 / 10,840 | **11,624–12,776 / 10,740 IOPS** |
+| 磁盘 `500x4K` / `fsync` / `F_FULLFSYNC` | 274.2ms / 0.104ms / 1.136ms* | **274.8ms / 0.102ms / 1.514ms（落盘）** | 125.1ms / 0.035ms / 0.428ms* | **136.5ms / 0.039ms / 2.442ms（落盘）** |
+| 磁盘零拷贝 SG（`hits` / `fallbacks`） | 135k–142k / 11 | **154,990 / 11 (99.99%)** | 108k / 11 | **108,872 / 11 (99.99%)** |
+| 开发 `fork+exec` / `pipe` RTT | 9.911 ms / 19.90 us | **10.260 ms / 18.63 us** | 5.301 ms / 11.67–12.55 us | **5.382 ms / 12.12 us** |
+| 显示 `XnuDisplay` copy mean / late | 731 us / 0 迟帧 | **713–753 us / 0 drop / 0 stall / 0 late** | 376 us / 0 迟帧 | **365–383 us / 0 drop / 0 stall / 0 late** |
+| 宿主机空闲 CPU（`xnu-cpu` 合计 / 系统 id） | ~7% / 97.8% id | **~5% / 97.8% id** | ~5% / 98.9% id | **~3% / 98.5% id** |
+| Selkies 编码后端与 HTTPS `:8080` | Tegra V4L2 / 200 OK | **Tegra V4L2 / 200 OK** | NVENC 4:4:4 `renderD129` / 200 OK | **NVENC 4:4:4 `renderD129` / 200 OK** |
+| GPU Metal `mt` (100f) / `getBytes` | 0.220–0.355 ms/f / 2.6 ms | **0.223 ms/f / 2.6 ms** | 0.098–0.167 ms/f / 1.8–1.9 ms | **0.082–0.154 ms/f / 1.8 ms** |
+| GPU Vulkan (`vk-ai-probe`) | Venus 26.3.1 / coop-mat YES | **Venus 26.3.1 / coop-mat YES (61.4 GiB)** | Venus 26.3.1 / coop-mat YES | **Venus 26.3.1 / coop-mat YES (92.15 GiB)** |
+
+（注：`*` BEFORE 基线中 `XnuDisk::doSynchronize` 为空实现，AFTER 已接通真实宿主机 `vfs_fsync`。）
