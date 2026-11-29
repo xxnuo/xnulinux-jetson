@@ -54,6 +54,8 @@ enum linux64_call {
 	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req on the system disk */
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: the system disk's size in bytes, 0 when there is none */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
+	LINUX64_CALL_DISK_RW_SG     = 825,	/* a1 = struct linux64_disk_sg_req: zero-copy physical SG disk I/O */
+	LINUX64_CALL_DISK_DISCARD   = 826,	/* a1 = struct linux64_rw_req: discard/TRIM/UNMAP range on disk */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -168,6 +170,22 @@ struct linux64_rw_req {
 	__UINT64_TYPE__ off;
 	__UINT64_TYPE__ len;
 	void *buf;
+	__INT64_TYPE__ result;
+};
+
+/* Physical scatter-gather entry and request for zero-copy disk I/O (LINUX64_CALL_DISK_RW_SG). */
+struct linux64_sg_ent {
+	__UINT64_TYPE__ pa;
+	__UINT64_TYPE__ len;
+};
+
+struct linux64_disk_sg_req {
+	__UINT64_TYPE__ write;	/* 0: read into ents, 1: write from ents */
+	__UINT64_TYPE__ off;
+	__UINT64_TYPE__ len;
+	const struct linux64_sg_ent *ents;
+	__UINT32_TYPE__ nents;
+	__UINT32_TYPE__ reserved;
 	__INT64_TYPE__ result;
 };
 

@@ -202,7 +202,13 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  * (with IRQs off again), and returns the bytes moved or a negative errno.
  */
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
+void *fki_file_open_direct(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+long fki_file_rw_direct(void *file, void *dio_file, int write, void *buf, unsigned long len, fki_u64 off);
+long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
+			      void * const *linux_pages, unsigned int nr_pages,
+			      unsigned long len, fki_u64 off);
+int fki_file_discard(void *file, fki_u64 off, unsigned long len);
 void fki_file_close(void *file);
 /* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);

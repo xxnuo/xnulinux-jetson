@@ -176,7 +176,17 @@ static void *ks_file;
 /* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW) */
 static char *disk;
 module_param(disk, charp, 0444);
-static void *dk_file; static fki_u64 dk_size;
+static int disk_dio = 1;
+module_param(disk_dio, int, 0644);
+static int disk_discard = 1;
+module_param(disk_discard, int, 0644);
+static int disk_discard_min_kb = 64;
+module_param(disk_discard_min_kb, int, 0644);
+static unsigned long disk_dio_hits, disk_dio_fallbacks, disk_sg_hits;
+module_param(disk_dio_hits, ulong, 0444);
+module_param(disk_dio_fallbacks, ulong, 0444);
+module_param(disk_sg_hits, ulong, 0444);
+static void *dk_file, *dk_dio_file; static fki_u64 dk_size;
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
@@ -701,6 +711,146 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 	return (stripped & ~(3ULL << 61)) | (1ULL << 61);
 }
 
+#define XNU_DISK_DIO_BATCH 256
+static void *disk_dio_pages[XNU_MAX_CPUS][XNU_DISK_DIO_BATCH];
+
+static noinline long disk_rw_direct(struct linux64_rw_req *q)
+{
+	void *stack_pages[64];
+	int cpu = linux_cpu_of_slot[this_slot()];
+	void **linux_pages = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? disk_dio_pages[cpu] : stack_pages;
+	unsigned int max_batch = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? XNU_DISK_DIO_BATCH : 64;
+	unsigned long total = (unsigned long)q->len;
+	unsigned long done = 0;
+	void *dio = READ_ONCE(disk_dio) ? dk_dio_file : NULL;
+
+	if (!q->buf || !total || (((unsigned long)q->buf | total | q->off) & 4095ULL) ||
+	    !img.region.va || img.region.size < 4096ULL) {
+		disk_dio_fallbacks++;
+		return fki_file_rw(dk_file, (int)q->write, q->buf, total, q->off);
+	}
+
+	while (done < total) {
+		unsigned long rem_pages = (total - done) >> 12;
+		unsigned int nr_pages = rem_pages < max_batch ? (unsigned int)rem_pages : max_batch;
+		unsigned long chunk = (unsigned long)nr_pages << 12;
+		unsigned int i;
+		long r;
+
+		for (i = 0; i < nr_pages; i++) {
+			u64_t va = (u64_t)(unsigned long)q->buf + done + ((u64_t)i << 12);
+			u64_t par, pa;
+
+			if (!q->write)
+				__asm__ volatile("at s1e1w, %1\n\tisb\n\tmrs %0, par_el1"
+						 : "=r"(par) : "r"(va) : "memory");
+			else
+				__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+						 : "=r"(par) : "r"(va) : "memory");
+			if (par & 1ULL)
+				goto fallback;
+			pa = par & 0x0000fffffffff000ULL;
+			if (pa < img.region.pa || pa - img.region.pa > img.region.size - 4096ULL)
+				goto fallback;
+			linux_pages[i] = (char *)img.region.va + (pa - img.region.pa);
+		}
+		r = fki_file_rw_direct_pages(dk_file, dio, (int)q->write,
+					     (char *)q->buf + done, linux_pages,
+					     nr_pages, chunk, q->off + done);
+		if (r < 0)
+			return done ? (long)done : r;
+		disk_dio_hits++;
+		done += (unsigned long)r;
+		if ((unsigned long)r < chunk)
+			break;
+	}
+	return (long)done;
+
+fallback:
+	disk_dio_fallbacks++;
+	{
+		long fb = fki_file_rw(dk_file, (int)q->write,
+				      (char *)q->buf + done, total - done, q->off + done);
+		if (fb < 0)
+			return done ? (long)done : fb;
+		return (long)(done + (unsigned long)fb);
+	}
+}
+
+static noinline long disk_rw_sg(struct linux64_disk_sg_req *q)
+{
+	void *stack_pages[64];
+	int cpu = linux_cpu_of_slot[this_slot()];
+	void **linux_pages = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? disk_dio_pages[cpu] : stack_pages;
+	unsigned int max_batch = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? XNU_DISK_DIO_BATCH : 64;
+	void *dio = READ_ONCE(disk_dio) ? dk_dio_file : NULL;
+	unsigned long total = (unsigned long)q->len;
+	unsigned long done = 0;
+	unsigned int ei = 0;
+	u64_t eoff = 0;
+
+	if (!dk_file)
+		return -6;
+	if (el0_mode || mode != 3 || !q->ents || !q->nents || !total ||
+	    ((total | q->off) & 4095ULL) || !img.region.va || img.region.size < 4096ULL)
+		return -38;	/* -ENOSYS / caller falls back to bounce */
+
+	{
+		u64_t base_pa = img.region.pa;
+		u64_t span_sz = img.region.size;
+		u64_t sum = 0;
+		for (unsigned int i = 0; i < q->nents; i++) {
+			u64_t pa = q->ents[i].pa, slen = q->ents[i].len;
+			if (!slen || ((pa | slen) & 4095ULL))
+				return -22;
+			if (pa < base_pa || pa - base_pa >= span_sz ||
+			    slen > span_sz - (pa - base_pa))
+				return -22;
+			if (sum + slen < sum)
+				return -22;
+			sum += slen;
+		}
+		if (sum < total)
+			return -22;
+	}
+
+	while (done < total) {
+		unsigned int nr_pages = 0;
+		unsigned long chunk = 0;
+		long r;
+
+		while (done + chunk < total && nr_pages < max_batch && ei < q->nents) {
+			u64_t pa = q->ents[ei].pa + eoff;
+			u64_t rem = q->ents[ei].len - eoff;
+			u64_t take = rem;
+			if (done + chunk + take > total)
+				take = total - (done + chunk);
+			while (take >= 4096ULL && nr_pages < max_batch) {
+				linux_pages[nr_pages++] = (char *)img.region.va + (pa - img.region.pa);
+				pa += 4096ULL;
+				eoff += 4096ULL;
+				chunk += 4096ULL;
+				take -= 4096ULL;
+			}
+			if (eoff >= q->ents[ei].len) {
+				ei++;
+				eoff = 0;
+			}
+		}
+		if (!nr_pages)
+			break;
+		r = fki_file_rw_direct_pages(dk_file, dio, (int)q->write, NULL,
+					     linux_pages, nr_pages, chunk, q->off + done);
+		if (r < 0)
+			return done ? (long)done : r;
+		disk_sg_hits++;
+		done += (unsigned long)r;
+		if ((unsigned long)r < chunk)
+			break;
+	}
+	return (long)done;
+}
+
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	if (call == LINUX64_CALL_USER_PAC_OP) {
@@ -932,8 +1082,41 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_DISK_RW) {		/* block disk I/O: q->result = bytes moved or -errno */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
-		if (q) q->result = dk_file ? fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
+		if (q) {
+			if (!dk_file)
+				q->result = -6;
+			else if (!el0_mode && mode == 3 && (READ_ONCE(disk_dio) ? dk_dio_file != NULL : 1))
+				q->result = disk_rw_direct(q);
+			else
+				q->result = fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
+		}
 		if (q && q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_RW_SG) {		/* zero-copy physical scatter-gather disk I/O */
+		struct linux64_disk_sg_req *q = (struct linux64_disk_sg_req *)a1;
+		if (q) {
+			q->result = disk_rw_sg(q);
+			if (q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_DISCARD) {	/* TRIM / UNMAP on the block disk */
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (q) {
+			if (!dk_file) {
+				q->result = -6;
+			} else if (!READ_ONCE(disk_discard)) {
+				q->result = 0;
+			} else {
+				int min_kb = READ_ONCE(disk_discard_min_kb);
+				u64_t min_bytes = min_kb > 0 ? ((u64_t)min_kb << 10) : 0ULL;
+				if (q->len < min_bytes || q->off >= dk_size || q->len > dk_size - q->off)
+					q->result = 0;
+				else
+					q->result = fki_file_discard(dk_file, q->off, (unsigned long)q->len);
+			}
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -2422,6 +2605,7 @@ static void xnu_cleanup(void)
 	if (tc_blob) { fki_blob_put(tc_blob); tc_blob = 0; }
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
+	if (dk_dio_file) { fki_file_close(dk_dio_file); dk_dio_file = 0; }
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
 	if (ci_file) { fki_file_close(ci_file); ci_file = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
@@ -2483,6 +2667,11 @@ static int __init xnu_init(void)
 		dk_file = fki_file_open(disk, 1, &dk_size);
 		if (!dk_file) { logs("xnu: cannot open the block disk"); err = -2; goto fail; }
 		logkv("xnu: block disk bytes", dk_size);
+		dk_dio_file = disk_dio ? fki_file_open_direct(disk, 1, NULL) : NULL;
+		if (dk_dio_file && !el0_mode && mode == 3)
+			logs("xnu: block disk O_DIRECT zero-copy I/O active");
+		else
+			logs("xnu: block disk using buffered bounce I/O");
 	}
 	if (hostdisk) {
 		hd_file = fki_file_open(hostdisk, hostdisk_rw, &hd_size);
