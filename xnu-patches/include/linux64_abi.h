@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 5
+#define LINUX64_ABI_VERSION 6
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -194,11 +194,11 @@ struct linux64_input_event {
 };
 
 /*
- * Per-CPU state shared by XNU and the host lives in arrays indexed by a CPU's slot: affinity 0 and affinity 1 of its
- * MPIDR, four bits each. The host only starts CPUs whose slots differ.
+ * Per-CPU state shared by XNU and the host lives in arrays indexed by a CPU's slot: Aff0[3:0], Aff1[3:0], and
+ * Aff2[3:0] of its MPIDR (12 bits, 4096 slots). The host only starts CPUs whose slots differ.
  */
-#define LINUX64_CPU_SLOTS 256
-#define LINUX64_CPU_SLOT(mpidr) ((unsigned)(((mpidr) & 0xf) | (((mpidr) >> 4) & 0xf0)))
+#define LINUX64_CPU_SLOTS 4096
+#define LINUX64_CPU_SLOT(mpidr) ((unsigned)(((mpidr) & 0xf) | (((mpidr) >> 4) & 0xf0) | (((mpidr) >> 8) & 0xf00)))
 
 /*
  * The most CPUs the hosted system can have: the size of XNU's per-CPU tables on the virtual board (MAX_CPUS in

@@ -530,16 +530,19 @@ static int cpu_fn(void *arg)
  * running, user or kernel). The monitor prints the share of each over its last interval (perf=1).
  */
 #define ACCT_N 64
-static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N], acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N], acct_disk_slot[LINUX64_CPU_SLOTS];
+static unsigned long acct_ticks_cpu[XNU_MAX_CPUS][ACCT_N], acct_calls_cpu[XNU_MAX_CPUS][ACCT_N], acct_disk_cpu[XNU_MAX_CPUS];
 static int perf;
 module_param(perf, int, 0644);
 static volatile const unsigned long *xnu_el0_stat;	/* XNU's linux64_el0_stat[cpu][count, ticks][class] */
 static inline unsigned acct_bucket(unsigned long call) { return call >= 800 && call < 800 + ACCT_N - 1 ? call - 800 : ACCT_N - 1; }
 static inline void acct_add(unsigned long call, u64_t ticks)
 {
-	unsigned b = acct_bucket(call), s = this_slot();	/* per CPU: no atomics (and none of the compiler's out-of-line ones) */
-	acct_ticks_slot[s][b] += ticks;
-	acct_calls_slot[s][b]++;
+	int c = linux_cpu_of_slot[this_slot()];	/* per CPU: no atomics (and none of the compiler's out-of-line ones) */
+	if (c >= 0 && c < XNU_MAX_CPUS) {
+		unsigned b = acct_bucket(call);
+		acct_ticks_cpu[c][b] += ticks;
+		acct_calls_cpu[c][b]++;
+	}
 }
 
 _Static_assert(sizeof(struct fki_utcb_regs) == 36 * sizeof(fki_u64), "fki_utcb_regs size");
@@ -933,7 +936,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_DISK_RW) {		/* block disk I/O: q->result = bytes moved or -errno */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (q) q->result = dk_file ? fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
-		if (q && q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		if (q && q->result > 0) {
+			int c = linux_cpu_of_slot[this_slot()];
+			if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += (unsigned long)q->result;
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -1222,12 +1228,12 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 			cpus = c;
 			break;
 		}
-		cpu_mpidr[c] = m & 0xffff;	/* XNU compares Aff1:Aff0 */
+		cpu_mpidr[c] = m & 0xffffffULL;	/* XNU compares Aff2:Aff1:Aff0 */
 		linux_cpu_of_slot[LINUX64_CPU_SLOT(m)] = (signed char)c;
 		xnu_worlds[LINUX64_CPU_SLOT(m)] = c ? &worlds[c] : &xnu_W;
 	}
 	u64_t mpidr = cpu_mpidr[0];
-	logkv("xnu: running on MPIDR Aff1:Aff0", mpidr);
+	logkv("xnu: running on MPIDR Aff2:Aff1:Aff0", mpidr);
 	logkv("xnu: XNU CPUs", (u64_t)cpus);
 
 	adt_init(&a, base_va + off_dt, 0x40000);
@@ -1479,7 +1485,7 @@ static void acct_report(void)
 	put_str(&p, "xnu: perf ms="); p = put_dec(p, dt * 1000 / fki_counter_frequency());
 	for (unsigned b = 0; b < ACCT_N && p < buf + sizeof(buf) - 48; b++) {
 		unsigned long t = 0, c = 0, d, n;
-		for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) { t += READ_ONCE(acct_ticks_slot[s][b]); c += READ_ONCE(acct_calls_slot[s][b]); }
+		for (int cpu = 0; cpu < cpus; cpu++) { t += READ_ONCE(acct_ticks_cpu[cpu][b]); c += READ_ONCE(acct_calls_cpu[cpu][b]); }
 		d = t - last_ticks[b]; n = c - last_calls[b];
 		last_ticks[b] = t; last_calls[b] = c;
 		if (!n) continue;
@@ -1503,7 +1509,7 @@ static void acct_report(void)
 		}
 	}
 	unsigned long disk = 0;
-	for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) disk += READ_ONCE(acct_disk_slot[s]);
+	for (int cpu = 0; cpu < cpus; cpu++) disk += READ_ONCE(acct_disk_cpu[cpu]);
 	put_str(&p, "%o diskKB="); p = put_dec(p, (disk - last_disk) >> 10);
 	last_disk = disk;
 	*p = 0;
@@ -2165,7 +2171,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		u64_t a_stat = macho_sym(&img, "_linux64_el0_stat");
 		if (a_stat && ((a_stat & 7) ||
 		    !va_in_loaded_segs_prot(&img, a_stat,
-					    (u64_t)LINUX64_CPU_SLOTS * 2 * LINUX64_EL0_CLASSES * sizeof(unsigned long), 1))) {
+					    (u64_t)LINUX64_EL0_CPUS * 2 * LINUX64_EL0_CLASSES * sizeof(unsigned long), 1))) {
 			logs("xnu: ignoring invalid _linux64_el0_stat symbol");
 			a_stat = 0;
 		}
