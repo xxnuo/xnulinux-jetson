@@ -32,14 +32,53 @@ kern_return_t linux64_drm_map_4k(task_t task, const struct linux64_drm_range *ra
 void linux64_drm_unmap_4k(void *handle);
 }
 
-static IOLock *gCallLock;	// one host call at a time (the bounce buffers are shared)
-static uint8_t *gIn, *gOut;	// XNUDRM_MAX_MSG + header each
+// Pool of bounce buffers matching fki_hostcall's 6 small + 2 large SHM slots so multiple macOS processes
+// (e.g. WindowServer and background Metal clients) issue GPU host calls concurrently without serializing.
+#define XNUDRM_SMALL_SLOTS 6
+#define XNUDRM_LARGE_SLOTS 2
+#define XNUDRM_SMALL_CAP   (256u << 10)
+#define XNUDRM_LARGE_CAP   (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG)
 
-// A message to xnudrmd and its reply (both in gIn/gOut, under gCallLock). Returns the reply's length or -errno.
-static long hostcall(unsigned long len)
+static IOLock *gPoolLock;
+static uint8_t *gSmallBuf[XNUDRM_SMALL_SLOTS];
+static uint8_t *gLargeBuf[XNUDRM_LARGE_SLOTS];
+static uint32_t gSmallBusy;	// bitmask of in-use small bounce buffers
+static uint32_t gLargeBusy;	// bitmask of in-use large bounce buffers
+
+static uint8_t *acquireSlot(bool large, int *idxOut)
 {
-	long r = linux64_hostcall(gIn, len, gOut, sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
-	if (r >= 0 && ((size_t)r < sizeof(xnudrm_hdr) || ((xnudrm_hdr *)gOut)->magic != XNUDRM_MAGIC)) r = -EPROTO;
+	uint32_t *mask = large ? &gLargeBusy : &gSmallBusy;
+	int n = large ? XNUDRM_LARGE_SLOTS : XNUDRM_SMALL_SLOTS;
+	uint8_t **pool = large ? gLargeBuf : gSmallBuf;
+
+	IOLockLock(gPoolLock);
+	for (;;) {
+		for (int i = 0; i < n; i++) {
+			if (!(*mask & (1u << i))) {
+				*mask |= (1u << i);
+				IOLockUnlock(gPoolLock);
+				*idxOut = i;
+				return pool[i];
+			}
+		}
+		IOLockSleep(gPoolLock, mask, THREAD_UNINT);
+	}
+}
+
+static void releaseSlot(bool large, int idx)
+{
+	uint32_t *mask = large ? &gLargeBusy : &gSmallBusy;
+	IOLockLock(gPoolLock);
+	*mask &= ~(1u << idx);
+	IOLockWakeup(gPoolLock, mask, true);
+	IOLockUnlock(gPoolLock);
+}
+
+// A message to xnudrmd and its reply (in == out is safe: fki_hostcall copies req before waiting and reply after).
+static long hostcallBuf(const void *in, unsigned long len, void *out, unsigned long max)
+{
+	long r = linux64_hostcall(in, len, out, max);
+	if (r >= 0 && ((size_t)r < sizeof(xnudrm_hdr) || ((const xnudrm_hdr *)out)->magic != XNUDRM_MAGIC)) r = -EPROTO;
 	return r;
 }
 
@@ -74,11 +113,28 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 
 static bool bridgeInit()
 {
-	if (gCallLock) return true;
-	gIn = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
-	gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
-	gCallLock = gIn && gOut ? IOLockAlloc() : nullptr;
-	return gCallLock != nullptr;
+	if (gPoolLock) return true;
+	IOLock *lk = IOLockAlloc();
+	if (!lk) return false;
+	for (int i = 0; i < XNUDRM_SMALL_SLOTS; i++) {
+		gSmallBuf[i] = (uint8_t *)IOMallocData(XNUDRM_SMALL_CAP);
+		if (!gSmallBuf[i]) goto fail;
+	}
+	for (int i = 0; i < XNUDRM_LARGE_SLOTS; i++) {
+		gLargeBuf[i] = (uint8_t *)IOMallocData(XNUDRM_LARGE_CAP);
+		if (!gLargeBuf[i]) goto fail;
+	}
+	gPoolLock = lk;
+	return true;
+fail:
+	for (int i = 0; i < XNUDRM_SMALL_SLOTS; i++) {
+		if (gSmallBuf[i]) { IOFreeData(gSmallBuf[i], XNUDRM_SMALL_CAP); gSmallBuf[i] = nullptr; }
+	}
+	for (int i = 0; i < XNUDRM_LARGE_SLOTS; i++) {
+		if (gLargeBuf[i]) { IOFreeData(gLargeBuf[i], XNUDRM_LARGE_CAP); gLargeBuf[i] = nullptr; }
+	}
+	IOLockFree(lk);
+	return false;
 }
 
 bool XnuDrm::start(IOService *provider)
@@ -108,15 +164,14 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
 	return true;
 }
 
-// A message without payload; the reply's header into *reply.
+// A message without payload; uses stack-local buffers with max=sizeof(xnudrm_hdr) so it never takes a bounce-pool
+// slot and always routes to fki_hostcall's concurrent small SHM slots.
 long AGXDeviceUserClient::simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
 {
-	IOLockLock(gCallLock);
-	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
-	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = fClient, .arg0 = a0, .arg1 = a1 };
-	long n = hostcall(sizeof(*h));
-	if (n >= 0) *reply = *(xnudrm_hdr *)gOut;
-	IOLockUnlock(gCallLock);
+	xnudrm_hdr req = { .magic = XNUDRM_MAGIC, .op = op, .client = fClient, .arg0 = a0, .arg1 = a1 };
+	xnudrm_hdr rep = {};
+	long n = hostcallBuf(&req, sizeof(req), &rep, sizeof(rep));
+	if (n >= 0) *reply = rep;
 	return n;
 }
 
@@ -124,44 +179,74 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
 {
 	user_addr_t in = a->scalarInput[0], out = a->scalarInput[2];
 	uint64_t inlen = a->scalarInput[1], outmax = a->scalarInput[3];
-	if (inlen < sizeof(xnudrm_hdr) || inlen > sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) return kIOReturnBadArgument;
-	IOLockLock(gCallLock);
+	if (inlen < sizeof(xnudrm_hdr) || inlen > XNUDRM_LARGE_CAP) return kIOReturnBadArgument;
+
+	// Fast lockless stack path for header-only requests (FENCE_WAIT, FENCE_CLOSE, etc.).
+	if (inlen == sizeof(xnudrm_hdr)) {
+		xnudrm_hdr req = {}, rep = {};
+		if (copyin(in, &req, sizeof(req))) return kIOReturnVMError;
+		req.magic = XNUDRM_MAGIC;
+		req.client = fClient;
+		req.payload_len = 0;
+		if (req.op != XNUDRM_IOCTL && req.op != XNUDRM_FENCE_WAIT && req.op != XNUDRM_FENCE_CLOSE)
+			return kIOReturnUnsupported;
+		long n = hostcallBuf(&req, sizeof(req), &rep, sizeof(rep));
+		if (n < 0) { IOLog("XnuDrm: host call failed (%ld)\n", n); return kIOReturnNotResponding; }
+		if ((uint64_t)n > outmax) return kIOReturnNoSpace;
+		if (copyout(&rep, out, n)) return kIOReturnVMError;
+		a->scalarOutput[0] = n;
+		return kIOReturnSuccess;
+	}
+
+	// XNUDRM_IOCTL replies are at most inlen bytes (same layout); route <= 256 KiB calls to the 6 small slots.
+	bool large = (inlen > XNUDRM_SMALL_CAP);
+	int slotIdx = -1;
+	uint8_t *buf = acquireSlot(large, &slotIdx);
 	IOReturn ret = kIOReturnSuccess;
-	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
+	xnudrm_hdr *h = (xnudrm_hdr *)buf;
 	long n = -1;
-	if (copyin(in, gIn, inlen)) { ret = kIOReturnVMError; goto out; }
+	unsigned long replyMax;
+	if (copyin(in, buf, inlen)) { ret = kIOReturnVMError; goto out; }
 	h->magic = XNUDRM_MAGIC;
 	h->client = fClient;
 	h->payload_len = (uint32_t)(inlen - sizeof(*h));
 	if (h->op != XNUDRM_IOCTL && h->op != XNUDRM_FENCE_WAIT && h->op != XNUDRM_FENCE_CLOSE) { ret = kIOReturnUnsupported; goto out; }
-	n = hostcall(inlen);
+	replyMax = (h->op == XNUDRM_IOCTL) ? (unsigned long)inlen : sizeof(xnudrm_hdr);
+	if (outmax < replyMax) replyMax = (unsigned long)outmax;
+	n = hostcallBuf(buf, inlen, buf, replyMax);
 	if (n < 0) { IOLog("XnuDrm: host call failed (%ld)\n", n); ret = kIOReturnNotResponding; goto out; }
 	if ((uint64_t)n > outmax) { ret = kIOReturnNoSpace; goto out; }
-	if (copyout(gOut, out, n)) { ret = kIOReturnVMError; goto out; }
+	if (copyout(buf, out, n)) { ret = kIOReturnVMError; goto out; }
 	a->scalarOutput[0] = n;
 out:
-	IOLockUnlock(gCallLock);
+	releaseSlot(large, slotIdx);
 	return ret;
 }
 
 IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 {
 	uint64_t handle = a->scalarInput[0], size = a->scalarInput[1];
-	IOLockLock(gCallLock);
-	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
+	// Worst-case 4 KiB-fragmented range reply is ((size + 4095) >> 12) * sizeof(xnudrm_range) = 16 B per 4K page.
+	uint64_t pages = (size + 4095ull) >> 12;
+	uint64_t worstReply = sizeof(xnudrm_hdr) + pages * sizeof(xnudrm_range);
+	bool large = (pages == 0 || pages > (XNUDRM_SMALL_CAP - sizeof(xnudrm_hdr)) / sizeof(xnudrm_range));
+	unsigned long replyMax = large ? XNUDRM_LARGE_CAP : (unsigned long)worstReply;
+	int slotIdx = -1;
+	uint8_t *buf = acquireSlot(large, &slotIdx);
+	xnudrm_hdr *h = (xnudrm_hdr *)buf;
 	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_MAP, .client = fClient, .arg0 = handle, .arg1 = size };
-	long n = hostcall(sizeof(*h));
-	xnudrm_hdr *r = (xnudrm_hdr *)gOut;
+	long n = hostcallBuf(buf, sizeof(*h), buf, replyMax);
+	xnudrm_hdr *r = (xnudrm_hdr *)buf;
 	if (n < (long)sizeof(xnudrm_hdr) || r->status) {
 		int rstatus = (n >= (long)sizeof(xnudrm_hdr)) ? r->status : 0;
-		IOLockUnlock(gCallLock);
+		releaseSlot(large, slotIdx);
 		IOLog("XnuDrm: map of handle %llu failed (%ld, %d)\n", handle, n, rstatus);
 		return kIOReturnNoMemory;
 	}
 	uint64_t id = r->arg0;
 	size_t avail = (size_t)n - sizeof(xnudrm_hdr);
 	if (r->payload_len != avail || r->payload_len == 0 || (r->payload_len % sizeof(xnudrm_range)) != 0) {
-		IOLockUnlock(gCallLock);
+		releaseSlot(large, slotIdx);
 		xnudrm_hdr ur;
 		simple(XNUDRM_UNMAP, id, 0, &ur);
 		return kIOReturnBadArgument;
@@ -177,14 +262,14 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 	if (PAGE_SIZE > 4096) {
 		linux64_drm_range *ranges = (linux64_drm_range *)IOMallocData(nr * sizeof(linux64_drm_range));
 		if (!ranges) {
-			IOLockUnlock(gCallLock);
+			releaseSlot(large, slotIdx);
 			xnudrm_hdr ur;
 			simple(XNUDRM_UNMAP, id, 0, &ur);
 			return kIOReturnNoMemory;
 		}
-		const xnudrm_range *rg = (const xnudrm_range *)(gOut + sizeof(xnudrm_hdr));
+		const xnudrm_range *rg = (const xnudrm_range *)(buf + sizeof(xnudrm_hdr));
 		for (uint32_t i = 0; i < nr; i++) ranges[i] = (linux64_drm_range){ rg[i].pa, rg[i].len };
-		IOLockUnlock(gCallLock);
+		releaseSlot(large, slotIdx);
 
 		kern_return_t kr = linux64_drm_map_4k(fTask, ranges, nr, &userAddr, &drm4k);
 		IOFreeData(ranges, nr * sizeof(linux64_drm_range));
@@ -196,14 +281,14 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 	} else {
 		IOAddressRange *ranges = (IOAddressRange *)IOMallocData(nr * sizeof(IOAddressRange));
 		if (!ranges) {
-			IOLockUnlock(gCallLock);
+			releaseSlot(large, slotIdx);
 			xnudrm_hdr ur;
 			simple(XNUDRM_UNMAP, id, 0, &ur);
 			return kIOReturnNoMemory;
 		}
-		const xnudrm_range *rg = (const xnudrm_range *)(gOut + sizeof(xnudrm_hdr));
+		const xnudrm_range *rg = (const xnudrm_range *)(buf + sizeof(xnudrm_hdr));
 		for (uint32_t i = 0; i < nr; i++) ranges[i] = (IOAddressRange){ rg[i].pa, rg[i].len };
-		IOLockUnlock(gCallLock);
+		releaseSlot(large, slotIdx);
 
 		IOOptionBits opts = kIODirectionInOut;
 		opts |= kIOMemoryTypePhysical64;
