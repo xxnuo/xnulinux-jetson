@@ -213,10 +213,15 @@ void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms
 }
 EXPORT_SYMBOL(fki_thread_wait_timeout);
 
+static void fki_thread_wake_body(void *p)
+{
+	wake_up_process((struct task_struct *)p);
+}
+
 void fki_thread_wake(void *thread)
 {
 	if (thread)
-		wake_up_process(thread);
+		fki_arch_linux_runs(fki_thread_wake_body, thread);
 }
 EXPORT_SYMBOL(fki_thread_wake);
 

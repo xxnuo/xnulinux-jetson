@@ -458,6 +458,10 @@ xnu_el1_vectors:
 	str	x0, [sp, #248]
 	mrs	x0, elr_el1
 	str	x0, [sp, #256]
+	/* Only save FP/SIMD when EL1 FP is enabled (CPACR_EL1.FPEN[20] == 1); avoids recursive FP trap! */
+	mrs	x1, cpacr_el1
+	str	x1, [sp, #264]
+	tbz	x1, #20, .Lskip_vbar_fp_save_\@
 	mrs	x1, fpsr
 	mrs	x2, fpcr
 	stp	x1, x2, [sp, #272]
@@ -477,6 +481,7 @@ xnu_el1_vectors:
 	stp	q26, q27, [sp, #704]
 	stp	q28, q29, [sp, #736]
 	stp	q30, q31, [sp, #768]
+.Lskip_vbar_fp_save_\@:
 	/* PAN on, matching xnu_fault_tramp; eret restores the faulting context's PSTATE (PAN included). */
 	.inst	0xd500419f		/* msr pan, #1 */
 .endm
@@ -484,6 +489,10 @@ xnu_el1_vectors:
 .macro RESTORE_VBAR_FRAME
 	ldr	x0, [sp, #248]
 	msr	spsr_el1, x0
+	ldr	x1, [sp, #264]
+	tbz	x1, #20, .Lskip_vbar_fp_rest_\@
+	mrs	x2, cpacr_el1
+	tbz	x2, #20, .Lskip_vbar_fp_rest_\@
 	ldp	x1, x2, [sp, #272]
 	msr	fpsr, x1
 	msr	fpcr, x2
@@ -503,6 +512,7 @@ xnu_el1_vectors:
 	ldp	q26, q27, [sp, #704]
 	ldp	q28, q29, [sp, #736]
 	ldp	q30, q31, [sp, #768]
+.Lskip_vbar_fp_rest_\@:
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]

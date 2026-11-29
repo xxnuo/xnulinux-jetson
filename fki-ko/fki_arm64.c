@@ -841,12 +841,28 @@ void fki_tlbi_va_all(unsigned long va)
 }
 EXPORT_SYMBOL(fki_tlbi_va_all);
 
+struct fki_mem_info_args {
+	fki_u64 total_bytes;
+	fki_u64 avail_bytes;
+};
+
+static void fki_mem_info_body(void *p)
+{
+	struct fki_mem_info_args *a = p;
+
+	a->total_bytes = (fki_u64)totalram_pages() << PAGE_SHIFT;
+	a->avail_bytes = (fki_u64)si_mem_available() << PAGE_SHIFT;
+}
+
 void fki_mem_info(fki_u64 *total_bytes, fki_u64 *avail_bytes)
 {
+	struct fki_mem_info_args a = {};
+
+	fki_arch_linux_runs(fki_mem_info_body, &a);
 	if (total_bytes)
-		*total_bytes = (fki_u64)totalram_pages() << PAGE_SHIFT;
+		*total_bytes = a.total_bytes;
 	if (avail_bytes)
-		*avail_bytes = (fki_u64)si_mem_available() << PAGE_SHIFT;
+		*avail_bytes = a.avail_bytes;
 }
 EXPORT_SYMBOL(fki_mem_info);
 
