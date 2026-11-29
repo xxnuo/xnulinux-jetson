@@ -22,9 +22,11 @@ SRC=${SRC:-$HOME/.tart/vms/xnumac/disk.img}; W=${W:-$PWD/../macvm}; IMG=$W/mac.i
 # without one" (that is what leaving GPU unset is for).
 if [ -n "${GPU-}" ] && [ ! -d "$GPU" ]; then echo "GPU=$GPU: no such bundle" >&2; exit 1; fi
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
-# bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
+# Daemons for hardware the hosted system lacks (note: com.apple.bluetoothd stays enabled because
+# scripts/xnulinux-boot.sh passes bt-transport-override=10, and disabling bluetoothd while coreaudiod
+# runs causes BTAudioHALPlugin to spin launchd+coreaudiod at ~5,000 failed XPC lookups/s).
 DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
- com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
+ com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper ${DISABLE:-}"
 # images of ours left attached by an earlier run: a clone (mac.img), and the installed disk, which is $SRC and not
 # whatever is called disk.img (every tart VM's disk is: one attached for something else is not ours to detach)
 for d in $(hdiutil info -plist | python3 -c 'import plistlib,sys,os
