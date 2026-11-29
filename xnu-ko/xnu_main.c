@@ -9,6 +9,14 @@
  *        module through linux64_hook (the interface: linux64_abi.h).
  */
 #include <linux/module.h>
+#ifdef __KERNEL__
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/poll.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+#endif
 #include "../fki-ko/fki.h"
 #include "xrt.h"
 #include "macho.h"
@@ -150,10 +158,24 @@ module_param(fb_height, int, 0444);
 static char *fb_dump;
 module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
-module_param(fb_dump_ms, int, 0444);
+module_param(fb_dump_ms, int, 0644);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
-#define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
+#define FB_MAX_WIDTH 3840
+#define FB_MAX_HEIGHT 2160
+#define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * (u64_t)fb_height * 4ULL : 0ULL)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
+
+#ifdef __KERNEL__
+struct xnu_fb_info {
+	__u32 width;
+	__u32 height;
+	__u32 stride;
+	__u32 flags;
+	__u64 size;
+	__u64 seq;
+};
+#define XNU_FB_GET_INFO _IOR('F', 1, struct xnu_fb_info)
+#endif
 /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
 static char *hostdisk;
 static int hostdisk_rw;
@@ -1388,6 +1410,10 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		logkv("xnu: static trust cache bytes", tc_size);
 	}
 	if (FB_SIZE) {
+		if (off_fb > size || FB_SIZE > size - off_fb) {
+			logs("xnu: framebuffer does not fit in DRAM region");
+			return 0;
+		}
 		unsigned int *px = (unsigned int *)(base_va + off_fb);
 		for (u64_t i = 0; i < FB_SIZE / 4; i++)
 			px[i] = 0xff000000;	/* opaque black until the first frame */
@@ -1594,6 +1620,55 @@ static int monitor_fn(void *arg)
  * Writes an 8-byte little-endian sequence counter at offset FB_SIZE (odd while writing, even when complete) so a
  * reader mapping the file can reject half-written frames without breaking tools that read only 0..FB_SIZE. */
 static void *fb_thread;
+#ifdef __KERNEL__
+static atomic64_t fb_seq = ATOMIC64_INIT(0);
+static atomic64_t fb_sample_hash = ATOMIC64_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(fb_wait);
+static DECLARE_WAIT_QUEUE_HEAD(xnu_fb_close_wait);
+static DEFINE_MUTEX(xnu_fb_lock);
+static atomic_t xnu_fb_users = ATOMIC_INIT(0);
+static bool xnu_fb_registered;
+
+static u64 xnu_fb_calc_sample(void)
+{
+	u64 sz = FB_SIZE;
+	u64 h = 0xcbf29ce484222325ULL;
+	const unsigned samples = 64;
+	u64 step;
+
+	if (!sz || !fb_off || !img.region.va)
+		return 0;
+	step = sz / samples;
+	if (step < 16)
+		step = 16;
+	step &= ~7ULL;
+	for (u64 off = 0; off + 8 <= sz; off += step) {
+		u64 v = 0;
+		if (el0_mode) {
+			fki_u64 w0 = 0, w1 = 0;
+			if (off + 16 <= sz &&
+			    fki_high_read_u64x2((unsigned long)((char *)img.region.va + fb_off + off), &w0, &w1) == 0)
+				v = w0 ^ w1;
+		} else {
+			v = READ_ONCE(*(const u64 *)((const char *)img.region.va + fb_off + off));
+		}
+		h ^= v;
+		h *= 0x100000001b3ULL;
+	}
+	return h;
+}
+
+static void xnu_fb_check_seq(void)
+{
+	u64 h = xnu_fb_calc_sample();
+	if (h != (u64)atomic64_read(&fb_sample_hash) &&
+	    (u64)atomic64_xchg(&fb_sample_hash, (s64)h) != h) {
+		atomic64_inc(&fb_seq);
+		wake_up_interruptible(&fb_wait);
+	}
+}
+#endif
+
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
@@ -1601,18 +1676,215 @@ static int fb_fn(void *arg)
 	(void)arg;
 	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
-		fki_msleep(fb_dump_ms);
-		seq++;
-		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
-		__sync_synchronize();
-		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
-		__sync_synchronize();
-		seq++;
-		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
+		int ms = READ_ONCE(fb_dump_ms);
+		fki_msleep(ms > 0 ? ms : 200);
+		if (READ_ONCE(fb_dump_ms) > 0 && !fki_thread_should_stop()) {
+			seq++;
+			fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
+			__sync_synchronize();
+			fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+			__sync_synchronize();
+			seq++;
+			fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
+#ifdef __KERNEL__
+			atomic64_inc(&fb_seq);
+			wake_up_interruptible(&fb_wait);
+#endif
+		}
 	}
 	fki_file_close(f);
 	return 0;
 }
+
+#ifdef __KERNEL__
+static void xnu_fb_vma_open(struct vm_area_struct *vma)
+{
+	(void)vma;
+	atomic_inc(&xnu_fb_users);
+}
+
+static void xnu_fb_vma_close(struct vm_area_struct *vma)
+{
+	(void)vma;
+	if (atomic_dec_and_test(&xnu_fb_users))
+		wake_up_all(&xnu_fb_close_wait);
+}
+
+static const struct vm_operations_struct xnu_fb_vm_ops = {
+	.open = xnu_fb_vma_open,
+	.close = xnu_fb_vma_close,
+};
+
+static int xnu_fb_open(struct inode *inode, struct file *filp)
+{
+	int err = 0;
+
+	(void)inode;
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		err = -ENODEV;
+	} else {
+		atomic_inc(&xnu_fb_users);
+		filp->private_data = (void *)(unsigned long)atomic64_read(&fb_seq);
+	}
+	mutex_unlock(&xnu_fb_lock);
+	return err;
+}
+
+static int xnu_fb_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	(void)filp;
+	if (atomic_dec_and_test(&xnu_fb_users))
+		wake_up_all(&xnu_fb_close_wait);
+	return 0;
+}
+
+static int xnu_fb_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	unsigned long len;
+	unsigned long fb_aligned;
+	int err = 0;
+
+	(void)filp;
+	if (vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+	if (vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		err = -ENODEV;
+		goto out_unlock;
+	}
+	len = vma->vm_end - vma->vm_start;
+	fb_aligned = PAGE_ALIGN((unsigned long)FB_SIZE);
+	if (vma->vm_pgoff != 0 || len > fb_aligned) {
+		err = -EINVAL;
+		goto out_unlock;
+	}
+	if (!el0_mode && mode == 3) {
+		unsigned long pfn = (unsigned long)((img.region.pa + fb_off) >> PAGE_SHIFT);
+		err = remap_pfn_range(vma, vma->vm_start, pfn, len, vma->vm_page_prot);
+	} else {
+		for (unsigned long off = 0; off < len; off += PAGE_SIZE) {
+			unsigned long pfn = vmalloc_to_pfn((char *)img.region.va + fb_off + off);
+			if (!pfn) {
+				err = -EFAULT;
+				break;
+			}
+			if (remap_pfn_range(vma, vma->vm_start + off, pfn, PAGE_SIZE, vma->vm_page_prot)) {
+				err = -EAGAIN;
+				break;
+			}
+		}
+	}
+	if (!err) {
+		vma->vm_ops = &xnu_fb_vm_ops;
+		xnu_fb_vma_open(vma);
+	}
+out_unlock:
+	mutex_unlock(&xnu_fb_lock);
+	return err;
+}
+
+static long xnu_fb_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct xnu_fb_info info;
+
+	if (cmd != XNU_FB_GET_INFO)
+		return -ENOTTY;
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		mutex_unlock(&xnu_fb_lock);
+		return -ENODEV;
+	}
+	xnu_fb_check_seq();
+	info.width = (__u32)fb_width;
+	info.height = (__u32)fb_height;
+	info.stride = (__u32)fb_width * 4U;
+	info.flags = el0_mode ? 1U : 0U;
+	info.size = (__u64)FB_SIZE;
+	info.seq = (__u64)atomic64_read(&fb_seq);
+	filp->private_data = (void *)(unsigned long)info.seq;
+	mutex_unlock(&xnu_fb_lock);
+	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+static __poll_t xnu_fb_poll(struct file *filp, poll_table *wait)
+{
+	__poll_t mask = 0;
+	u64 cur;
+
+	poll_wait(filp, &fb_wait, wait);
+	mutex_lock(&xnu_fb_lock);
+	if (!READ_ONCE(xnu_fb_registered) || !FB_SIZE || !fb_off || !img.region.va) {
+		mutex_unlock(&xnu_fb_lock);
+		return EPOLLHUP | EPOLLERR;
+	}
+	xnu_fb_check_seq();
+	cur = (u64)atomic64_read(&fb_seq);
+	mutex_unlock(&xnu_fb_lock);
+	if (cur != (u64)(unsigned long)filp->private_data)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static const struct file_operations xnu_fb_fops = {
+	.owner = THIS_MODULE,
+	.open = xnu_fb_open,
+	.release = xnu_fb_release,
+	.mmap = xnu_fb_mmap,
+	.unlocked_ioctl = xnu_fb_ioctl,
+	.poll = xnu_fb_poll,
+};
+
+static struct miscdevice xnu_fb_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "xnu-fb",
+	.fops = &xnu_fb_fops,
+	.mode = 0660,
+};
+
+static void xnu_fb_register(void)
+{
+	mutex_lock(&xnu_fb_lock);
+	if (FB_SIZE > 0 && fb_off && img.region.va && !xnu_fb_registered) {
+		atomic64_set(&fb_seq, 0);
+		atomic_set(&xnu_fb_users, 0);
+		atomic64_set(&fb_sample_hash, (s64)xnu_fb_calc_sample());
+		int err = misc_register(&xnu_fb_dev);
+		if (err) {
+			logkv("xnu: failed to register /dev/xnu-fb, err", (u64_t)(long)err);
+		} else {
+			WRITE_ONCE(xnu_fb_registered, true);
+			logs("xnu: /dev/xnu-fb registered");
+		}
+	}
+	mutex_unlock(&xnu_fb_lock);
+}
+
+static void xnu_fb_deregister(void)
+{
+	bool was_reg;
+
+	mutex_lock(&xnu_fb_lock);
+	was_reg = xnu_fb_registered;
+	if (was_reg) {
+		WRITE_ONCE(xnu_fb_registered, false);
+		wake_up_interruptible_all(&fb_wait);
+	}
+	mutex_unlock(&xnu_fb_lock);
+	if (was_reg) {
+		misc_deregister(&xnu_fb_dev);
+		wait_event_timeout(xnu_fb_close_wait, atomic_read(&xnu_fb_users) == 0, 5 * HZ);
+	}
+}
+#else
+static inline void xnu_fb_register(void) {}
+static inline void xnu_fb_deregister(void) {}
+#endif
 
 /*
  * Pure EL0 load-time binary patching:
@@ -2177,8 +2449,9 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
+		if (fb_off && fb_dump && fb_dump[0] && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		xnu_fb_register();
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2262,6 +2535,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
 	fki_thread_stop(monitor);
 	monitor = 0;
+	xnu_fb_deregister();
 	fki_thread_stop(fb_thread);
 	fb_thread = 0;
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
@@ -2387,6 +2661,7 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
+	xnu_fb_deregister();
 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
 		if (cpu_hot[i].utcb) {
 			fki_utcb_destroy(cpu_hot[i].utcb);
@@ -2438,6 +2713,10 @@ static int __init xnu_init(void)
 	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
 	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);
+		return -22;
+	}
+	if (fb_width > FB_MAX_WIDTH || fb_height > FB_MAX_HEIGHT) {
+		logs("xnu: invalid fb_width/fb_height (max 3840x2160)");
 		return -22;
 	}
 	/* (one that is not: root_uuid was left out without a word, the two others went to XNU, which does not take them) */
