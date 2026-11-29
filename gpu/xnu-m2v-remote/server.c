@@ -3,7 +3,7 @@
 // library, on this machine's Vulkan driver. A process for each connection (each is one Metal device of one process on
 // the other machine).
 //
-// usage: xm2v-server [ADDRESS:]PORT LOADER ICD_JSON [CACHE_DIR]
+// usage: xm2v-server [ADDRESS:]PORT|unix:PATH LOADER ICD_JSON [CACHE_DIR]
 //
 // It listens on 127.0.0.1 unless told an address: whoever can connect draws on this machine's GPU and reads what the
 // others' frames hold, and nothing on the way is encrypted. For a network where every machine is trusted.
@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -398,26 +399,42 @@ static void serve(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: %s [ADDRESS:]PORT LOADER ICD_JSON [CACHE_DIR]\n", argv[0]); return 2; }
-    char addr[64] = "127.0.0.1"; const char *port = argv[1], *colon = strrchr(argv[1], ':');
-    if (colon) { snprintf(addr, sizeof addr, "%.*s", (int)(colon - argv[1]), argv[1]); port = colon + 1; }
+    if (argc < 4) { fprintf(stderr, "usage: %s [ADDRESS:]PORT|unix:PATH LOADER ICD_JSON [CACHE_DIR]\n", argv[0]); return 2; }
     loader = argv[2]; icd = argv[3]; if (argc > 4) cache = argv[4];
     stats = getenv("XM2V_STATS") != 0;
     signal(SIGCHLD, SIG_IGN);	// no zombies
-    int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(atoi(port)) };
-    if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) { fprintf(stderr, "%s is not an IPv4 address\n", addr); return 2; }
-    if (bind(ls, (void *)&sa, sizeof sa) || listen(ls, 64)) { perror("bind"); return 1; }
-    fprintf(stderr, "xm2v-server: %s port %s, %s\n", addr, port, icd);
+    bool is_unix = strncmp(argv[1], "unix:", 5) == 0;
+    int ls, one = 1;
+    if (is_unix) {
+        const char *upath = argv[1] + 5;
+        struct sockaddr_un sun = { .sun_family = AF_UNIX };
+        if (!upath[0] || strlen(upath) >= sizeof sun.sun_path) {
+            fprintf(stderr, "invalid unix socket path: %s\n", argv[1]);
+            return 2;
+        }
+        memcpy(sun.sun_path, upath, strlen(upath) + 1);
+        unlink(upath);
+        ls = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (ls < 0 || bind(ls, (struct sockaddr *)&sun, sizeof sun) || listen(ls, 64)) { perror("bind"); return 1; }
+        fprintf(stderr, "xm2v-server: unix:%s, %s\n", upath, icd);
+    } else {
+        char addr[64] = "127.0.0.1"; const char *port = argv[1], *colon = strrchr(argv[1], ':');
+        if (colon) { snprintf(addr, sizeof addr, "%.*s", (int)(colon - argv[1]), argv[1]); port = colon + 1; }
+        ls = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(atoi(port)) };
+        if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) { fprintf(stderr, "%s is not an IPv4 address\n", addr); return 2; }
+        if (bind(ls, (void *)&sa, sizeof sa) || listen(ls, 64)) { perror("bind"); return 1; }
+        fprintf(stderr, "xm2v-server: %s port %s, %s\n", addr, port, icd);
+    }
     for (;;) {
         fd = accept(ls, 0, 0);
         if (fd < 0) continue;
         pid_t p = fork();
         if (p) { close(fd); continue; }
         close(ls);
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        int sz = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+        if (!is_unix) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        int sz = 8 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
         serve();
     }
 }

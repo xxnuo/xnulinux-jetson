@@ -30,9 +30,10 @@ gets no Metal device (and the reason from `xm2v_last_error`); it never turns to 
   itself (tests outside a sandbox, and on Linux).
 - `switch.c`: the library that is either: the real one (`libxnu_m2v_local.dylib`, loaded when it is the choice) or
   `client.c`'s functions. `into-bundle.sh` puts it into a built `XnuCpuMetal.bundle`.
-- `server.c`: `xm2v-server [ADDRESS:]PORT LOADER ICD_JSON`, a process for each connection (one Metal device of one
-  process). It listens on 127.0.0.1 unless given an address.
-- `relay.c`: `xm2v-relay HOST PORT` on the Linux host, as root, in `xnudrmd`'s place on `/dev/xnu-hostcall`.
+- `server.c`: `xm2v-server [ADDRESS:]PORT|unix:PATH LOADER ICD_JSON [CACHE_DIR]`, a process for each connection (one Metal
+  device of one process). It listens on 127.0.0.1 unless given an address or `unix:PATH`.
+- `relay.c`: `xm2v-relay (HOST PORT | unix:PATH)` on the Linux host, as root, in `xnudrmd`'s place on `/dev/xnu-hostcall`
+  (`TCP_NODELAY` + 8 MiB socket buffers on TCP, or `AF_UNIX` stream for same-host loopback).
 - `t2.c`, `t2.metal`: buffers both ways, textures and pipelines, against the real library or the remote one.
   `t3.c`: what a caller may do that is easy to get wrong here (a status asked before the wait, part of a texture's
   rows, a compressed texture's blocks, a null handle to unbind, the renderer dying); the real library passes it too.
