@@ -26,7 +26,8 @@
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 
-#define HC_MAX ((8UL << 20) + 4096)	/* largest request or reply: the DRM bridge's 8 MiB of payload and its header */
+/* Sized > XNUDRM_MAX_MSG + sizeof(xnudrm_hdr) so 4 GiB worst-case 4K-fragmented range replies (16 MiB + hdr) fit */
+#define HC_MAX (24UL << 20)		/* largest request or reply */
 #define HC_TIMEOUT (120 * HZ)		/* a service that does not answer: the call fails */
 
 struct xnu_hostcall_xlate {
@@ -40,7 +41,8 @@ struct xnu_hostcall_range {
 };
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
-#define HC_PIN_MAX ((1UL << 30) >> PAGE_SHIFT)
+/* 4 GiB max single pin (1,048,576 4K pages -> 8 MiB kvmalloc_array in hc_pin) */
+#define HC_PIN_MAX ((4UL << 30) >> PAGE_SHIFT)
 
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
 struct hc_file { struct mutex lock; struct list_head pins; };

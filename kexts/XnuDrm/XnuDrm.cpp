@@ -24,7 +24,13 @@
 #include <libkern/copyio.h>
 #include "../../gpu/xnu-drm/xnudrm_proto.h"
 
-extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+extern "C" {
+long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+/* struct linux64_drm_range is declared in osfmk/vm/pmap.h (via IOMemoryDescriptor.h) */
+kern_return_t linux64_drm_map_4k(task_t task, const struct linux64_drm_range *ranges, uint32_t nranges,
+    uint64_t *va_out, void **handle_out);
+void linux64_drm_unmap_4k(void *handle);
+}
 
 static IOLock *gCallLock;	// one host call at a time (the bounce buffers are shared)
 static uint8_t *gIn, *gOut;	// XNUDRM_MAX_MSG + header each
@@ -47,7 +53,8 @@ class AGXDeviceUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(AGXDeviceUserClient)
 	task_t fTask = nullptr;
 	uint32_t fClient = 0;		// xnudrmd's client id (0: not open)
-	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; };
+	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; void *drm4k; };
+	IOLock *fSlotLock = nullptr;
 	Slot *fSlots = nullptr;
 	unsigned fNSlots = 0;
 	long simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply);
@@ -160,39 +167,70 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 		return kIOReturnBadArgument;
 	}
 	uint32_t nr = r->payload_len / sizeof(xnudrm_range);
-	IOAddressRange *ranges = (IOAddressRange *)IOMallocData(nr * sizeof(IOAddressRange));
-	if (!ranges) {
-		IOLockUnlock(gCallLock);
-		xnudrm_hdr ur;
-		simple(XNUDRM_UNMAP, id, 0, &ur);
-		return kIOReturnNoMemory;
-	}
-	const xnudrm_range *rg = (const xnudrm_range *)(gOut + sizeof(xnudrm_hdr));
-	for (uint32_t i = 0; i < nr; i++) ranges[i] = (IOAddressRange){ rg[i].pa, rg[i].len };
-	IOLockUnlock(gCallLock);
+	IOMemoryDescriptor *md = nullptr;
+	IOMemoryMap *map = nullptr;
+	void *drm4k = nullptr;
+	uint64_t userAddr = 0;
 
 	// Linux's pages, outside of XNU's own memory: normal cacheable memory, as Linux maps them (the host keeps blob memory
-	// coherent with the GPU)
-	IOOptionBits opts = kIODirectionInOut;
-	opts |= kIOMemoryTypePhysical64;
-	opts |= kIOMemoryMapperNone;
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(ranges, nr, opts, nullptr);
-	IOFreeData(ranges, nr * sizeof(IOAddressRange));
-	IOMemoryMap *map = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapCopybackCache) : nullptr;
-	if (!map) {
-		if (md) md->release();
-		xnudrm_hdr ur;
-		simple(XNUDRM_UNMAP, id, 0, &ur);
-		return kIOReturnNoMemory;
+	// coherent with the GPU). Under vm16k=1 (PAGE_SIZE > 4096), map each 4 KB Linux page into its own 4 KB L3 PTE directly.
+	if (PAGE_SIZE > 4096) {
+		linux64_drm_range *ranges = (linux64_drm_range *)IOMallocData(nr * sizeof(linux64_drm_range));
+		if (!ranges) {
+			IOLockUnlock(gCallLock);
+			xnudrm_hdr ur;
+			simple(XNUDRM_UNMAP, id, 0, &ur);
+			return kIOReturnNoMemory;
+		}
+		const xnudrm_range *rg = (const xnudrm_range *)(gOut + sizeof(xnudrm_hdr));
+		for (uint32_t i = 0; i < nr; i++) ranges[i] = (linux64_drm_range){ rg[i].pa, rg[i].len };
+		IOLockUnlock(gCallLock);
+
+		kern_return_t kr = linux64_drm_map_4k(fTask, ranges, nr, &userAddr, &drm4k);
+		IOFreeData(ranges, nr * sizeof(linux64_drm_range));
+		if (kr != KERN_SUCCESS) {
+			xnudrm_hdr ur;
+			simple(XNUDRM_UNMAP, id, 0, &ur);
+			return kr == KERN_RESOURCE_SHORTAGE ? kIOReturnNoMemory : kIOReturnVMError;
+		}
+	} else {
+		IOAddressRange *ranges = (IOAddressRange *)IOMallocData(nr * sizeof(IOAddressRange));
+		if (!ranges) {
+			IOLockUnlock(gCallLock);
+			xnudrm_hdr ur;
+			simple(XNUDRM_UNMAP, id, 0, &ur);
+			return kIOReturnNoMemory;
+		}
+		const xnudrm_range *rg = (const xnudrm_range *)(gOut + sizeof(xnudrm_hdr));
+		for (uint32_t i = 0; i < nr; i++) ranges[i] = (IOAddressRange){ rg[i].pa, rg[i].len };
+		IOLockUnlock(gCallLock);
+
+		IOOptionBits opts = kIODirectionInOut;
+		opts |= kIOMemoryTypePhysical64;
+		opts |= kIOMemoryMapperNone;
+		md = IOMemoryDescriptor::withAddressRanges(ranges, nr, opts, nullptr);
+		IOFreeData(ranges, nr * sizeof(IOAddressRange));
+		map = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapCopybackCache) : nullptr;
+		if (!map) {
+			if (md) md->release();
+			xnudrm_hdr ur;
+			simple(XNUDRM_UNMAP, id, 0, &ur);
+			return kIOReturnNoMemory;
+		}
+		userAddr = map->getAddress();
 	}
+
+	if (!fSlotLock) fSlotLock = IOLockAlloc();
+	if (fSlotLock) IOLockLock(fSlotLock);
 	unsigned i;
-	for (i = 0; i < fNSlots && fSlots[i].map; i++) ;
+	for (i = 0; i < fNSlots && (fSlots[i].map || fSlots[i].drm4k); i++) ;
 	if (i == fNSlots) {
 		unsigned nn = fNSlots ? fNSlots * 2 : 64;
 		Slot *s = (Slot *)IOMallocZeroData(nn * sizeof(Slot));
 		if (!s) {
-			map->release();
-			md->release();
+			if (fSlotLock) IOLockUnlock(fSlotLock);
+			if (map) { map->release(); md->release(); }
+			else if (drm4k) { linux64_drm_unmap_4k(drm4k); }
 			xnudrm_hdr ur;
 			simple(XNUDRM_UNMAP, id, 0, &ur);
 			return kIOReturnNoMemory;
@@ -200,8 +238,9 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 		if (fSlots) { memcpy(s, fSlots, fNSlots * sizeof(Slot)); IOFreeData(fSlots, fNSlots * sizeof(Slot)); }
 		fSlots = s; fNSlots = nn;
 	}
-	fSlots[i] = (Slot){ id, map, md };
-	a->scalarOutput[0] = map->getAddress();
+	fSlots[i] = (Slot){ id, map, md, drm4k };
+	if (fSlotLock) IOLockUnlock(fSlotLock);
+	a->scalarOutput[0] = userAddr;
 	a->scalarOutput[1] = id;
 	return kIOReturnSuccess;
 }
@@ -209,17 +248,27 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 IOReturn AGXDeviceUserClient::doUnmap(IOExternalMethodArguments *a)
 {
 	uint64_t id = a->scalarInput[0];
+	Slot hit = {};
+	if (fSlotLock) IOLockLock(fSlotLock);
 	for (unsigned i = 0; i < fNSlots; i++) {
-		if (fSlots[i].map && fSlots[i].id == id) {
-			fSlots[i].map->release();	// unmaps from the task before Linux lets go of the pages
-			fSlots[i].md->release();
+		if ((fSlots[i].map || fSlots[i].drm4k) && fSlots[i].id == id) {
+			hit = fSlots[i];
 			fSlots[i] = (Slot){};
-			xnudrm_hdr r;
-			simple(XNUDRM_UNMAP, id, 0, &r);
-			return kIOReturnSuccess;
+			break;
 		}
 	}
-	return kIOReturnBadArgument;
+	if (fSlotLock) IOLockUnlock(fSlotLock);
+	if (!hit.map && !hit.drm4k) return kIOReturnBadArgument;
+
+	if (hit.map) {
+		hit.map->release();	// unmaps from the task before Linux lets go of the pages
+		hit.md->release();
+	} else {
+		linux64_drm_unmap_4k(hit.drm4k);
+	}
+	xnudrm_hdr r;
+	simple(XNUDRM_UNMAP, id, 0, &r);
+	return kIOReturnSuccess;
 }
 
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
@@ -235,9 +284,12 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 
 IOReturn AGXDeviceUserClient::clientClose()
 {
+	if (fSlotLock) IOLockLock(fSlotLock);
 	for (unsigned i = 0; i < fNSlots; i++) {
 		if (fSlots[i].map) { fSlots[i].map->release(); fSlots[i].md->release(); fSlots[i] = (Slot){}; }
+		else if (fSlots[i].drm4k) { linux64_drm_unmap_4k(fSlots[i].drm4k); fSlots[i] = (Slot){}; }
 	}
+	if (fSlotLock) IOLockUnlock(fSlotLock);
 	if (fClient) {
 		xnudrm_hdr r;
 		simple(XNUDRM_CLOSE, 0, 0, &r);	// xnudrmd drops the client's mappings, fences and DRM file
@@ -250,6 +302,7 @@ IOReturn AGXDeviceUserClient::clientClose()
 void AGXDeviceUserClient::free()
 {
 	if (fSlots) IOFreeData(fSlots, fNSlots * sizeof(Slot));
+	if (fSlotLock) IOLockFree(fSlotLock);
 	IOUserClient::free();
 }
 
