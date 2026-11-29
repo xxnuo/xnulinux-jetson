@@ -1,0 +1,367 @@
+From: xnulinux
+Subject: [PATCH] linux64: emulate EL0 SHA3, FJCVTZS, and FRINTTS instructions
+
+Hosted CPUs without FEAT_SHA3, FEAT_JSCVT, or FEAT_FRINTTS (such as
+Cortex-A78AE on Jetson Orin) trap EL0 instructions in those extensions as
+ESR_EC_UNCATEGORIZED. Emulate them in handle_uncategorized() when linux64_hook
+is set using the already-fetched instruction word (avoiding a second copyin):
+- ARMv8.2-SHA3 SIMD (EOR3, BCAX, RAX1, XAR)
+- ARMv8.3 FJCVTZS Wd, Dn
+- ARMv8.5 FEAT_FRINTTS (FRINT32Z, FRINT32X, FRINT64Z, FRINT64X scalar/SIMD)
+All arithmetic uses scalar GPRs and pure integer IEEE-754 bit operations.
+---
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index bbc634a..b3f0c41 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1393,6 +1393,332 @@ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ 	return false;
+ }
+ 
++/*
++ * LINUX64 (xnulinux): emulate ARMv8.2-SHA3 Advanced SIMD instructions (EOR3, BCAX, RAX1, XAR) for EL0 on hosted
++ * CPUs lacking FEAT_SHA3 (e.g. Cortex-A78AE).
++ */
++static __attribute__((noinline)) bool
++linux64_emulate_sha3(arm_saved_state_t *state, uint32_t insn)
++{
++	if (!linux64_hook || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		return false;
++	}
++
++	bool is_eor3 = (insn & 0xffe08000u) == 0xce000000u;
++	bool is_bcax = (insn & 0xffe08000u) == 0xce200000u;
++	bool is_rax1 = (insn & 0xffe0fc00u) == 0xce608c00u;
++	bool is_xar  = (insn & 0xffe00000u) == 0xce800000u;
++	if (!is_eor3 && !is_bcax && !is_rax1 && !is_xar) {
++		return false;
++	}
++
++	thread_t thread = current_thread();
++	if (thread == THREAD_NULL || thread->machine.uNeon == NULL || !is_neon_saved_state64(thread->machine.uNeon)) {
++		return false;
++	}
++
++	/* In UTCB EL0 mode the live vector registers stay on the host until flushed. */
++	linux64_el0_fpu_flush(thread);
++
++	arm_neon_saved_state64_t *ns64 = neon_state64(thread->machine.uNeon);
++	unsigned rd = insn & 0x1fu;
++	unsigned rn = (insn >> 5) & 0x1fu;
++	unsigned rm = (insn >> 16) & 0x1fu;
++
++	uint64_t vn[2], vm[2], va[2] = {0, 0}, res[2];
++	memcpy(vn, &ns64->v.q[rn], sizeof(vn));
++	memcpy(vm, &ns64->v.q[rm], sizeof(vm));
++	if (is_eor3 || is_bcax) {
++		unsigned ra = (insn >> 10) & 0x1fu;
++		memcpy(va, &ns64->v.q[ra], sizeof(va));
++	}
++	unsigned imm6 = (insn >> 10) & 0x3fu;
++	for (unsigned i = 0; i < 2; i++) {
++		uint64_t n = vn[i], m = vm[i], r;
++		__asm__ volatile("" : "+r"(n), "+r"(m));
++		if (is_eor3) {
++			uint64_t a = va[i];
++			__asm__ volatile("" : "+r"(a));
++			r = n ^ m ^ a;
++		} else if (is_bcax) {
++			uint64_t a = va[i];
++			__asm__ volatile("" : "+r"(a));
++			r = n ^ (m & ~a);
++		} else if (is_rax1) {
++			r = n ^ ((m << 1) | (m >> 63));
++		} else {
++			uint64_t x = n ^ m;
++			r = (imm6 == 0) ? x : ((x >> imm6) | (x << (64 - imm6)));
++		}
++		__asm__ volatile("" : "+r"(r));
++		res[i] = r;
++	}
++
++	memcpy(&ns64->v.q[rd], res, sizeof(res));
++	linux64_el0_fpu_invalidate(thread);
++	add_saved_state_pc(state, 4);
++	return true;
++}
++
++#define LINUX64_FPSR_IOC (1u << 0)
++#define LINUX64_FPSR_IXC (1u << 4)
++#define LINUX64_FPSR_IDC (1u << 7)
++
++/*
++ * LINUX64 (xnulinux): emulate ARMv8.3 FJCVTZS Wd, Dn for EL0 (JavaScriptCore / WebKit) on CPUs lacking FEAT_JSCVT.
++ */
++static __attribute__((noinline)) bool
++linux64_emulate_fjcvtzs(arm_saved_state_t *state, uint32_t insn)
++{
++	if (!linux64_hook || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		return false;
++	}
++	if ((insn & 0xfffffc00u) != 0x1e7e0000u) {
++		return false;
++	}
++
++	thread_t thread = current_thread();
++	if (thread == THREAD_NULL || thread->machine.uNeon == NULL || !is_neon_saved_state64(thread->machine.uNeon)) {
++		return false;
++	}
++
++	linux64_el0_fpu_flush(thread);
++
++	arm_neon_saved_state64_t *ns64 = neon_state64(thread->machine.uNeon);
++	unsigned rd = insn & 0x1fu;
++	unsigned rn = (insn >> 5) & 0x1fu;
++	uint64_t bits = 0;
++	memcpy(&bits, &ns64->v.q[rn], sizeof(bits));
++	uint32_t fpcr = ns64->fpcr;
++	__asm__ volatile("" : "+r"(bits), "+r"(fpcr));
++
++	uint32_t sign = (uint32_t)(bits >> 63);
++	uint32_t exp = (uint32_t)((bits >> 52) & 0x7ffu);
++	uint64_t frac = bits & ((1ULL << 52) - 1ULL);
++	uint32_t fpsr_exc = 0;
++	uint32_t res = 0;
++	bool z = false;
++
++	if (exp == 0u && frac != 0ULL && ((fpcr >> 24) & 1u)) {
++		frac = 0ULL;
++		fpsr_exc |= LINUX64_FPSR_IDC;
++	}
++
++	if (exp == 0x7ffu) {
++		fpsr_exc |= LINUX64_FPSR_IOC;
++	} else if (exp == 0u && frac == 0ULL) {
++		z = (sign == 0u);
++		if (sign != 0u) {
++			fpsr_exc |= LINUX64_FPSR_IXC;
++		}
++	} else if (exp < 1023u) {
++		fpsr_exc |= LINUX64_FPSR_IXC;
++	} else if (exp <= 1023u + 52u) {
++		unsigned e = exp - 1023u;
++		uint64_t mant = (1ULL << 52) | frac;
++		uint64_t mag = mant >> (52u - e);
++		uint64_t frac_mask = (e == 52u) ? 0ULL : ((1ULL << (52u - e)) - 1ULL);
++		bool inexact = (mant & frac_mask) != 0ULL;
++		uint32_t low32 = (uint32_t)mag;
++		res = sign ? (0u - low32) : low32;
++		bool in_range = sign ? (mag <= 0x80000000ULL) : (mag <= 0x7fffffffULL);
++		z = in_range && !inexact;
++		if (!in_range) {
++			fpsr_exc |= LINUX64_FPSR_IOC;
++		} else if (inexact) {
++			fpsr_exc |= LINUX64_FPSR_IXC;
++		}
++	} else if (exp <= 1023u + 83u) {
++		unsigned sh = exp - (1023u + 52u);
++		uint64_t mant = (1ULL << 52) | frac;
++		uint32_t low32 = (uint32_t)(mant << sh);
++		res = sign ? (0u - low32) : low32;
++		fpsr_exc |= LINUX64_FPSR_IOC;
++	} else {
++		fpsr_exc |= LINUX64_FPSR_IOC;
++	}
++
++	__asm__ volatile("" : "+r"(res), "+r"(fpsr_exc));
++	if (rd < 31u) {
++		set_saved_state_reg(state, rd, (uint64_t)res);
++	}
++	uint32_t cpsr = get_saved_state_cpsr(state);
++	cpsr = (cpsr & ~0xf0000000u) | (z ? 0x40000000u : 0u);
++	set_saved_state_cpsr(state, cpsr);
++
++	if ((ns64->fpsr & fpsr_exc) != fpsr_exc) {
++		ns64->fpsr |= fpsr_exc;
++		linux64_el0_fpu_invalidate(thread);
++	}
++	add_saved_state_pc(state, 4);
++	return true;
++}
++
++static __attribute__((noinline)) uint64_t
++linux64_frintts_bits(uint64_t bits, bool is_double, bool is_64range, bool exact, uint32_t fpcr, uint32_t *fpsr_exc_out)
++{
++	__asm__ volatile("" : "+r"(bits), "+r"(fpcr));
++	unsigned frac_bits = is_double ? 52u : 23u;
++	unsigned exp_bits = is_double ? 11u : 8u;
++	uint64_t exp_mask = (1ULL << exp_bits) - 1ULL;
++	unsigned bias = is_double ? 1023u : 127u;
++	unsigned sign_shift = is_double ? 63u : 31u;
++	unsigned limit_exp = is_64range ? 63u : 31u;
++
++	uint32_t sign = (uint32_t)((bits >> sign_shift) & 1ULL);
++	uint32_t exp_raw = (uint32_t)((bits >> frac_bits) & exp_mask);
++	uint64_t frac = bits & ((1ULL << frac_bits) - 1ULL);
++	uint32_t rmode = exact ? ((fpcr >> 22) & 3u) : 3u;
++	bool fz = ((fpcr >> 24) & 1u) != 0u;
++	bool dn = ((fpcr >> 25) & 1u) != 0u;
++
++	uint64_t min_val_bits = (1ULL << sign_shift) | ((uint64_t)(bias + limit_exp) << frac_bits);
++	uint64_t zero_bits = (uint64_t)sign << sign_shift;
++	uint32_t fpsr_exc = 0u;
++	uint64_t out_bits;
++
++	if (exp_raw == (uint32_t)exp_mask) {
++		if (frac != 0ULL) {
++			uint64_t qbit = 1ULL << (frac_bits - 1u);
++			if ((frac & qbit) == 0ULL) {
++				fpsr_exc |= LINUX64_FPSR_IOC;
++			}
++			out_bits = dn ? ((exp_mask << frac_bits) | qbit) : (bits | qbit);
++		} else {
++			fpsr_exc |= LINUX64_FPSR_IOC;
++			out_bits = min_val_bits;
++		}
++	} else if (exp_raw == 0u && frac == 0ULL) {
++		out_bits = bits;
++	} else if (exp_raw == 0u && fz) {
++		fpsr_exc |= LINUX64_FPSR_IDC;
++		out_bits = zero_bits;
++	} else if (exp_raw < bias) {
++		bool round_up = false;
++		if (rmode == 0u) {
++			round_up = (exp_raw == bias - 1u) && (frac != 0ULL);
++		} else if (rmode == 1u) {
++			round_up = (sign == 0u);
++		} else if (rmode == 2u) {
++			round_up = (sign == 1u);
++		}
++		if (exact) {
++			fpsr_exc |= LINUX64_FPSR_IXC;
++		}
++		out_bits = round_up ? (zero_bits | ((uint64_t)bias << frac_bits)) : zero_bits;
++	} else if (exp_raw < bias + frac_bits) {
++		unsigned e = exp_raw - bias;
++		unsigned fbits = frac_bits - e;
++		uint64_t frac_mask = (1ULL << fbits) - 1ULL;
++		uint64_t low = frac & frac_mask;
++		uint64_t res_bits = bits & ~frac_mask;
++		bool inexact = (low != 0ULL);
++
++		if (inexact) {
++			bool round_up = false;
++			if (rmode == 0u) {
++				uint64_t mant = (1ULL << frac_bits) | frac;
++				uint64_t half = 1ULL << (fbits - 1u);
++				round_up = (low > half) || (low == half && ((mant >> fbits) & 1ULL) != 0ULL);
++			} else if (rmode == 1u) {
++				round_up = (sign == 0u);
++			} else if (rmode == 2u) {
++				round_up = (sign == 1u);
++			}
++			if (round_up) {
++				res_bits += (1ULL << fbits);
++			}
++		}
++
++		uint32_t res_e = (uint32_t)((res_bits >> frac_bits) & exp_mask) - bias;
++		uint64_t res_frac = res_bits & ((1ULL << frac_bits) - 1ULL);
++		bool in_range = (res_e < limit_exp) || (res_e == limit_exp && sign == 1u && res_frac == 0ULL);
++		if (!in_range) {
++			fpsr_exc |= LINUX64_FPSR_IOC;
++			out_bits = min_val_bits;
++		} else {
++			if (inexact && exact) {
++				fpsr_exc |= LINUX64_FPSR_IXC;
++			}
++			out_bits = res_bits;
++		}
++	} else {
++		unsigned e = exp_raw - bias;
++		bool in_range = (e < limit_exp) || (e == limit_exp && sign == 1u && frac == 0ULL);
++		if (!in_range) {
++			fpsr_exc |= LINUX64_FPSR_IOC;
++			out_bits = min_val_bits;
++		} else {
++			out_bits = bits;
++		}
++	}
++
++	__asm__ volatile("" : "+r"(out_bits), "+r"(fpsr_exc));
++	*fpsr_exc_out = fpsr_exc;
++	return out_bits;
++}
++
++/*
++ * LINUX64 (xnulinux): emulate ARMv8.5 FEAT_FRINTTS (FRINT32Z/X, FRINT64Z/X scalar & SIMD) for EL0 in pure integer.
++ */
++static __attribute__((noinline)) bool
++linux64_emulate_frintts(arm_saved_state_t *state, uint32_t insn)
++{
++	if (!linux64_hook || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		return false;
++	}
++
++	bool is_scalar = (insn & 0xffbe7c00u) == 0x1e284000u;
++	bool is_vec = (insn & 0x9f3fec00u) == 0x0e21e800u && (insn & 0x40400000u) != 0x00400000u;
++	if (!is_scalar && !is_vec) {
++		return false;
++	}
++
++	thread_t thread = current_thread();
++	if (thread == THREAD_NULL || thread->machine.uNeon == NULL || !is_neon_saved_state64(thread->machine.uNeon)) {
++		return false;
++	}
++
++	linux64_el0_fpu_flush(thread);
++
++	arm_neon_saved_state64_t *ns64 = neon_state64(thread->machine.uNeon);
++	unsigned rd = insn & 0x1fu;
++	unsigned rn = (insn >> 5) & 0x1fu;
++	bool is_double = ((insn >> 22) & 1u) != 0u;
++	bool is_64range = is_scalar ? (((insn >> 16) & 1u) != 0u) : (((insn >> 12) & 1u) != 0u);
++	bool exact = is_scalar ? (((insn >> 15) & 1u) != 0u) : (((insn >> 29) & 1u) != 0u);
++	bool is_128 = is_scalar ? false : (((insn >> 30) & 1u) != 0u);
++
++	uint64_t vn[2], res[2] = {0ULL, 0ULL};
++	memcpy(vn, &ns64->v.q[rn], sizeof(vn));
++	uint32_t fpcr = ns64->fpcr;
++	uint32_t fpsr_exc = 0u;
++
++	if (is_scalar) {
++		if (is_double) {
++			res[0] = linux64_frintts_bits(vn[0], true, is_64range, exact, fpcr, &fpsr_exc);
++		} else {
++			res[0] = (uint32_t)linux64_frintts_bits((uint32_t)vn[0], false, is_64range, exact, fpcr, &fpsr_exc);
++		}
++	} else if (is_double) {
++		res[0] = linux64_frintts_bits(vn[0], true, is_64range, exact, fpcr, &fpsr_exc);
++		res[1] = linux64_frintts_bits(vn[1], true, is_64range, exact, fpcr, &fpsr_exc);
++	} else {
++		unsigned lanes = is_128 ? 4u : 2u;
++		for (unsigned i = 0; i < lanes; i++) {
++			uint32_t lane = (uint32_t)(vn[i >> 1] >> ((i & 1u) * 32u));
++			uint32_t r = (uint32_t)linux64_frintts_bits(lane, false, is_64range, exact, fpcr, &fpsr_exc);
++			res[i >> 1] |= ((uint64_t)r << ((i & 1u) * 32u));
++		}
++	}
++
++	memcpy(&ns64->v.q[rd], res, sizeof(res));
++	ns64->fpsr |= fpsr_exc;
++	linux64_el0_fpu_invalidate(thread);
++	add_saved_state_pc(state, 4);
++	return true;
++}
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+@@ -1470,6 +1796,17 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		}
+ 	}
+ 
++	if ((instr & 0xfe000000u) == 0xce000000u && linux64_emulate_sha3(state, instr)) {
++		return;
++	}
++	if ((instr & 0xfffffc00u) == 0x1e7e0000u && linux64_emulate_fjcvtzs(state, instr)) {
++		return;
++	}
++	if ((((instr & 0xffbe7c00u) == 0x1e284000u) || ((instr & 0x9f3fec00u) == 0x0e21e800u)) &&
++	    linux64_emulate_frintts(state, instr)) {
++		return;
++	}
++
+ 	if (virt_arm64e_compat_handle(state, instr)) {
+ 		return;
+ 	}
