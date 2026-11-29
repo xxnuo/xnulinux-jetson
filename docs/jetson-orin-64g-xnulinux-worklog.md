@@ -400,3 +400,54 @@ fki: xnu: no L1 table for the top window
 | GPU Vulkan (`vk-ai-probe`) | Venus 26.3.1 / coop-mat YES | **Venus 26.3.1 / coop-mat YES (61.4 GiB)** | Venus 26.3.1 / coop-mat YES | **Venus 26.3.1 / coop-mat YES (92.15 GiB)** |
 
 （注：`*` BEFORE 基线中 `XnuDisk::doSynchronize` 为空实现，AFTER 已接通真实宿主机 `vfs_fsync`。）
+
+---
+
+## 18. 方案 B：2 MiB 稀疏按需共享内存（`XPA<->HPA`）与 `XnuBalloon` 双向回收（2026-11-29）
+
+在 `orin` 基线 `b0c4f8c` 上集成方案 B（提交 `9db2c8b`..`07457de`），以 2 MiB 稀疏按需共享内存替代静态连续大内存预留，使 Orin 64G / Thor 128G 上的 macOS 客体可用内存上限分别由 `32 GiB` / `64 GiB` 提升至 `56 GiB` / `112 GiB`，同时空闲态释放大量宿主机 `MemAvailable` 并实现 Linux 与 macOS 间的双向动态回收（`kc.bin` 统一构建 SHA256 `4e01c77a16b3ef5423ca81e6844907707e8842ce2037baf21bbffb43a7639efc`，双机原版已备份于 `/lib/firmware/xnu/kc.bin.pre-scheme-b`）。
+
+### 18.1 架构与核心实现
+- **2 MiB 稀疏 `XPA<->HPA` 与按需 physmap**（`9db2c8b`、`f615da5`、`c32233c`）：
+  - 在 [linux64_abi.h](file:///home/xxnuo/projects/xnulinux/xnu-patches/include/linux64_abi.h) 与 [linux64.h](file:///home/xxnuo/projects/xnulinux/xnu-patches/include/linux64.h) 定义 4 KiB 共享头 `struct linux64_sparse_hdr`（魔数 `XSPM`）及新宿主机调用 `LINUX64_CALL_MEM_POPULATE = 827`、`LINUX64_CALL_MEM_RELEASE = 828`；[xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c) 仅固定引导头与帧缓冲，其余 RAM 空间通过 `xpa_to_hpa` / `hpa_to_xpa` 映射表按 2 MiB 粒度按需映射。
+  - [0025-linux64-sparse-mem.patch](file:///home/xxnuo/projects/xnulinux/xnu-patches/0025-linux64-sparse-mem.patch) 在 XNU `pmap` / `arm_vm_init` 中实现 `XPA<->HPA` 转换（含 `pmap_data.h:tte_get_ptd()` 通过 `tte_to_pa()` 转换 TTE）与 physmap L2 按需缺页填充；[xnulinux-boot.sh](file:///home/xxnuo/projects/xnulinux/scripts/xnulinux-boot.sh) 新增 `SPARSE_MEM`、`MEM_RESERVE_MB`、`BALLOON_TARGET_MB`、`BALLOON_AUTO_SCAVENGE`、`SPARSE_POOL_CHUNKS` 参数。当 `SPARSE_MEM=0` 时，所有热路径仅单次预测未命中分支，100% 向后兼容静态连续模式。
+- **三级无锁安全分配器与非 XNU CPU `xnu-memd` 守护线程**（`9db2c8b`、`130b199`、`94f1262`）：
+  - 在 [xnu_main.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c) 与 [fki_arm64.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_arm64.c) / [fki_common.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_common.c) / [fki_l4h.c](file:///home/xxnuo/projects/xnulinux/fki-ko/fki_l4h.c) 实现三级分配链路：（1）O(1) 预填充 2 MiB 块池热路径，（2）不可睡眠原子分配回退，（3）固定运行在非 XNU 宿主机 CPU（CPU 0）上的 `xnu-memd` 线程异步执行阻塞式 buddy 分配/释放、非 compound 2 MiB 块拆分及闭环内存水位调控，并采用边沿触发唤醒避免无效自旋。
+- **VBAR FP/SIMD 与 `no_stack_protector` 稳定性加固**（`130b199`、`aa1074d`、`94f1262`）：
+  - [world.S](file:///home/xxnuo/projects/xnulinux/xnu-ko/world.S) 仅在 `CPACR_EL1.FPEN` 使能时保存/恢复 FP/SIMD 状态并正确处理 PAN；`fki_thread_wake` 与 `fki_mem_info` 切至 Linux 栈执行；所有 5 个延迟缺页/VBAR 处理函数禁用栈保护（`objdump -d xnu.o` 验证 0 处 `__stack_chk_fail` 引用）。
+- **`XnuBalloon` 三阶段双向回收与只读 sysctl**（`07457de`）：
+  - [0026-linux64-balloon.patch](file:///home/xxnuo/projects/xnulinux/xnu-patches/0026-linux64-balloon.patch) 在 `osfmk/vm/vm_resident.c` 实现内核态 `XnuBalloon`（仅 `sparse_mem=1` 时由 `bsd_init` 启动）：**Phase A** 自动清扫空闲 >= 4 s 的 2 MiB 块归还 Linux 并在气球未达目标时优先吸纳空闲块；**Phase B** 在宿主机内存承压时按最低占用率优先迁移已填充块内的活跃页、必要时限频触发 `consider_buffer_cache_collect(1)` + `zone_gc(ZONE_GC_TRIM)` 且异常路径零泄漏中止；**Phase C** 无触页干净泄气并通过 `guest_want_deflate` 反馈客体需求。同时在 `bsd/dev/arm64/sysctl.c` 暴露 7 项 `machdep.linux64.*` 只读 sysctl，与 `/sys/module/xnu/parameters/mem_*` 实时一致。
+
+### 18.2 单测与双机内存/双向回收矩阵（Orin 56 GiB / Thor 112 GiB）
+- **本地全量单测（100% 通过）**：`xnu-ko/test/run.sh` **66/66**（含 ASAN+UBSAN 64–66 三项稀疏内存单测，见 [test.c](file:///home/xxnuo/projects/xnulinux/xnu-ko/test/test.c)）、`tests/scripts/run.sh` **11/11** 套件（152 项，含 [xnulinux-boot.test.sh](file:///home/xxnuo/projects/xnulinux/tests/scripts/xnulinux-boot.test.sh) 32/32）、`gpu/xnu-drm/test/run.sh` **24/24**、`tests/xnu-patches/hunks.py` **26/26**、Python 单测（`apple-kc` 11 项含 1 项跳过、`free-kc` 5/5、`kclink` 145/145、`tools` 15/15）；双机 ARM64 `tests/xnu-patches/hostcall-fp.sh` **9/9** 通过。
+
+| 验证项 | Orin 64G（`CPUS=9`，`56 GiB`） | Thor 128G（`CPUS=12`，`112 GiB`） |
+|---|---|---|
+| 启动 `SPARSE_MEM=1` | PASS（`NET UP 2s`，`moved=1`，0 panic） | PASS（`NET UP 2s`，`moved=7`，0 panic） |
+| 客体 `hw.memsize` | `32.09 -> 56.09 GiB`（**+24 GiB**） | `64.09 -> 112.09 GiB`（**+48 GiB**） |
+| Linux `MemAvailable`（刚启动 / 稳态空闲） | `48.3 GiB` / `32.9 GiB`（BEFORE `18.4 GiB`，**+14.5 至 +29.9 GiB**） | `109.1 GiB` / `93.5 GiB`（BEFORE `45.4 GiB`，**+48.1 至 +63.7 GiB**） |
+| `machdep.linux64.*`（7 项 sysctl） | 全部在线，与 `/sys/module/xnu/parameters/mem_*` 同步 | 全部在线，与 `/sys/module/xnu/parameters/mem_*` 同步 |
+| `xnu-memd` 绑定 CPU / `xnu-selkies` | CPU 0 / HTTPS 200 OK（`xnu-display`+`xnudrmd` 正常） | CPU 0 / HTTPS 200 OK（`xnu-display`+`xnudrmd` 正常） |
+| **Test A**（客体按需增长 + Phase A 自动清扫） | 客体 +8 GiB 分配：`pop 24.4->33.7 GiB`（0 新增 miss）；释放 15s 后自动清扫 `+743 chunks`（`+1.49 GiB`） | 客体 +16 GiB 分配：`pop 23.1->40.5 GiB`（0 新增 miss）；释放 15s 后自动清扫 `+771 chunks`（`+1.54 GiB`） |
+| **Test B**（手动 `balloon_target_mb` 膨泄） | `4096 MiB` `<3s` 达标（`pop -4.34 GiB`，`avail +4.36 GiB`）；重置 `-1` 后 12s 干净泄气至 `0 MiB` | `8192 MiB` `6s` 达标（`pop -10.13 GiB`，`avail +10.19 GiB`）；重置 `-1` 后干净泄气至 `0 MiB` |
+| **Test C**（宿主机压力闭环回收） | 宿主机分配 14 GiB（`resv=18000`）：`bal 0->17890 MiB`，`pop -9.09 GiB`，`avail` 自 `11.7->17.0 GiB` 回弹，0 OOM/earlyoom；释放后回落 `bal=0` | 宿主机分配 48 GiB（`resv=50000`）：`bal 3200->21196 MiB`，`pop -9.67 GiB`，`avail` 自 `37.5->45.2 GiB` 回弹，0 OOM/earlyoom；释放后回落 `bal=0` |
+| **Test D**（`rmmod xnu` 零泄漏卸载） | PASS（`used 29763->10060`，完整归还 `+19703 MiB`） | PASS（`used 33609->11951`，完整归还 `+21659 MiB`） |
+| **Test E**（`SPARSE_MEM=0` 向后兼容） | PASS（`CPUS=4 RAM_MB=8192`，`NET UP 2s`，`ping 0.368 ms`） | PASS（`CPUS=4 RAM_MB=16384`，`NET UP 2s`，`ping 0.534 ms`） |
+
+### 18.3 双机性能前后对比（BEFORE `b0c4f8c` 静态 32G/64G vs AFTER `SPARSE_MEM=1` 56G/112G）
+
+| 指标 | Orin BEFORE (`32G`) | Orin AFTER (`56G`) | Thor BEFORE (`64G`) | Thor AFTER (`112G`) |
+|---|---:|---:|---:|---:|
+| CPU int 1T / NT (GOPS) | 6.84 / 59.93 | **6.86 / 60.77** | 9.34 / 104.29 | **9.33 / 110.63** |
+| CPU fp64 1T / NT (GFLOP/s) | 8.78 / 71.76 | **8.78 / 75.68** | 10.38 / 116.18 | **10.38 / 119.26** |
+| RAM memcpy 1T / NT / R+W (GB/s) | 9.65 / 27.29 / 54.57 | **9.79 / 32.53 / 65.06** | 19.82 / 61.99 / 123.99 | **19.61 / 69.05 / 138.09** |
+| `F_NOCACHE` seqR / seqW (MB/s) | 1429.3 / 1783.5 | **1563.7 / 1862.1** | 3446.0 / 3269.6 | **3589.2 / 2696.7** |
+| `F_NOCACHE` 4K randR / randW (IOPS) | 8383 / 5150 | 8185 / 4830 | 10824 / 10675 | **15241 / 10549** |
+| `500x4K` 小文件总耗时 (ms) | 281.7 | **271.1** | 134.1 | **133.8** |
+| `fsync` / `F_FULLFSYNC` p50 (ms) | 0.109 / 1.560 | **0.103 / 1.629** | 0.034 / 2.429 | **0.038 / 2.404** |
+| `fork+exec` 200x (ms) | 2073.3 | 2102.2 | 1112.3 | 1194.0 |
+| `pipe` RTT 5000x (ms / us) | 96.5 / 19.30 | **94.3 / 18.85** | 61.1 / 12.21 | 62.6 / 12.52 |
+| `ping` avg (ms) / TCP DL / UL (MB/s) | 0.292 / 649.7 / 115.6 | **0.285 / 677.7 / 194.9** | 0.182 / 964.8 / 199.7 | **0.187 / 965.3 / 220.5** |
+| `XnuDisplay` copy / wait / fence (us) | 722 / 3239 / 30 | **361 / 2551 / 31**（0 drop/stall） | 368 / 1964 / 21 | **198 / 1640 / 22**（0 drop/stall） |
+| Metal `mt` 100f (ms/f) / `getBytes` (ms) | 0.409 / 3.3 | **0.194 / 3.3** | 0.180 / 2.5 | **0.206 / 2.5** |
+| 宿主机空闲 CPU busy / idle (%) | 2.76% / 97.24% | **2.84% / 97.16%** | 0.97% / 99.03% | **1.34% / 98.66%** |
