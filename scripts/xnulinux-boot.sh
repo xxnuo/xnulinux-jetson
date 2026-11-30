@@ -15,7 +15,7 @@
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw; xnu.ko also exposes zero-copy /dev/xnu-fb)  FB_WIDTH (1280)  FB_HEIGHT (800)  FB_HZ (120)  FB_HIDPI (auto|0|1)
 #   KEYSTORE (/var/tmp/xnu-keystore.bin)  PERSIST_KEYSTORE (1: keep valid 1M keystore across boots)  KEYSTORE_RESET (0|1)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
-#   IDENTITY_FILE (/var/tmp/xnu-identity.conf)  IDENTITY_RESET (0|1)  XNU_MODEL  XNU_PRODUCT_NAME  XNU_ECID  XNU_SERIAL  XNU_MLB  XNU_MAC  XNU_MODEL_NUMBER  XNU_REGION_INFO
+#   IDENTITY_FILE (/var/tmp/xnu-identity.conf)  IDENTITY_RESET (0|1)  XNU_MODEL  XNU_PRODUCT_NAME  SOC_NAME  XNU_ECID  XNU_SERIAL  XNU_MLB  XNU_MAC  XNU_MODEL_NUMBER  XNU_REGION_INFO
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port|unix:/path: gpu/xnu-m2v-remote)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
 #   CARVE_BASE  CARVE_MB  CPU_LIST  CPUS_ISOLATE (1: isolate host cpusets/workqueues off XNU CPUs)
 #   SPARSE_MEM (0|1: 2 MiB sparse demand-allocated RAM)  MEM_RESERVE_MB  BALLOON_TARGET_MB  BALLOON_AUTO_SCAVENGE  SPARSE_POOL_CHUNKS
@@ -310,7 +310,7 @@ if [ "$PERSIST_KEYSTORE" = 0 ] || [ "${KEYSTORE_RESET:-0}" = 1 ] || [ ! -f "$KEY
   rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"
 fi
 IDENTITY_FILE=${IDENTITY_FILE:-/var/tmp/xnu-identity.conf}
-_OV_MODEL=${XNU_MODEL:-}; _OV_PRODUCT_NAME=${XNU_PRODUCT_NAME:-}; _OV_ECID=${XNU_ECID:-}
+_OV_MODEL=${XNU_MODEL:-}; _OV_PRODUCT_NAME=${XNU_PRODUCT_NAME:-}; _OV_SOC_NAME=${SOC_NAME:-}; _OV_ECID=${XNU_ECID:-}
 _OV_SERIAL=${XNU_SERIAL:-}; _OV_MLB=${XNU_MLB:-}; _OV_MAC=${XNU_MAC:-}
 _OV_MODEL_NUMBER=${XNU_MODEL_NUMBER:-}; _OV_REGION_INFO=${XNU_REGION_INFO:-}
 if [ "${IDENTITY_RESET:-0}" = 1 ] || [ ! -s "$IDENTITY_FILE" ]; then
@@ -336,13 +336,14 @@ fi
 [ -f "$IDENTITY_FILE" ] && . "$IDENTITY_FILE"
 [ -n "$_OV_MODEL" ] && XNU_MODEL=$_OV_MODEL
 [ -n "$_OV_PRODUCT_NAME" ] && XNU_PRODUCT_NAME=$_OV_PRODUCT_NAME
+[ -n "$_OV_SOC_NAME" ] && SOC_NAME=$_OV_SOC_NAME
 [ -n "$_OV_ECID" ] && XNU_ECID=$_OV_ECID
 [ -n "$_OV_SERIAL" ] && XNU_SERIAL=$_OV_SERIAL
 [ -n "$_OV_MLB" ] && XNU_MLB=$_OV_MLB
 [ -n "$_OV_MAC" ] && XNU_MAC=$_OV_MAC
 [ -n "$_OV_MODEL_NUMBER" ] && XNU_MODEL_NUMBER=$_OV_MODEL_NUMBER
 [ -n "$_OV_REGION_INFO" ] && XNU_REGION_INFO=$_OV_REGION_INFO
-echo "identity: model=${XNU_MODEL:-VirtualMac2,1} serial=${XNU_SERIAL:-} ecid=${XNU_ECID:-} mac=${XNU_MAC:-} ($IDENTITY_FILE)"
+echo "identity: model=${XNU_MODEL:-VirtualMac2,1} product=${XNU_PRODUCT_NAME:-}${SOC_NAME:+ soc=\"$SOC_NAME\"} serial=${XNU_SERIAL:-} ecid=${XNU_ECID:-} mac=${XNU_MAC:-} ($IDENTITY_FILE)"
 # Bring up xnu0 after identity is ready so vm-net-up.sh pins XNU_MAC to a deterministic static DHCP lease.
 if [ "$NET" != off ]; then
   XNU_MAC="${XNU_MAC:-}" IDENTITY_FILE="$IDENTITY_FILE" \
