@@ -247,6 +247,38 @@ check 'falls back to xrandr active connected output (Thor PCIe GPU) when DRM sys
 boot stop
 stub xrandr < /dev/null
 
+# ---- identity persistence and SOC_NAME override
+host
+cat > "$R/var/tmp/xnu-identity.conf" <<'EOF'
+XNU_ECID=0x112233445566
+XNU_SERIAL="XNUTEST12345"
+XNU_MLB="XNUMTEST12345678"
+XNU_MAC="02:58:4e:01:02:03"
+XNU_MODEL="Mac17,15"
+XNU_PRODUCT_NAME="LazyCat AI Pod X5"
+SOC_NAME="NVIDIA Tegra T264"
+XNU_MODEL_NUMBER="XNU01"
+XNU_REGION_INFO="LL/A"
+EOF
+boot; s=$?
+check 'passes persisted XNU_MODEL, XNU_PRODUCT_NAME, and SOC_NAME from identity file to xnu.ko' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*soc_name="NVIDIA Tegra T264" .*model="Mac17,15" product_name="LazyCat AI Pod X5" ' "$T/calls")" = 1 ]
+boot stop
+host
+cat > "$R/var/tmp/xnu-identity.conf" <<'EOF'
+XNU_ECID=0x112233445566
+XNU_SERIAL="XNUTEST12345"
+XNU_MLB="XNUMTEST12345678"
+XNU_MAC="02:58:4e:01:02:03"
+XNU_MODEL="Mac17,15"
+XNU_PRODUCT_NAME="LazyCat AI Pod X5"
+SOC_NAME="NVIDIA Tegra T264"
+EOF
+SOC_NAME="Custom SoC Override" boot; s=$?
+check 'explicit SOC_NAME environment variable overrides value in identity file' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*soc_name="Custom SoC Override" ' "$T/calls")" = 1 ]
+boot stop
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?
