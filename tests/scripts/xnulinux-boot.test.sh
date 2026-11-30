@@ -210,8 +210,24 @@ mkdir -p "$R/sys/class/drm/card2-DP-1"
 echo connected > "$R/sys/class/drm/card2-DP-1/status"
 printf '3840x2160\n1920x1080\n' > "$R/sys/class/drm/card2-DP-1/modes"
 boot; s=$?
-check 'auto-halves 3840x2160 DRM output to 1920x1080 1x framebuffer' \
-  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1920 fb_height=1080' "$T/calls")" = 1 ]
+check 'preserves native 3840x2160 DRM output without halving' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160' "$T/calls")" = 1 ]
+boot stop
+host
+mkdir -p "$R/sys/class/drm/card2-DP-1"
+echo disconnected > "$R/sys/class/drm/card2-DP-1/status"
+stub xrandr <<'EOF'
+cat <<'OUT'
+Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767
+DP-0 disconnected (normal left inverted right x axis y axis)
+HDMI-0 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 800mm x 338mm
+   3840x2160     60.00*+  59.94
+   1920x1080    119.88
+OUT
+EOF
+boot; s=$?
+check 'preserves native 3840x2160 xrandr output (Thor 4K) when DRM sysfs is disconnected' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160' "$T/calls")" = 1 ]
 boot stop
 host
 mkdir -p "$R/sys/class/drm/card2-DP-1"

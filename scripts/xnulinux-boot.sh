@@ -138,10 +138,6 @@ DRM_SYSFS_DIR=${DRM_SYSFS_DIR:-/sys/class/drm}
 apply_detected_fb_mode() {
   local w=$1 h=$2 src=$3
   if [ "$w" -ge 640 ] && [ "$w" -le 3840 ] && [ "$h" -ge 480 ] && [ "$h" -le 2160 ] 2>/dev/null; then
-    if [ "$w" -ge 2560 ] && [ "$h" -ge 1600 ]; then
-      w=$((w / 2))
-      h=$((h / 2))
-    fi
     FB_WIDTH=$w
     FB_HEIGHT=$h
     echo "display: auto-detected ${FB_WIDTH}x${FB_HEIGHT} from ${src}"
