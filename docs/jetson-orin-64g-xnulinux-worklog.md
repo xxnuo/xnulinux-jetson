@@ -451,3 +451,34 @@ fki: xnu: no L1 table for the top window
 | `XnuDisplay` copy / wait / fence (us) | 722 / 3239 / 30 | **361 / 2551 / 31**（0 drop/stall） | 368 / 1964 / 21 | **198 / 1640 / 22**（0 drop/stall） |
 | Metal `mt` 100f (ms/f) / `getBytes` (ms) | 0.409 / 3.3 | **0.194 / 3.3** | 0.180 / 2.5 | **0.206 / 2.5** |
 | 宿主机空闲 CPU busy / idle (%) | 2.76% / 97.24% | **2.84% / 97.16%** | 0.97% / 99.03% | **1.34% / 98.66%** |
+
+---
+
+## 19. 上游 Draft PR 拆分提交、复审修整与本仓 `main` / `dev` 重组验证
+
+### 19.1 上游 Draft PR 拆分与总览议题
+
+- **仓库与 fork 对齐**：将本仓 `origin` 修正指向 `https://github.com/xxnuo/xnulinux-jetson.git`，将上游 fork `https://github.com/xxnuo/xnulinux.git` 克隆至 `.tmp/xnulinux-fork`，以最新 `upstream/main`（`449d055`，包含 `#113` `remote-render`、`#111` `display-srgb`、`#109` seqlock、`#78` `XNU_CPU_METAL_STDERR`、`0019-linux64-cheaper-system-calls-and-wakeups.patch`）为共同基线，将全部可上游化改动拆分为 21 个独立 `pr/*` 分支并提交为 Draft PR `#114`–`#134`（详见 [upstream-pr-prep.md](file:///home/xxnuo/projects/xnulinux/docs/upstream-pr-prep.md)）。
+- **总览与测试数据议题**：在上游仓库发起 Issue [#135](https://github.com/AFK-surf/xnulinux/issues/135)，完整说明 Jetson AGX Orin 64GB 与 Jetson AGX Thor 128GB 开发测试环境、各 PR 拆分动机与依存关系、实测对比数据（含显式标注性能回退项：Orin `venus-compute` `2.13 -> 3.23 ms`、Orin APFS 4K randW `36.3k -> 18.1k`、`CPUS=11` 下 Linux I/O 饿死及 1 次 `Tegra186 WDT` 复位、Thor `SPARSE_MEM=1` 下 `F_NOCACHE seqW` `-17.5%` / `fork+exec +7.3%` / Metal `mt +14.4%` 及 `xnu-memd` 宿主空闲开销等）、排错记录与已知边界。
+
+### 19.2 重复审查与修整（`1226685` / 4 个 PR 同步更新）
+
+- **全量交叉核对**：比对原 `jetson`（`1226685`）与 21 个 `pr/*` 分支的全部文件及 hunk，确认本地文档/截图（`docs/jetson-orin-64g-xnulinux-worklog.md`、`docs/images/{orin,thor}-*`）、Jetson 专有脚本与调试代码（`xnu-selkies.sh`、`xnu-stream-server.c`、`xnu-thor-nvenc-shim.c`、`xnu-ai-bridge/*`、`XNUDRMD_PROBE_DMABUF`、身份伪造参数与噪音过滤表）、以及上游已合入/已有 Open PR（`#78/#89/#94/#95/#98/#100/#102/#111/#113`）均未误提交到 PR 中。
+- **修正 4 处上游纯洁度问题**（同步提交至 `jetson` `1226685`、`origin`、`.tmp/xnulinux-fork`、`xxnuo/xnulinux` 与 Draft PR）：
+  1. **`#132`（`7ecdbc5`）**：将 [`XnuAudioPlugIn.c`](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-audio/XnuAudioPlugIn.c) 设备名由 `"Orin HDA Audio"` 通用化为 `"XNU Hosted Audio"`，并将 [`scripts/mk-macvm-disk.sh`](file:///home/xxnuo/projects/xnulinux/scripts/mk-macvm-disk.sh) 保留 `com.apple.bluetoothd` 修复一并纳入（配对 `bt-transport-override=10` 防止 `BTAudioHALPlugin` ~305% CPU 空转）。
+  2. **`#133`（`f2dc0be`）**：去除 [`xnu-sdl-viewer.c`](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c) `--fullscreen` 帮助文本中的 `(for Orin HDMI)`，并在 PR 说明中标注 `/dev/xnu-fb` 零拷贝模式运行时依赖 `#131`。
+  3. **`#129`（`8f2c788`）**：将 [`0005-safe-copied-pages-and-nvidia-uma.patch`](file:///home/xxnuo/projects/xnulinux/gpu/xnu-cpu-metal/patches/metal2vulkan/0005-safe-copied-pages-and-nvidia-uma.patch) 的 NVIDIA UMA 检测扩展为 `Orin`/`Thor`/`GB10`/`Tegra`，并通过 `hunks.py` 校验。
+  4. **`#117`（`ad5ed85`）**：移除 [`scripts/vm-net-up.sh`](file:///home/xxnuo/projects/xnulinux/scripts/vm-net-up.sh) 对未上游化 `IDENTITY_FILE`（`/var/tmp/xnu-identity.conf`）的默认耦合（保留 `XNU_MAC` 环境变量），并将 PR 标题与说明对齐 `XNU_MTU` 与端口转发。
+- **跨 PR 合入说明**：在 `#128`（与 `#124` 并行合并时需保留 `HC_MAX = 24 MiB`）与 `#130`（与 `#127` 合并后需在 `disk_rw_direct`/`disk_rw_sg` 补充 `sparse_x2h` XPA->HPA 转换）补充合并注意事项。
+
+### 19.3 本仓 `main` / `dev` 分支重组与 `upstream/main` 增量审查验证
+
+- **分支重构与默认分支调整**：
+  - 将原 `jetson` 分支在本地和远程更名为 `dev`（完整保留原 80 个开发提交至 `1226685`），删除远程 `origin/jetson`，并将 GitHub 默认分支设为 `main`。
+  - `main` 从 `upstream/main`（`449d055`）起按功能模块重新整理为 **29 个线性提交**（含采用上游开放 PR `#95/#98/#100/#89/#94/#102`、平台 bring-up 与 ISA 模拟、大内存与稀疏内存、I/O/网络/DRM/Metal 性能、桌面与流媒体工具、运维脚本、文档工作日志与新版 `README.md`），跟踪分支指向 `origin/main`。
+- **`upstream/main`（`b180a6a..449d055`）新增改动复查与修复**：
+  - **`#113` `remote-render` 合并审查与修复（`9c7ccdb`）**：沿用上游 [`gpu/xnu-m2v-remote/client.c`](file:///home/xxnuo/projects/xnulinux/gpu/xnu-m2v-remote/client.c) 时发现遗漏了原 `dev` 的 3 项环回优化（`xr_connect` `unix:` `AF_UNIX` 路径、`8 MiB` 套接字缓冲区、`xr_wait`/`xr_die` 对 `xr_read_wake` 条件变量唤醒）。已在保留上游全部修复（`serial`/`fmt`/部分行与差异页回读/断连退出）的前提下完整恢复并更新 [`gpu/xnu-m2v-remote/README.md`](file:///home/xxnuo/projects/xnulinux/gpu/xnu-m2v-remote/README.md)。
+  - **构建与冒烟测试**：在 x86_64 开发宿主上通过 `bash gpu/xnu-m2v-remote/build.sh client`（`libxnu_m2v_remote.so`、`t2-remote`、`t3-remote`）、`bash gpu/xnu-m2v-remote/build.sh relay`（`xm2v-relay`）与 `server.c` `-O2 -Wall -Wextra -fsyntax-only`；`AF_UNIX` 冒烟测试验证不存在路径报错返回 `NULL`，服务端立即断开时 `xm2v_device_open` 于 `0.0001 s` 内清洁退出不卡死。
+  - **`#109` seqlock 与补丁重编号核验**：验证 [`xnu-ko/xnu_main.c`](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c) `fb_fn` 末尾 8 字节 seqlock 与 [`fb2png.py`](file:///home/xxnuo/projects/xnulinux/tools/hosted/fb2png.py)（72B `4x4` 测试帧输出合法 73B PNG）、[`xnu-sdl-viewer.c`](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c)、[`xnu-stream-server.c`](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-stream-server.c) 兼容；核对 `0019`（上游 `cheaper-system-calls`）/`0020`（`mpidr-aff2`）/`0021`（`emulate-sha3`）与原 `dev` 内容字节级一致。
+  - **全量回归套件通过**：`xnu-ko/test/run.sh` **66/66**、`gpu/xnu-drm/test/run.sh` **24/24**、`tests/scripts/run.sh` 全套件（含 `ux-ops.test.sh` 27/27、`xnulinux-boot.test.sh` 32/32、`vm-xnu-rebuild.test.sh` 11/11 等）、`tests/xnu-patches/hunks.py` 与 `make -C tools/hosted all` 全部通过。
+- **`dev` 与 `main` 树一致性**：`dev` 在保留 `1226685` 原 80 笔历史之上通过 `Merge upstream/main (449d055) into dev and sync with main`（`ef5e95b`）对齐，经 `git diff dev..main` 确认与 `main` 文件树 100% 一致（后续仅随本工作日志更新再同步 cherry-pick）。

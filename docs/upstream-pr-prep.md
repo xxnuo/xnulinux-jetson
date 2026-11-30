@@ -1,13 +1,41 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
-# 上游 PR 准备记录（`AFK-surf/xnulinux`）
+# 上游 PR 准备与提交记录（`AFK-surf/xnulinux`）
 
-本记录用于整理 Jetson AGX Orin 与 Jetson AGX Thor 适配过程中产生的可反哺上游改动。当前所有改动位于本地 `orin` 分支（基于 `upstream/main`），待后续完整 macOS 验证与代码打磨完成后按主题拆分为独立 PR 提交。
+本记录追踪 Jetson AGX Orin（64GB）与 Jetson AGX Thor（128GB）适配过程中反哺上游 `AFK-surf/xnulinux` 的拆分与提交状态。
 
-## 1. 背景与拆分策略
+- **本仓库分支结构**：`main` 基于 `upstream/main`（`449d055`）按功能整理为线性提交；`dev` 保留原 `jetson` 80 笔完整开发历史并合入 `upstream/main`（`449d055`）与 `main` 保持文件树一致。
+- **上游提交状态**：已将全部 21 个可上游化特性分别整理为基于 `upstream/main`（`449d055`）的独立分支，推送至 fork [`xxnuo/xnulinux`](https://github.com/xxnuo/xnulinux)，并创建 Draft PR `#114`–`#134` 及总览讨论 Issue [#135](https://github.com/AFK-surf/xnulinux/issues/135)（含真机实测与性能回退/边界说明）。
 
-上游近期 PR 均聚焦单一问题（如 `k27`、CPU Metal、krun agent 等）。建议将 `orin` 分支上的改动按职责拆分为 5 个独立 PR，分别从最新 `upstream/main` 拉分支整理提交，避免将本地工作日志（`docs/jetson-orin-64g-xnulinux-worklog.md`、本文件、`.gitignore`）带入 PR。
+## 1. 已提交上游 Draft PR 一览（`#114`–`#135`）
 
-## 2. 待提交 PR 清单
+| PR | 分支 | 主题 | 备注 / 复审更新 |
+| :--- | :--- | :--- | :--- |
+| [#114](https://github.com/AFK-surf/xnulinux/pull/114) | `pr/fki-window-l1-and-contig-alloc` | Linux 6.8+ TTBR1 L1 窗口、2M 对齐与范围扫描兜底 | — |
+| [#115](https://github.com/AFK-surf/xnulinux/pull/115) | `pr/fki-allow-vhe` | `allow_vhe` 模块参数支持 VHE EL2 宿主 | — |
+| [#116](https://github.com/AFK-surf/xnulinux/pull/116) | `pr/armv82-default-march` | `kcc.py` 与 Venus 默认目标架构 `armv8.2-a+aes+sha2+pauth` | — |
+| [#117](https://github.com/AFK-surf/xnulinux/pull/117) | `pr/vm-net-up-nm-and-static-lease` | `vm-net-up.sh` NM 托管豁免、`xt_TCPMSS` 兼容、静态租约与端口转发 | 复审移除未上游化 `IDENTITY_FILE` 默认耦合，标题对齐 `XNU_MTU` 与转发 |
+| [#118](https://github.com/AFK-surf/xnulinux/pull/118) | `pr/mpidr-aff2-cpu-slots` | 多 cluster ARM64 `MPIDR Aff2` CPU 槽位编码 | 基于 `main` 占 `0020` 编号 |
+| [#119](https://github.com/AFK-surf/xnulinux/pull/119) | `pr/emulate-armv82-sha3-fjcvtzs-frintts` | EL0 ARMv8.2-SHA3 / `FJCVTZS` / `FRINTTS` 标量模拟 | 基于 `main` 占 `0020` 编号 |
+| [#120](https://github.com/AFK-surf/xnulinux/pull/120) | `pr/xnu-display-dirty-row-hash` | `XnuDisplay` 静默日志与 L1-hot 行哈希脏行 BGRA 拷贝 | — |
+| [#121](https://github.com/AFK-surf/xnulinux/pull/121) | `pr/xnu-ethernet-persistent-mac` | `XnuEthernet` `mac_addr` / `/chosen/en0-mac-address` 持久 MAC | — |
+| [#122](https://github.com/AFK-surf/xnulinux/pull/122) | `pr/input-1000hz-reusable-desc` | `XnuInput` 可复用描述符与活跃 1000 Hz 轮询 | — |
+| [#123](https://github.com/AFK-surf/xnulinux/pull/123) | `pr/nokprobes-vbar-fallback` | 无 `CONFIG_KPROBES` 内核支持（`kallsyms_addr` + `VBAR_EL1`） | 含 `CPACR_EL1.FPEN`/PAN 与 `xnu-ko/test/linux/module.h` `noinline` |
+| [#124](https://github.com/AFK-surf/xnulinux/pull/124) | `pr/vm16k-drm-4k-map-and-large-pin` | `vm16k=1` 4K DRM 映射与 4 GiB pin/消息上限 | 基于 `main` 占 `0020` 编号 |
+| [#125](https://github.com/AFK-surf/xnulinux/pull/125) | `pr/large-memory-physmap` | >55 GiB UMA physmap（`VM_MIN_KERNEL_ADDRESS` 下方） | 基于 `main` 占 `0020` 编号 |
+| [#126](https://github.com/AFK-surf/xnulinux/pull/126) | `pr/net-event-rx-batch-jumbo` | `XnuEthernet` 事件唤醒、64 帧批收与 MTU 9000 | 基于 `main` 占 `0020` 编号 |
+| [#127](https://github.com/AFK-surf/xnulinux/pull/127) | `pr/disk-zero-copy-sg-direct-trim` | `XnuDisk` 零拷贝 `O_DIRECT` SG 与 `TRIM/UNMAP` | 基于 `main` 占 `0020` 编号 |
+| [#128](https://github.com/AFK-surf/xnulinux/pull/128) | `pr/drm-shm-hostcall-ppoll-perf` | 8 槽 mmap SHM hostcall、多 worker `xnudrmd`、`ppoll` fence 与并发槽 | 已标注与 `#124` 合并时保留 `HC_MAX=24M` |
+| [#129](https://github.com/AFK-surf/xnulinux/pull/129) | `pr/metal-iosurface-sync-and-nvidia-uma` | Metal `IOSurface` 延迟同步、`NoCopy` 保护与 NVIDIA UMA 支持 | 复审扩展 UMA 检测覆盖 `Orin`/`Thor`/`GB10`/`Tegra` |
+| [#130](https://github.com/AFK-surf/xnulinux/pull/130) | `pr/sparse-shared-mem-and-balloon` | 2 MiB 按需共享内存（`sparse_mem=1`）与闭环 VM balloon（3 commits） | 已标注与 `#127` 合并时需补 `sparse_x2h` 胶水；占 `0020`+`0021` |
+| [#131](https://github.com/AFK-surf/xnulinux/pull/131) | `pr/zero-copy-fb-and-hidpi` | `/dev/xnu-fb` 零拷贝 mmap/poll 设备与动态 HiDPI 分辨率 | — |
+| [#132](https://github.com/AFK-surf/xnulinux/pull/132) | `pr/hosted-audio-driver` | `tools/hosted/xnu-audio/` CoreAudio UDP 音频桥与 `bluetoothd` 保留修复 | 复审通用化设备名 `"XNU Hosted Audio"` 并合入 `mk-macvm-disk.sh` |
+| [#133](https://github.com/AFK-surf/xnulinux/pull/133) | `pr/hosted-sdl-viewer-and-evdev` | 零拷贝 SDL2 桌面查看器与 `evdev` 输入转发 | 复审移除帮助文案 `(for Orin HDMI)`，注明 `/dev/xnu-fb` 依赖 `#131` |
+| [#134](https://github.com/AFK-surf/xnulinux/pull/134) | `pr/hosted-clip-share-and-bench` | 宿/客剪贴板同步、WebDAV 共享与 Darwin 微基准测试 | — |
+| [#135](https://github.com/AFK-surf/xnulinux/issues/135) | —（Issue） | 开发环境、全系列 PR 动机、实测与回退数据、故障排查总览 | 已补充全量对比、性能回退与已知边界 |
+
+## 2. 按主题拆分的背景与技术要点（原始设计备忘）
+
+> 注：下节保留最初按主题整理时的原始提交索引与设计要点，供与上方实际已提 PR `#114`–`#134` 对照参考。
 
 ### PR 1：Linux 6.8 API 与 TTBR1 `L0[511]` 空窗口页表适配、`alloc_contig_pages` 2 MiB 对齐
 
