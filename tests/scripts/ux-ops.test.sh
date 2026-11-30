@@ -86,6 +86,37 @@ check 'xnu-tune-host.sh thermal backoff sets hc_poll_us=0 and restores jetson_cl
 check 'xnu-tune-host.sh reports cpu_gov and jetson_clocks state' \
   grep -q 'cpu_gov=performance jetson_clocks=backed_off' "$T/tune.out"
 
+# xnu-tune-host.sh tracks virgl_render_server / virgl-*-gpu workers and defaults to 200us active / 50us idle
+mkdir -p "$T/vproc/4242"
+printf '1 2 3 4 5 6 7 8 9 10 11 12 13 (virgl-1-gpu_ren) S 1 1 1 0 -1 0 0 0 0 0 500 500 0 0\n' > "$T/vproc/4242/stat"
+echo 50000 > "$R/sys/devices/virtual/thermal/thermal_zone0/temp"
+echo 50 > "$R/sys/module/fki/parameters/hc_poll_us"
+mkdir -p "$R/sys/module/xnu"
+stub pgrep <<'EOF'
+printf '%s\n' "$*" > "$T/pgrep.args"
+echo 4242
+EOF
+sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/virtual/thermal|$R/sys/devices/virtual/thermal|g" \
+    -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/\\\$pid/stat|$T/vproc/\\\$pid/stat|g" \
+  "$REPO/scripts/xnu-tune-host.sh" > "$T/repo/scripts/xnu-tune-host-virgl.sh"
+ACTIVITY_SAMPLE_S=0.01 JETSON_CLOCKS_STATE="$T/jc-state.conf" /bin/bash "$T/repo/scripts/xnu-tune-host-virgl.sh" --once > "$T/tune-virgl-idle.out" 2>&1; s=$?
+check 'xnu-tune-host.sh uses 50us idle poll when virgl workers have zero delta and queries virgl patterns' \
+  eval '[ "$s" = 0 ] && grep -q "state=idle .*drm_cpu_pct=0 target_hc_poll_us=50 hc_poll_us=50" "$T/tune-virgl-idle.out" && grep -qF "virgl_render_se" "$T/pgrep.args" && grep -qF "virgl-[0-9]+-gpu" "$T/pgrep.args"'
+# Verify active state raises hc_poll_us to 200 when virgl worker ticks advance
+stub pgrep <<'EOF'
+if [ ! -e "$T/virgl-ticked" ]; then
+  : > "$T/virgl-ticked"
+else
+  printf '1 2 3 4 5 6 7 8 9 10 11 12 13 (virgl-1-gpu_ren) S 1 1 1 0 -1 0 0 0 0 0 550 550 0 0\n' > "$T/vproc/4242/stat"
+fi
+echo 4242
+EOF
+ACTIVITY_SAMPLE_S=0.05 JETSON_CLOCKS_STATE="$T/jc-state.conf" /bin/bash "$T/repo/scripts/xnu-tune-host-virgl.sh" --once > "$T/tune-virgl-active.out" 2>&1; s=$?
+check 'xnu-tune-host.sh promotes to state=active and hc_poll_us=200 on virgl worker CPU activity' \
+  eval '[ "$s" = 0 ] && grep -q "state=active .*target_hc_poll_us=200 hc_poll_us=200" "$T/tune-virgl-active.out"'
+rm -rf "$R/sys/module/xnu"
+stub pgrep < /dev/null
+
 # ---- 4. macos-dev-tune.sh --dry-run, --srgb, --audio-fix, --status, --revert, and idempotent --dev
 stub defaults <<'EOF'
 case "$*" in

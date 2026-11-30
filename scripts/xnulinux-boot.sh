@@ -30,6 +30,9 @@ INSMOD_LOG=${INSMOD_LOG:-/var/tmp/xnu-insmod.log}
 LOG_DIR=${LOG_DIR:-/var/log/xnulinux}
 WQ_CPUMASK=/sys/devices/virtual/workqueue/cpumask
 WQ_ORIG=/var/tmp/xnu-wq-cpumask.orig
+KTHREAD_AFFINITY_FILE=${KTHREAD_AFFINITY_FILE:-/run/xnu-kthread-affinity}
+PROC_ROOT=${PROC_ROOT:-/proc}
+MEMINFO_FILE=${MEMINFO_FILE:-/proc/meminfo}
 JETSON_CLOCKS=${JETSON_CLOCKS:-auto}
 JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-/var/tmp/xnu-jetson-clocks.conf}
 THERM_HIGH_MC=${THERM_HIGH_MC:-78000}
@@ -68,6 +71,45 @@ irqs_back() {	# Linux's device interrupts back on the CPUs they had before the s
   while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
   sudo rm -f /run/xnu-irq-affinity
 }
+kthreads_back() {
+  local pid comm orig_cpus cur_comm
+  [ -s "$KTHREAD_AFFINITY_FILE" ] || return 0
+  if command -v taskset >/dev/null 2>&1; then
+    while read -r pid comm orig_cpus; do
+      [ -n "$pid" ] && [ -n "$comm" ] && [ -n "$orig_cpus" ] || continue
+      [ -r "$PROC_ROOT/$pid/status" ] || continue
+      ! grep -q '^VmSize:' "$PROC_ROOT/$pid/status" 2>/dev/null || continue
+      cur_comm=$(tr -d '\n' < "$PROC_ROOT/$pid/comm" 2>/dev/null || true)
+      [ "$cur_comm" = "$comm" ] || continue
+      sudo taskset -pc "$orig_cpus" "$pid" >/dev/null 2>&1 || true
+    done < "$KTHREAD_AFFINITY_FILE"
+  fi
+  sudo rm -f "$KTHREAD_AFFINITY_FILE" 2>/dev/null || rm -f "$KTHREAD_AFFINITY_FILE" 2>/dev/null || true
+}
+isolate_kthreads() {
+  local host_cpus=$1 d pid comm orig_cpus record_buf="" save_orig=0
+  [ -n "$host_cpus" ] && command -v taskset >/dev/null 2>&1 || return 0
+  [ -s "$KTHREAD_AFFINITY_FILE" ] || save_orig=1
+  for d in "$PROC_ROOT"/[0-9]*; do
+    [ -r "$d/status" ] && [ -r "$d/comm" ] || continue
+    ! grep -q '^VmSize:' "$d/status" 2>/dev/null || continue
+    comm=$(tr -d '\n' < "$d/comm" 2>/dev/null || true)
+    case "$comm" in
+      irq/*|jbd2/*|kswapd*|kcompactd*|nvgpu_*|nvhost_*|kworker/R-nvme*|kworker/u*|kdmflush*|dmcrypt*) ;;
+      *) continue ;;
+    esac
+    pid=${d##*/}
+    if [ "$save_orig" = 1 ]; then
+      orig_cpus=$(awk -F: '/^Cpus_allowed_list:/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "$d/status" 2>/dev/null || true)
+      [ -n "$orig_cpus" ] && record_buf="${record_buf}${pid} ${comm} ${orig_cpus}
+"
+    fi
+    sudo taskset -pc "$host_cpus" "$pid" >/dev/null 2>&1 || true
+  done
+  if [ "$save_orig" = 1 ] && [ -n "$record_buf" ]; then
+    printf '%s' "$record_buf" | sudo tee "$KTHREAD_AFFINITY_FILE" >/dev/null 2>&1 || true
+  fi
+}
 restore_host_cpus() {
   local f all_mask
   restore_jetson_clocks
@@ -75,6 +117,7 @@ restore_host_cpus() {
     [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true
   done	# XNU's CPUs are Linux's again
   irqs_back
+  kthreads_back
   sudo systemctl set-property --runtime init.scope AllowedCPUs="" 2>/dev/null || true
   sudo systemctl set-property --runtime system.slice AllowedCPUs="" 2>/dev/null || true
   sudo systemctl set-property --runtime user.slice AllowedCPUs="" 2>/dev/null || true
@@ -385,6 +428,7 @@ if [ -n "$HOSTCPUS" ] && [ "$CPUS_ISOLATE" = 1 ]; then
   sudo systemctl set-property --runtime init.scope AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
   sudo systemctl set-property --runtime system.slice AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
   sudo systemctl set-property --runtime user.slice AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
+  isolate_kthreads "$HOSTCPUS"
 fi
 # XNU and host-service CPUs stay out of Linux's deep idle states when GPU is active: deep c7 wakeup on HOSTCPUS adds 3.5x GPU fence latency
 # (1.18 -> 0.33 ms on Orin), while stop/collect() re-enables state[1-9]* across all CPUs on exit. Without active GPU (or override),
@@ -489,6 +533,17 @@ NAMES=()
 SPARSE_MEM=${SPARSE_MEM:-0}
 SPARSE_ARGS=()
 if [ "$SPARSE_MEM" = 1 ]; then
+  if [ -z "${MEM_RESERVE_MB:-}" ] && [ "$GPU" != off ] && [ -r "$MEMINFO_FILE" ]; then
+    HOST_MEM_MB=$(awk '/^MemTotal:/ { print int($2 / 1024); exit }' "$MEMINFO_FILE" 2>/dev/null || true)
+    case "$HOST_MEM_MB" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$HOST_MEM_MB" -ge 49152 ]; then
+          MEM_RESERVE_MB=10240
+        fi
+        ;;
+    esac
+  fi
   SPARSE_ARGS+=("sparse_mem=1")
   [ -n "${MEM_RESERVE_MB:-}" ] && SPARSE_ARGS+=("mem_reserve_mb=$MEM_RESERVE_MB")
   [ -n "${BALLOON_TARGET_MB:-}" ] && SPARSE_ARGS+=("balloon_target_mb=$BALLOON_TARGET_MB")

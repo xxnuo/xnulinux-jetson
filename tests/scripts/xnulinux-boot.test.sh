@@ -14,7 +14,8 @@ mkdir -p "$P/fki-ko" "$P/xnu-ko" "$P/gpu/xnu-drm"
 echo 'echo "vm-net-up: stand-in"' > "$P/scripts/vm-net-up.sh"
 for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
-    -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
+    -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" \
+    -e "s|/run/xnu-kthread-affinity|$R/run/xnu-kthread-affinity|g" -e "s|/etc/|$R/etc/|g" \
     -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" \
     -e "s|/sys/class/drm|$R/sys/class/drm|g" \
     "$REPO/scripts/$s" > "$P/scripts/$s"
@@ -36,6 +37,7 @@ stub nproc <<'EOF'
 echo 4
 EOF
 stub lscpu < /dev/null
+stub taskset < /dev/null
 stub sync < /dev/null
 stub systemctl < /dev/null
 stub systemd-run < /dev/null
@@ -182,6 +184,28 @@ check 'SPARSE_MEM=1 starts cleanly and passes sparse_mem=1 plus overrides to xnu
 check '... and skips drop_caches and compact_memory' \
   [ ! -e "$R/proc/sys/vm/drop_caches" -a ! -e "$R/proc/sys/vm/compact_memory" ]
 boot stop
+host
+printf 'MemTotal:       64387408 kB\n' > "$R/meminfo-64g"
+SPARSE_MEM=1 MEMINFO_FILE="$R/meminfo-64g" boot; s=$?
+check 'SPARSE_MEM=1 auto-sets mem_reserve_mb=10240 on >=48 GiB hosts when MEM_RESERVE_MB is unset' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*sparse_mem=1 mem_reserve_mb=10240' "$T/calls")" = 1 ]
+boot stop
+host
+mkdir -p "$R/proc/101" "$R/proc/102" "$R/proc/103" "$R/proc/104" "$R/proc/105" "$R/proc/201" "$R/proc/202"
+printf 'irq/230-nvme0q4\n' > "$R/proc/101/comm"; printf 'Name:\tirq/230-nvme0q4\nCpus_allowed_list:\t0-11\n' > "$R/proc/101/status"
+printf 'jbd2/dm-0-8\n' > "$R/proc/102/comm"; printf 'Name:\tjbd2/dm-0-8\nCpus_allowed_list:\t0-11\n' > "$R/proc/102/status"
+printf 'kswapd0\n' > "$R/proc/103/comm"; printf 'Name:\tkswapd0\nCpus_allowed_list:\t0-11\n' > "$R/proc/103/status"
+printf 'kcompactd0\n' > "$R/proc/104/comm"; printf 'Name:\tkcompactd0\nCpus_allowed_list:\t0-11\n' > "$R/proc/104/status"
+printf 'nvgpu_channel_poll_ga10b\n' > "$R/proc/105/comm"; printf 'Name:\tnvgpu_channel_poll_ga10b\nCpus_allowed_list:\t0-11\n' > "$R/proc/105/status"
+printf 'bash\n' > "$R/proc/201/comm"; printf 'Name:\tbash\nVmSize:\t1024 kB\nCpus_allowed_list:\t0-11\n' > "$R/proc/201/status"
+printf 'kworker/3:0\n' > "$R/proc/202/comm"; printf 'Name:\tkworker/3:0\nCpus_allowed_list:\t3\n' > "$R/proc/202/status"
+PROC_ROOT="$R/proc" boot; s=$?
+check 'isolate_kthreads pins NVMe/FS/MM/GPU kernel threads to HOSTCPUS and skips user/per-CPU threads' \
+  eval '[ $s = 0 ] && called "^taskset -pc 1,2,3 101$" && called "^taskset -pc 1,2,3 102$" && called "^taskset -pc 1,2,3 103$" && called "^taskset -pc 1,2,3 104$" && called "^taskset -pc 1,2,3 105$" && not called "^taskset -pc .* 201$" && not called "^taskset -pc .* 202$" && [ -s "$R/run/xnu-kthread-affinity" ]'
+PROC_ROOT="$R/proc" boot stop; s=$?
+check 'stop restores original kthread affinities and cleans up kthread affinity file' \
+  eval '[ $s = 0 ] && called "^taskset -pc 0-11 101$" && called "^taskset -pc 0-11 105$" && [ ! -e "$R/run/xnu-kthread-affinity" ]'
+stub taskset < /dev/null
 host
 boot; s=$?
 check 'default SPARSE_MEM=0 omits sparse_mem=1 and runs drop_caches/compact_memory' \
