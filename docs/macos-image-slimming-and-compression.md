@@ -122,22 +122,26 @@
 1. **带 GPU 桌面启动验证**（`mac-restored.img`，`GPU=auto NET=auto CPUS=9 RAM_MB=57344 SPARSE_MEM=1`）：
    - 4 秒内网络连通（`192.168.77.2`），`xnudrmd: active`，`/dev/xnu-fb` 创建正常，`dmesg` 记录 `XnuDisplay: AppleParavirtGPU ... 1280x800 at 120 Hz` 与 `XnuDisplay: display on`。
    - Guest 进程 `loginwindow`、`WindowServer` 正常运行，`Terminal.app`、`System Settings.app`、`Preview.app`、`Safari.app`、`XnuCpuMetal.bundle` 均完整存在，无 `CS_KILLED` 或 panic。
-2. **正式部署落盘状态**（`gpu:/home/nvidia/projects/xnulinux-orin-r39.2.1/guest-inputs/`）：
+2. **统一制品存放与精简现场部署**（遵循仅保留单一本地归档源 + 按需下发原则）：
+   - **唯一本地研发机归档目录**（`/home/xxnuo/projects/xnulinux-resources/`）：
 
-| 文件 | 大小 / 稀疏 | SHA-256 | 用途 |
+| 文件 | 大小 | SHA-256 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `mac-slim.img.zst` | `9,803,193,407 B`（`9.2G`） | `f1b47c5dd4ad58a81d544a5010c2d71868b7af80aa3c5feeffb68781336bf32b` | 最终归档分发包（`zstd --ultra -22 --long=27`） |
-| `mac.img` | `47G` 逻辑 / `15G` 稀疏 | `2a3b4874ccb1cc26f2603170c59563d9e4af8f154921e9c5c0177cbdd23c35b0` | 解压校验通过的新母盘只读副本 |
-| `mac-work.img` | `47G` 逻辑 / `14G` 稀疏 | —（运行中工作副本） | 已激活投入日常桌面使用 |
-| `mac.orig.img` / `mac-work.orig.img` | `29G` / `38G` 稀疏 | `bb505fae...`（原版）/ — | 原版备份留档 |
-| `SHA256SUMS` / `SHA256SUMS.orig` | `317 B` / `234 B` | — | 新/旧校验清单 |
+| `mac-slim.img.zst` | `9,803,193,407 B`（`9.2G`） | `f1b47c5dd4ad58a81d544a5010c2d71868b7af80aa3c5feeffb68781336bf32b` | 新版裁剪分发包（`zstd --ultra -22 --long=27`；解压后 `mac.img` SHA-256 为 `2a3b4874ccb1cc26f2603170c59563d9e4af8f154921e9c5c0177cbdd23c35b0`） |
+| `mac.conf` | `107 B` | `bcb4c08ab6349407f49da52fd7fb81be844ffc1895091a36a072df3f033b2c8e` | 引导 UUID 配置 |
+| `trustcache-mac.bin` | `434K` | `4541afe40d0dfce3aefd77517e9f37d90d431a8040a6d98db7ab5c5655c71f8b` | Preboot 静态 TrustCache |
+| `SHA256SUMS` | `335 B` | — | 以上三项校验清单（另附解压后 `mac.img` 预期校验值注释） |
+| `manual-transfer/` | — | `bb505fae...`（原版 `mac.img`） | 原始未裁剪母盘完整备份（未改动） |
 
-3. **标准解压还原命令（部署脚本可直接复用）**：
+   - **X3 Orin 目标机运行目录**（`gpu:/home/nvidia/projects/xnulinux-orin-r39.2.1/guest-inputs/`，总占用 **`15G`**）：已清理所有冗余备份与中间归档，仅保留运行中的精简版 `mac-work.img`（`14G` 稀疏）、`mac.conf`、`trustcache-mac.bin`、`kernelcache.release.vma2` 与 `SHA256SUMS`。
+
+3. **标准下发与稀疏解压命令（部署到 `gpu` / `thor1-2` 时直接复用）**：
 
 ```bash
-zstd -d -c mac-slim.img.zst | dd of=mac.img bs=4M conv=sparse status=none
-sha256sum -c SHA256SUMS --ignore-missing
-cp --sparse=always mac.img mac-work.img
+scp /home/xxnuo/projects/xnulinux-resources/{mac-slim.img.zst,mac.conf,trustcache-mac.bin} <target>:~/.../guest-inputs/
+zstd -d -c mac-slim.img.zst | dd of=mac-work.img bs=4M conv=sparse status=none
+# 可选校验解压结果：sha256sum mac-work.img -> 2a3b4874ccb1cc26f2603170c59563d9e4af8f154921e9c5c0177cbdd23c35b0
+rm -f mac-slim.img.zst
 ```
 
 4. **线上桌面栈切换复测**：已使用新版 `mac-work.img` 重新拉起 `xnu-stack.sh start`，实测 `fki: loaded`、`xnu: loaded`、`xnudrmd: active`、`xnu-display: active`（DP-1 `1920x1080`）、`xnu-selkies: active`（`https://192.168.1.107:8080/`），客体 `df -h /` 为 `8.1Gi` 已用 / `27Gi` 可用（`Preboot 2.6Gi`，`Data 2.9Gi`），`WindowServer` / `loginwindow` 与 `192.168.77.2` 网络通信正常。
