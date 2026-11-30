@@ -19,7 +19,9 @@
       "IONameMatch": "xnulinux,gpu",
       "IOMatchCategory": "IOAccelerator",
       "MetalPluginName": "XnuCpuMetal",
-      "MetalPluginClassName": "XnuCpuMetalDevice"
+      "MetalPluginClassName": "XnuCpuMetalDevice",
+      "IOGLBundleName": "AppleMetalOpenGLRenderer",
+      "IOGLESBundleName": "AppleMetalGLRenderer"
     }
   },
   "vtable": {

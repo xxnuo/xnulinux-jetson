@@ -26,6 +26,8 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	if (!IOService::start(provider)) return false;
 	setProperty("MetalPluginName", "XnuCpuMetal");
 	setProperty("MetalPluginClassName", "XnuCpuMetalDevice");
+	setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
 	// No "Removable" / "SafeEjectRequested": Metal (-[MTLIOAccelService initWithAcceleratorPort:deviceClass:]) skips
 	// a service on which either is present at all, whatever the value.
 	{
