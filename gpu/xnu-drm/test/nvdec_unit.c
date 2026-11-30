@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Unit test for xnudrmd_nvdec: decodes generated H.264 and HEVC Annex-B streams via nvv4l2decoder. */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <gst/gst.h>
+#include <gst/app/gstappsink.h>
+
+#include "xnudrmd.h"
+#include "xnudrm_nvdec_proto.h"
+
+int verbose = 1;
+int xnudrmd_pin(void *va, size_t len) { (void)va; (void)len; return 0; }
+void xnudrmd_unpin(void *va) { (void)va; }
+int xnudrmd_ranges(void *va, size_t len, struct xnudrm_range *rg, uint32_t max_bytes, int pinned, uint32_t *nr)
+{
+	(void)va; (void)len; (void)pinned;
+	if (max_bytes < sizeof(*rg)) return -EMSGSIZE;
+	rg[0].pa = 0x1000;
+	rg[0].len = len;
+	*nr = 1;
+	return 0;
+}
+
+static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
+{
+	GError *err = NULL;
+	char desc[512];
+	snprintf(desc, sizeof(desc),
+	    "videotestsrc num-buffers=8 is-live=false pattern=smpte ! "
+	    "video/x-raw,width=640,height=360,framerate=30/1,format=NV12 ! %s ! "
+	    "appsink name=esink sync=false", enc_pipe);
+	GstElement *ep = gst_parse_launch(desc, &err);
+	assert(ep && !err);
+	GstElement *esink = gst_bin_get_by_name(GST_BIN(ep), "esink");
+	assert(esink);
+	assert(gst_element_set_state(ep, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE);
+
+	struct xnudrm_nvdec_create cr = {
+		.codec_fourcc = fourcc,
+		.width = 640,
+		.height = 360,
+	};
+	int rc = xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_CREATE, (uint8_t *)&cr, sizeof(cr));
+	assert(rc == 0 && cr.session_id > 0 && cr.shm_size == XNUDRM_NVDEC_SHM_SIZE);
+
+	size_t shm_sz = 0;
+	uint8_t *shm = xnudrmd_nvdec_session_shm_for_test(cr.session_id, &shm_sz);
+	assert(shm && shm_sz == XNUDRM_NVDEC_SHM_SIZE);
+
+	uint64_t next_fid = 1;
+	int out_frames = 0;
+	int nonzero_luma = 0;
+
+	for (;;) {
+		GstSample *samp = gst_app_sink_try_pull_sample(GST_APP_SINK(esink), 2 * GST_SECOND);
+		if (!samp) {
+			if (gst_app_sink_is_eos(GST_APP_SINK(esink)))
+				break;
+			continue;
+		}
+		GstBuffer *buf = gst_sample_get_buffer(samp);
+		GstMapInfo mi;
+		assert(gst_buffer_map(buf, &mi, GST_MAP_READ));
+		assert(mi.size <= XNUDRM_NVDEC_BITSTREAM_CAP);
+		memcpy(shm + XNUDRM_NVDEC_BITSTREAM_OFF, mi.data, mi.size);
+
+		struct xnudrm_nvdec_decode d = {
+			.session_id = cr.session_id,
+			.frame_id = next_fid,
+			.pts_ns = next_fid * 33333333ULL,
+			.bitstream_off = XNUDRM_NVDEC_BITSTREAM_OFF,
+			.bitstream_len = (uint32_t)mi.size,
+		};
+		gst_buffer_unmap(buf, &mi);
+		gst_sample_unref(samp);
+
+		rc = xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_DECODE, (uint8_t *)&d, sizeof(d));
+		assert(rc == 0);
+		while (d.has_frame) {
+			assert(d.width == 640 && d.height == 360);
+			assert(d.out_frame_id >= 1 && d.out_frame_id <= next_fid);
+			const uint8_t *y = shm + d.y_off;
+			uint8_t ymax = 0;
+			for (uint32_t i = 0; i < d.height; i += 4)
+				for (uint32_t j = 0; j < d.width; j += 16)
+					if (y[i * d.y_stride + j] > ymax) ymax = y[i * d.y_stride + j];
+			if (ymax > 30) nonzero_luma = 1;
+			out_frames++;
+			if (!d.more_frames) break;
+			struct xnudrm_nvdec_decode p = { .session_id = cr.session_id };
+			assert(xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_PULL, (uint8_t *)&p, sizeof(p)) == 0);
+			d = p;
+		}
+		next_fid++;
+	}
+
+	struct xnudrm_nvdec_decode fl = { .session_id = cr.session_id };
+	assert(xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_FLUSH, (uint8_t *)&fl, sizeof(fl)) == 0);
+	for (int iter = 0; iter < 50 && (fl.has_frame || fl.more_frames); iter++) {
+		if (fl.has_frame) {
+			assert(fl.width == 640 && fl.height == 360);
+			const uint8_t *y = shm + fl.y_off;
+			uint8_t ymax = 0;
+			for (uint32_t i = 0; i < fl.height; i += 4)
+				for (uint32_t j = 0; j < fl.width; j += 16)
+					if (y[i * fl.y_stride + j] > ymax) ymax = y[i * fl.y_stride + j];
+			if (ymax > 30) nonzero_luma = 1;
+			out_frames++;
+		}
+		if (!fl.more_frames) break;
+		memset(&fl, 0, sizeof(fl));
+		fl.session_id = cr.session_id;
+		assert(xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_PULL, (uint8_t *)&fl, sizeof(fl)) == 0);
+	}
+
+	struct xnudrm_nvdec_destroy ds = { .session_id = cr.session_id };
+	assert(xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_DESTROY, (uint8_t *)&ds, sizeof(ds)) == 0);
+
+	gst_element_set_state(ep, GST_STATE_NULL);
+	gst_object_unref(esink);
+	gst_object_unref(ep);
+
+	printf("nvdec_unit %s: in=%llu out=%d nonzero_luma=%d\n",
+	    name, (unsigned long long)(next_fid - 1), out_frames, nonzero_luma);
+	assert(out_frames >= 6 && nonzero_luma == 1);
+}
+
+int main(void)
+{
+	gst_init(NULL, NULL);
+
+	struct xnudrm_nvdec_caps caps = {0};
+	assert(xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_CAPS, (uint8_t *)&caps, sizeof(caps)) == 0);
+	printf("nvdec_unit caps=0x%x\n", caps.codecs);
+	assert(caps.codecs & XNUDRM_NVDEC_CAP_H264);
+
+	if (gst_element_factory_find("nvv4l2h264enc")) {
+		test_codec("h264", XNUDRM_NVDEC_CODEC_H264,
+		    "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h264enc ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au");
+	} else {
+		test_codec("h264", XNUDRM_NVDEC_CODEC_H264,
+		    "videoconvert ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au");
+	}
+	if (caps.codecs & XNUDRM_NVDEC_CAP_HEVC) {
+		if (gst_element_factory_find("nvv4l2h265enc")) {
+			test_codec("hevc", XNUDRM_NVDEC_CODEC_HEVC,
+			    "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h265enc ! h265parse ! video/x-h265,stream-format=byte-stream,alignment=au");
+		}
+	}
+	printf("NVDEC_UNIT_PASS\n");
+	return 0;
+}

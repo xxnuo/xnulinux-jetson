@@ -24,6 +24,7 @@
 #include <drm/drm.h>
 #include <drm/virtgpu_drm.h>
 #include "xnudrm_proto.h"
+#include "xnudrm_nvdec_proto.h"
 #include "xnudrmd.h"
 
 struct xnu_hostcall_xlate { uint64_t va, len, out, max; };
@@ -360,6 +361,28 @@ static void serve_msg(const uint8_t *in, size_t inlen, uint8_t *out, size_t out_
 	}
 	*rh = req_hdr;
 	rh->payload_len = 0;
+#ifdef XNUDRM_NVDEC
+	if (req_hdr.op == XNUDRM_IOCTL && xnudrmd_nvdec_is_ioctl((uint32_t)req_hdr.arg0)) {
+		if (rpayload != payload && req_hdr.payload_len)
+			memcpy(rpayload, payload, req_hdr.payload_len);
+		st = xnudrmd_nvdec_ioctl(req_hdr.client, (uint32_t)req_hdr.arg0, rpayload, req_hdr.payload_len);
+		rlen = req_hdr.payload_len;
+		goto out;
+	}
+	if (req_hdr.op == XNUDRM_MAP && req_hdr.arg0 >= XNUDRM_NVDEC_HANDLE_BASE) {
+		uint64_t map_id = 0;
+		st = xnudrmd_nvdec_map(req_hdr.client, req_hdr.arg0, req_hdr.arg1, rpayload, rcap, &rlen, &map_id);
+		if (st == 0)
+			rh->arg0 = map_id;
+		goto out;
+	}
+	if (req_hdr.op == XNUDRM_UNMAP && req_hdr.arg0 >= XNUDRM_NVDEC_HANDLE_BASE) {
+		st = xnudrmd_nvdec_unmap(req_hdr.client, req_hdr.arg0);
+		goto out;
+	}
+	if (req_hdr.op == XNUDRM_CLOSE && req_hdr.client)
+		xnudrmd_nvdec_drop_client(req_hdr.client);
+#endif
 #ifdef XNUDRM_VIRGL
 	if (virgl) {
 		vg_serve(&req_hdr, payload, rh, rpayload, rcap, &rlen);
@@ -450,7 +473,7 @@ static void serve_msg(const uint8_t *in, size_t inlen, uint8_t *out, size_t out_
 		st = -ENOSYS;
 	}
 	rh->status = st;
-#ifdef XNUDRM_VIRGL
+#if defined(XNUDRM_VIRGL) || defined(XNUDRM_NVDEC)
 out:
 #endif
 	rlen = (st == 0 || req_hdr.op == XNUDRM_IOCTL) ? rlen : 0;
