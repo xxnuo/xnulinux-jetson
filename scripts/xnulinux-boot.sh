@@ -134,6 +134,94 @@ KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/tru
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
 [ -n "${FB_HZ:-}" ] && BOOTARGS="$BOOTARGS droidvm-display-hz=$FB_HZ"
 [ -n "${FB_HIDPI:-}" ] && BOOTARGS="$BOOTARGS xnu-hidpi=$FB_HIDPI"
+DRM_SYSFS_DIR=${DRM_SYSFS_DIR:-/sys/class/drm}
+apply_detected_fb_mode() {
+  local w=$1 h=$2 src=$3
+  if [ "$w" -ge 640 ] && [ "$w" -le 3840 ] && [ "$h" -ge 480 ] && [ "$h" -le 2160 ] 2>/dev/null; then
+    if [ "$w" -ge 2560 ] && [ "$h" -ge 1600 ]; then
+      w=$((w / 2))
+      h=$((h / 2))
+    fi
+    FB_WIDTH=$w
+    FB_HEIGHT=$h
+    echo "display: auto-detected ${FB_WIDTH}x${FB_HEIGHT} from ${src}"
+    return 0
+  fi
+  return 1
+}
+query_xrandr_modes() {
+  local out d xauth
+  out=$(DISPLAY=${DISPLAY:-:0} xrandr --query 2>/dev/null || true)
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  for d in :0 :1; do
+    for xauth in /run/user/*/gdm/Xauthority /home/*/.Xauthority; do
+      [ -r "$xauth" ] || continue
+      out=$(DISPLAY="$d" XAUTHORITY="$xauth" xrandr --query 2>/dev/null || true)
+      if [ -n "$out" ]; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+    done
+  done
+  if command -v sudo >/dev/null 2>&1; then
+    out=$(sudo sh -c 'for d in :0 :1; do for x in /run/user/*/gdm/Xauthority /home/*/.Xauthority; do [ -r "$x" ] || continue; DISPLAY="$d" XAUTHORITY="$x" xrandr --query 2>/dev/null && exit 0; done; done; exit 1' 2>/dev/null || true)
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  return 1
+}
+detect_fb_mode() {
+  if [ -z "${FB_WIDTH+x}" ] && [ -z "${FB_HEIGHT+x}" ]; then
+    :
+  elif [ "${FB_WIDTH:-}" = auto ] || [ "${FB_HEIGHT:-}" = auto ]; then
+    [ "${FB_WIDTH:-}" = auto ] && unset FB_WIDTH
+    [ "${FB_HEIGHT:-}" = auto ] && unset FB_HEIGHT
+    [ -z "${FB_WIDTH+x}" ] && [ -z "${FB_HEIGHT+x}" ] || return 0
+  else
+    return 0
+  fi
+  local st modes mode
+  for st in "$DRM_SYSFS_DIR"/card*-*/status; do
+    [ -r "$st" ] || continue
+    [ "$(tr -d '\n\r ' < "$st" 2>/dev/null || true)" = connected ] || continue
+    modes="${st%status}modes"
+    [ -r "$modes" ] || continue
+    mode=$(head -n 1 "$modes" 2>/dev/null | tr -d '\r ' || true)
+    if [[ "$mode" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+      if apply_detected_fb_mode "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "connected DRM output"; then
+        return 0
+      fi
+    fi
+  done
+  if command -v xrandr >/dev/null 2>&1; then
+    local xr line in_conn=0 pref_w="" pref_h=""
+    xr=$(query_xrandr_modes || true)
+    while IFS= read -r line; do
+      if [[ "$line" =~ [[:space:]]connected[[:space:]]+(primary[[:space:]]+)?([0-9]+)x([0-9]+)\+ ]]; then
+        if apply_detected_fb_mode "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "xrandr"; then
+          return 0
+        fi
+      fi
+      if [[ "$line" =~ ^[^[:space:]].*[[:space:]]connected([[:space:]]|$) ]]; then
+        in_conn=1
+      elif [[ "$line" =~ ^[^[:space:]] ]]; then
+        in_conn=0
+      elif [ "$in_conn" = 1 ] && [ -z "$pref_w" ] && [[ "$line" =~ ^[[:space:]]+([0-9]+)x([0-9]+).*(\*|\+) ]]; then
+        pref_w=${BASH_REMATCH[1]}
+        pref_h=${BASH_REMATCH[2]}
+      fi
+    done <<< "$xr"
+    if [ -n "$pref_w" ] && [ -n "$pref_h" ]; then
+      apply_detected_fb_mode "$pref_w" "$pref_h" "xrandr" || true
+    fi
+  fi
+}
+detect_fb_mode
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 

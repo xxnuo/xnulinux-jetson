@@ -112,15 +112,40 @@ drm_state() {
 }
 
 viewer_pid=""
+udev_pid=""
+sleep_pid=""
 stop_req=0
+hotplug_req=0
 cleanup() {
 	stop_req=1
+	if [ -n "$sleep_pid" ] && kill -0 "$sleep_pid" 2>/dev/null; then
+		kill "$sleep_pid" 2>/dev/null || true
+	fi
+	if [ -n "$udev_pid" ]; then
+		pkill -TERM -P "$udev_pid" 2>/dev/null || true
+		kill "$udev_pid" 2>/dev/null || true
+		wait "$udev_pid" 2>/dev/null || true
+		udev_pid=""
+	fi
 	if [ -n "$viewer_pid" ] && kill -0 "$viewer_pid" 2>/dev/null; then
 		kill "$viewer_pid" 2>/dev/null || true
 		wait "$viewer_pid" 2>/dev/null || true
 	fi
 }
 trap cleanup TERM INT EXIT
+trap 'hotplug_req=1' USR1
+
+if command -v udevadm >/dev/null 2>&1; then
+	parent_pid=$$
+	(
+		udevadm monitor --udev --subsystem-match=drm 2>/dev/null | while IFS= read -r line; do
+			case "$line" in
+			*change*) kill -USR1 "$parent_pid" 2>/dev/null || exit 0 ;;
+			esac
+		done
+	) &
+	udev_pid=$!
+fi
 
 last_state="$(drm_state)"
 while [ "$stop_req" -eq 0 ]; do
@@ -136,16 +161,27 @@ while [ "$stop_req" -eq 0 ]; do
 	viewer_pid=$!
 
 	while [ "$stop_req" -eq 0 ] && kill -0 "$viewer_pid" 2>/dev/null; do
-		sleep 2
-		cur_state="$(drm_state)"
-		if [ "$cur_state" != "$last_state" ]; then
-			last_state="$cur_state"
-			xrandr --auto 2>/dev/null || true
-			if ! xrandr --query 2>/dev/null | grep -q ' connected'; then
-				xrandr --fb "${HEADLESS_WIDTH}x${HEADLESS_HEIGHT}" 2>/dev/null || true
+		if [ -n "$udev_pid" ]; then
+			wait "$viewer_pid" 2>/dev/null || true
+		else
+			sleep 30 &
+			sleep_pid=$!
+			wait "$sleep_pid" 2>/dev/null || true
+			sleep_pid=""
+			hotplug_req=1
+		fi
+		if [ "$stop_req" -eq 0 ] && [ "$hotplug_req" -eq 1 ]; then
+			hotplug_req=0
+			cur_state="$(drm_state)"
+			if [ "$cur_state" != "$last_state" ]; then
+				last_state="$cur_state"
+				xrandr --auto 2>/dev/null || true
+				if ! xrandr --query 2>/dev/null | grep -q ' connected'; then
+					xrandr --fb "${HEADLESS_WIDTH}x${HEADLESS_HEIGHT}" 2>/dev/null || true
+				fi
+				kill "$viewer_pid" 2>/dev/null || true
+				break
 			fi
-			kill "$viewer_pid" 2>/dev/null || true
-			break
 		fi
 	done
 
