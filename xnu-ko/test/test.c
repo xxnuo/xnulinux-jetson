@@ -113,8 +113,38 @@ int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms) {}
 void fki_thread_wake(void *thread) {}
-void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
-void *fki_file_open_direct(const char *path, int writable, fki_u64 *size) { return 0; }
+static int host_file_track;
+static int host_dio_open;
+static int host_rw_echo;
+static const char *host_fail_open_path;
+static fki_u64 host_open_size = 1 << 20;
+static int host_file_open_calls;
+static int host_file_close_calls;
+struct mock_file { int writable; int is_dio; };
+void *fki_file_open(const char *path, int writable, fki_u64 *size)
+{
+	if (host_fail_open_path && path && !strcmp(path, host_fail_open_path))
+		return 0;
+	if (size) *size = host_open_size;
+	if (!host_files) return 0;
+	host_file_open_calls++;
+	if (!host_file_track) return &host_files;
+	struct mock_file *mf = calloc(1, sizeof(*mf));
+	if (mf) { mf->writable = writable; mf->is_dio = 0; }
+	return mf;
+}
+void *fki_file_open_direct(const char *path, int writable, fki_u64 *size)
+{
+	if (!host_dio_open || !host_files) return 0;
+	if (host_fail_open_path && path && !strcmp(path, host_fail_open_path))
+		return 0;
+	if (size) *size = host_open_size;
+	host_file_open_calls++;
+	if (!host_file_track) return &host_files;
+	struct mock_file *mf = calloc(1, sizeof(*mf));
+	if (mf) { mf->writable = writable; mf->is_dio = 1; }
+	return mf;
+}
 static int host_has_data;
 static int host_rw_calls;
 static int host_discard_calls;
@@ -124,29 +154,53 @@ static int host_sync_calls;
 static int host_fsync_calls;
 static int host_sg_direct_calls;
 static void *host_sg_first_page;
-long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { host_rw_calls++; return -9; }
+long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
+{
+	(void)buf; (void)off;
+	host_rw_calls++;
+	if (host_file_track && file) {
+		struct mock_file *mf = file;
+		if (write && !mf->writable) return -9;
+	}
+	return host_rw_echo ? (long)len : -9;
+}
 long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
 			      void * const *linux_pages, unsigned int nr_pages,
 			      unsigned long len, fki_u64 off)
 {
+	(void)dio_file; (void)xnu_buf; (void)off;
+	if (host_file_track && file) {
+		struct mock_file *mf = file;
+		if (write && !mf->writable) return -9;
+	}
 	host_sg_direct_calls++;
 	host_sg_first_page = nr_pages ? linux_pages[0] : 0;
 	return host_sg_first_page ? (long)len : -9;
 }
 int fki_file_discard(void *file, fki_u64 off, unsigned long len)
 {
+	if (host_file_track && file) {
+		struct mock_file *mf = file;
+		if (!mf->writable) return -9;
+	}
 	host_discard_calls++;
 	host_discard_off = off;
 	host_discard_len = len;
 	return 0;
 }
-long fki_file_sync(void *file) { host_sync_calls++; return 0; }
-long fki_file_fsync(void *file) { host_fsync_calls++; return 0; }
-int fki_file_has_data(void *file, fki_u64 off) { return host_has_data; }
+long fki_file_sync(void *file) { (void)file; host_sync_calls++; return 0; }
+long fki_file_fsync(void *file) { (void)file; host_fsync_calls++; return 0; }
+int fki_file_has_data(void *file, fki_u64 off) { (void)file; (void)off; return host_has_data; }
 int fki_cpu_map(unsigned long va, fki_u64 pa) { return -95; }
 void fki_cpu_unmap(unsigned long va) {}
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
-void fki_file_close(void *file) {}
+void fki_file_close(void *file)
+{
+	if (!file) return;
+	host_file_close_calls++;
+	if (host_file_track && file != &host_files)
+		free(file);
+}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
 long fki_net_recv_batch(void *buf, unsigned long len) { return 0; }
@@ -1337,15 +1391,20 @@ static int c_quiet_and_fastpaths(void)
 	if (xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&bq, 0) != 0) return 2;
 	if (bq.result != 0 || host_rw_calls != 0) return 3;
 
-	/* DISK_DISCARD honors disk_discard_min_kb and forwards large extents to fki_file_discard */
+	/* DISK_DISCARD honors disk_discard_min_kb (default 4 KiB) and updates discard telemetry */
 	dk_file = &host_files; dk_size = 1ULL << 30;
-	host_discard_calls = 0;
-	struct linux64_rw_req dq_small = { .off = 4096, .len = 4096, .result = -1 };
+	host_discard_calls = 0; disk_discard_hits = 0; disk_discard_bytes = 0;
+	if (disk_discard_min_kb != 4) return 4;
+	struct linux64_rw_req dq_small = { .off = 4096, .len = 2048, .result = -1 };
 	if (xnu_hook_body(LINUX64_CALL_DISK_DISCARD, (unsigned long)&dq_small, 0) != 0) return 4;
-	if (dq_small.result != 0 || host_discard_calls != 0) return 5;
+	if (dq_small.result != 0 || host_discard_calls != 0 || disk_discard_hits != 0 || disk_discard_bytes != 0) return 5;
+	struct linux64_rw_req dq_4k = { .off = 8192, .len = 4096, .result = -1 };
+	if (xnu_hook_body(LINUX64_CALL_DISK_DISCARD, (unsigned long)&dq_4k, 0) != 0) return 5;
+	if (dq_4k.result != 0 || host_discard_calls != 1 || disk_discard_hits != 1 || disk_discard_bytes != 4096) return 5;
 	struct linux64_rw_req dq_big = { .off = 65536, .len = 131072, .result = -1 };
 	if (xnu_hook_body(LINUX64_CALL_DISK_DISCARD, (unsigned long)&dq_big, 0) != 0) return 6;
-	if (dq_big.result != 0 || host_discard_calls != 1 || host_discard_off != 65536 || host_discard_len != 131072) return 7;
+	if (dq_big.result != 0 || host_discard_calls != 2 || host_discard_off != 65536 || host_discard_len != 131072 ||
+	    disk_discard_hits != 2 || disk_discard_bytes != 4096 + 131072) return 7;
 
 	/* DISK_RW_SG rejects out-of-range physical address cleanly */
 	struct linux64_sg_ent bad_ent = { .pa = 0xdead0000ULL, .len = 4096 };
@@ -1587,6 +1646,196 @@ static int c_sparse_mode_reject(void)
 	return 0;
 }
 
+static int c_edisk_lifecycle(void)
+{
+	unsigned char io_buf[4096] = { 0 };
+	struct xnu_disk_attach_req areq;
+	struct xnu_disk_list_req lreq;
+	struct linux64_edisk_info info;
+	struct linux64_edisk_rw_req rwq;
+	struct linux64_edisk_sg_req sgq;
+	struct linux64_edisk_sync_req synq;
+	struct linux64_sg_ent sg_ent;
+	u32_t gen1, gen2, gen_ro;
+
+	bad = 0;
+	/* Struct alignment / size contract checks */
+	CK((sizeof(struct xnu_disk_attach_req) % 8) == 0, "attach_req not 8B aligned");
+	CK((sizeof(struct xnu_disk_detach_req) % 8) == 0, "detach_req not 8B aligned");
+	CK((sizeof(struct xnu_disk_slot_stat) % 8) == 0, "slot_stat not 8B aligned");
+	CK((sizeof(struct xnu_disk_list_req) % 8) == 0, "list_req not 8B aligned");
+	CK(sizeof(struct linux64_edisk_info) == 64, "linux64_edisk_info size=%zu", sizeof(struct linux64_edisk_info));
+	CK(sizeof(struct linux64_edisk_rw_req) == 48, "linux64_edisk_rw_req size=%zu", sizeof(struct linux64_edisk_rw_req));
+	CK(sizeof(struct linux64_edisk_sg_req) == 56, "linux64_edisk_sg_req size=%zu", sizeof(struct linux64_edisk_sg_req));
+	CK(sizeof(struct linux64_edisk_sync_req) == 16, "linux64_edisk_sync_req size=%zu", sizeof(struct linux64_edisk_sync_req));
+
+	host_files = 1;
+	host_file_track = 1;
+	host_dio_open = 1;
+	host_rw_echo = 1;
+	host_open_size = 16ULL << 20;
+	host_file_open_calls = 0;
+	host_file_close_calls = 0;
+	host_discard_calls = 0;
+	host_sync_calls = 0;
+	host_fsync_calls = 0;
+	host_sg_direct_calls = 0;
+	disk_dio = 1;
+	disk_discard = 1;
+	disk_discard_min_kb = 4;
+	disk_discard_hits = 0;
+	disk_discard_bytes = 0;
+	disk_sg_hits = 0;
+	disk_sync = 1;
+	disk_sync_hits = 0;
+	mode = 3;
+	el0_mode = 0;
+	img.region.va = io_buf;
+	img.region.pa = 0x100000000ULL;
+	img.region.size = 1ULL << 20;
+
+	/* 1. Attach slot 0 (auto-assigns slot 1) + POLL + LIST */
+	memset(&areq, 0, sizeof(areq));
+	CK(edisk_attach_slot(0, "/var/tmp/ext1.img", "TestSSD", XNU_DISK_F_REMOVABLE | XNU_DISK_F_DIO, &areq) == 0,
+	   "attach slot 1 failed");
+	CK(areq.slot == 1 && areq.gen > 0 && areq.size == (16ULL << 20), "attach out mismatch");
+	CK((areq.flags & (XNU_DISK_F_PRESENT | XNU_DISK_F_REMOVABLE | XNU_DISK_F_DIO)) ==
+	   (XNU_DISK_F_PRESENT | XNU_DISK_F_REMOVABLE | XNU_DISK_F_DIO), "attach flags=%#x", areq.flags);
+	CK(strcmp(areq.label, "TestSSD") == 0, "attach label=%s", areq.label);
+	gen1 = areq.gen;
+
+	memset(&info, 0, sizeof(info));
+	info.slot = 1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 && info.result == 0, "EDISK_POLL failed");
+	CK(info.gen == gen1 && info.size == (16ULL << 20) && info.block_size == 512, "POLL info mismatch");
+	CK((info.flags & (LINUX64_EDISK_PRESENT | LINUX64_EDISK_REMOVABLE | LINUX64_EDISK_READONLY | LINUX64_EDISK_EJECT_REQ)) ==
+	   (LINUX64_EDISK_PRESENT | LINUX64_EDISK_REMOVABLE), "POLL flags=%#x", info.flags);
+	CK(strcmp(info.label, "TestSSD") == 0, "POLL label=%s", info.label);
+
+	/* Invalid slot in POLL */
+	memset(&info, 0, sizeof(info));
+	info.slot = 9;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 && info.result == -22, "POLL bad slot");
+
+	/* 2. EDISK_RW read & write + EDISK_RW_SG + EDISK_DISCARD + EDISK_SYNC + telemetry */
+	memset(&rwq, 0, sizeof(rwq));
+	rwq.slot = 1; rwq.gen = gen1; rwq.write = 0; rwq.off = 512; rwq.len = 1024; rwq.buf = io_buf;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW, (unsigned long)&rwq, 0) == 0 && rwq.result == 1024, "EDISK_RW read");
+	rwq.write = 1; rwq.off = 1024; rwq.len = 2048; rwq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW, (unsigned long)&rwq, 0) == 0 && rwq.result == 2048, "EDISK_RW write");
+
+	sg_ent.pa = 0x100000000ULL;
+	sg_ent.len = 4096;
+	memset(&sgq, 0, sizeof(sgq));
+	sgq.slot = 1; sgq.gen = gen1; sgq.write = 1; sgq.off = 4096; sgq.len = 4096; sgq.ents = &sg_ent; sgq.nents = 1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW_SG, (unsigned long)&sgq, 0) == 0 && sgq.result == 4096, "EDISK_RW_SG write");
+	CK(host_sg_direct_calls == 1 && disk_sg_hits == 1, "EDISK_RW_SG telemetry");
+
+	/* Discard < 4 KiB skipped, >= 4 KiB forwarded */
+	memset(&rwq, 0, sizeof(rwq));
+	rwq.slot = 1; rwq.gen = gen1; rwq.off = 4096; rwq.len = 2048; rwq.result = -1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_DISCARD, (unsigned long)&rwq, 0) == 0 && rwq.result == 0, "EDISK_DISCARD small");
+	CK(host_discard_calls == 0 && disk_discard_hits == 0, "EDISK_DISCARD small forwarded");
+	rwq.len = 8192; rwq.result = -1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_DISCARD, (unsigned long)&rwq, 0) == 0 && rwq.result == 0, "EDISK_DISCARD 8K");
+	CK(host_discard_calls == 1 && disk_discard_hits == 1 && disk_discard_bytes == 8192, "EDISK_DISCARD telemetry");
+
+	memset(&synq, 0, sizeof(synq));
+	synq.slot = 1; synq.gen = gen1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_SYNC, (unsigned long)&synq, 0) == 0 && synq.result == 0, "EDISK_SYNC");
+	CK(host_sync_calls == 1 && disk_sync_hits == 1, "EDISK_SYNC telemetry");
+
+	memset(&lreq, 0, sizeof(lreq));
+	edisk_list_slots(&lreq);
+	CK(lreq.count == XNU_DISK_MAX_SLOTS, "list count=%u", lreq.count);
+	CK(lreq.slots[0].slot == 1 && lreq.slots[0].rw_bytes == (1024 + 2048 + 4096),
+	   "slot 1 rw_bytes=%llu", (unsigned long long)lreq.slots[0].rw_bytes);
+	CK(lreq.slots[0].sg_hits == 1 && lreq.slots[0].discard_hits == 1 &&
+	   lreq.slots[0].discard_bytes == 8192 && lreq.slots[0].sync_hits == 1, "slot 1 stats mismatch");
+
+	/* 3. Readonly slot rejects writes & discard with -30 (-EROFS), allows read */
+	memset(&areq, 0, sizeof(areq));
+	CK(edisk_attach_slot(2, "/var/tmp/ro.img", 0, XNU_DISK_F_READONLY, &areq) == 0, "attach ro slot 2 failed");
+	CK(areq.slot == 2 && (areq.flags & XNU_DISK_F_READONLY) != 0 && strcmp(areq.label, "ro.img") == 0, "ro slot meta");
+	gen_ro = areq.gen;
+
+	memset(&info, 0, sizeof(info));
+	info.slot = 2;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 &&
+	   (info.flags & LINUX64_EDISK_READONLY) != 0, "POLL readonly flag");
+
+	rwq.slot = 2; rwq.gen = gen_ro; rwq.write = 0; rwq.off = 0; rwq.len = 512; rwq.buf = io_buf; rwq.result = -1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW, (unsigned long)&rwq, 0) == 0 && rwq.result == 512, "ro read failed");
+	rwq.write = 1; rwq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW, (unsigned long)&rwq, 0) == 0 && rwq.result == -30, "ro write=%lld", rwq.result);
+	sgq.slot = 2; sgq.gen = gen_ro; sgq.write = 1; sgq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW_SG, (unsigned long)&sgq, 0) == 0 && sgq.result == -30, "ro sg write=%lld", sgq.result);
+	rwq.write = 0; rwq.off = 0; rwq.len = 4096; rwq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_DISCARD, (unsigned long)&rwq, 0) == 0 && rwq.result == -30, "ro discard=%lld", rwq.result);
+
+	/* 4. Stale gen returns -6 (-ENXIO) */
+	rwq.slot = 1; rwq.gen = gen1 + 99; rwq.write = 0; rwq.len = 512; rwq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW, (unsigned long)&rwq, 0) == 0 && rwq.result == -6, "stale RW");
+	sgq.slot = 1; sgq.gen = gen1 + 99; sgq.write = 0; sgq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW_SG, (unsigned long)&sgq, 0) == 0 && sgq.result == -6, "stale RW_SG");
+	rwq.slot = 1; rwq.gen = gen1 + 99; rwq.len = 4096; rwq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_DISCARD, (unsigned long)&rwq, 0) == 0 && rwq.result == -6, "stale DISCARD");
+	synq.slot = 1; synq.gen = gen1 + 99; synq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_SYNC, (unsigned long)&synq, 0) == 0 && synq.result == -6, "stale SYNC");
+	synq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_EJECTED, (unsigned long)&synq, 0) == 0 && synq.result == -6, "stale EJECTED");
+
+	/* 5. Graceful EJECT_REQ -> POLL sees EJECT_REQ -> new I/O gets -6 -> EJECTED -> detach finishes */
+	CK(edisk_detach_slot(1, 0, 0) == -16, "graceful detach before guest ack must return -16");
+	memset(&info, 0, sizeof(info));
+	info.slot = 1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 &&
+	   (info.flags & (LINUX64_EDISK_PRESENT | LINUX64_EDISK_EJECT_REQ)) ==
+	   (LINUX64_EDISK_PRESENT | LINUX64_EDISK_EJECT_REQ), "POLL EJECT_REQ");
+	rwq.slot = 1; rwq.gen = gen1; rwq.write = 0; rwq.len = 512; rwq.result = 0;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_RW, (unsigned long)&rwq, 0) == 0 && rwq.result == -6, "RW during EJECT_REQ");
+
+	synq.slot = 1; synq.gen = gen1; synq.result = -1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_EJECTED, (unsigned long)&synq, 0) == 0 && synq.result == 0, "EDISK_EJECTED");
+	CK(edisk_detach_slot(1, 0, 0) == 0, "graceful detach after EJECTED");
+
+	/* 6. Re-attach increments gen, force detach clears immediately */
+	memset(&areq, 0, sizeof(areq));
+	CK(edisk_attach_slot(1, "/var/tmp/ext1b.img", 0, 0, &areq) == 0, "re-attach slot 1");
+	gen2 = areq.gen;
+	CK(gen2 > gen1, "monotonic gen failed (%u <= %u)", gen2, gen1);
+	CK(edisk_detach_slot(1, 1, 0) == 0, "force detach slot 1");
+	memset(&info, 0, sizeof(info));
+	info.slot = 1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 &&
+	   (info.flags & LINUX64_EDISK_PRESENT) == 0, "POLL after force detach");
+
+	/* Cleanup slot 2 via xnu_cleanup() */
+	img.region.va = 0;
+	xnu_cleanup();
+	CK(host_file_open_calls == host_file_close_calls, "open=%d close=%d leak!",
+	   host_file_open_calls, host_file_close_calls);
+
+	/* 7. extra_disks= boot param parsing + xnu_cleanup() teardown */
+	host_file_open_calls = 0;
+	host_file_close_calls = 0;
+	extra_disks = "/var/tmp/boot1.img,/var/tmp/boot2.img:ro";
+	CK(edisk_attach_boot_param() == 0, "edisk_attach_boot_param failed");
+	memset(&info, 0, sizeof(info));
+	info.slot = 1;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 &&
+	   (info.flags & (LINUX64_EDISK_PRESENT | LINUX64_EDISK_READONLY)) == LINUX64_EDISK_PRESENT, "boot slot 1");
+	memset(&info, 0, sizeof(info));
+	info.slot = 2;
+	CK(xnu_hook_body(LINUX64_CALL_EDISK_POLL, (unsigned long)&info, 0) == 0 &&
+	   (info.flags & (LINUX64_EDISK_PRESENT | LINUX64_EDISK_READONLY)) ==
+	   (LINUX64_EDISK_PRESENT | LINUX64_EDISK_READONLY), "boot slot 2 ro");
+	xnu_cleanup();
+	CK(host_file_open_calls == host_file_close_calls && host_file_open_calls == 4,
+	   "boot param cleanup open=%d close=%d", host_file_open_calls, host_file_close_calls);
+	return bad;
+}
+
 static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 2 with the defaults: a bare kernel loads, its threaded fixups applied", c_defaults },
 	{ "mode 2, ram_mb=4: the framebuffer is inside the region", c_ram4 },
@@ -1654,6 +1903,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "sparse_mem=1: linux64_sparse_hdr layout, boot data and topOfKernelData placement", c_sparse_boot_and_hdr },
 	{ "sparse_mem=1: MEM_POPULATE/RELEASE, physmap L2 + TLBI, disk_rw_sg demand populate, xnu-memd closed-loop and zero-leak cleanup", c_sparse_populate_release_and_cleanup },
 	{ "sparse_mem=1 rejects non-mode-3 and EL0 hosts cleanly", c_sparse_mode_reject },
+	{ "hotplug extra disks: attach/poll/rw/sg/discard/sync/ro/stale-gen/eject/detach/extra_disks and cleanup", c_edisk_lifecycle },
 };
 
 int main(void)

@@ -6,6 +6,7 @@ set -euo pipefail
 
 HC_POLL_PATH=/sys/module/fki/parameters/hc_poll_us
 FB_DUMP_MS_PATH=/sys/module/xnu/parameters/fb_dump_ms
+XNU_DISK_PARAM_PATH=/sys/module/xnu/parameters/disk
 JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-/var/tmp/xnu-jetson-clocks.conf}
 
 DEFAULT_POLL_US=${DEFAULT_POLL_US:-200}
@@ -18,6 +19,8 @@ POLL_INTERVAL=${POLL_INTERVAL:-1}
 ACTIVE_CPU_PCT=${ACTIVE_CPU_PCT:-5}
 ACTIVITY_SAMPLE_S=${ACTIVITY_SAMPLE_S:-0.2}
 RESTORE_ON_EXIT=${RESTORE_ON_EXIT:-1}
+DISK_MIN_FREE_GB=${DISK_MIN_FREE_GB:-15}
+DISK_WARN_INTERVAL_S=${DISK_WARN_INTERVAL_S:-300}
 
 usage() {
   cat <<'EOF'
@@ -44,6 +47,8 @@ Environment:
   POLL_INTERVAL        Daemon loop interval in seconds (default: 1)
   ACTIVE_CPU_PCT       xnudrmd/relay CPU% threshold for active state (default: 5)
   RESTORE_ON_EXIT      1 to restore DEFAULT_POLL_US on daemon exit (default: 1)
+  DISK_MIN_FREE_GB     Minimum host free GiB before disk_warn=1 (default: 15)
+  DISK_WARN_INTERVAL_S Rate-limit seconds for daemon low-disk warnings (default: 300)
 EOF
 }
 
@@ -188,6 +193,53 @@ restore_defaults() {
 
 PREV_TICKS=""
 PREV_NS=""
+LAST_DISK_WARN_TS=0
+
+resolve_disk_check_dir() {
+  local target="" dir
+  if [ -r "$XNU_DISK_PARAM_PATH" ]; then
+    target=$(tr -d '\n' < "$XNU_DISK_PARAM_PATH" 2>/dev/null || true)
+    [ "$target" = "(null)" ] && target=""
+  fi
+  if [ -z "$target" ] && [ -n "${DISK:-}" ]; then
+    target=$DISK
+  fi
+  if [ -z "$target" ]; then
+    target=/
+  fi
+  if [ -d "$target" ]; then
+    echo "$target"
+    return
+  fi
+  dir=$(dirname "$target")
+  if [ -d "$dir" ]; then
+    echo "$dir"
+  else
+    echo "/"
+  fi
+}
+
+sample_disk_space() {
+  local dir avail_bytes free_gb=na warn=0
+  dir=$(resolve_disk_check_dir)
+  avail_bytes=$(df -P -B1 "$dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)
+  case "$avail_bytes" in
+    ''|*[!0-9]*)
+      echo "na 0 $dir"
+      return
+      ;;
+  esac
+  free_gb=$((avail_bytes / 1073741824))
+  case "$DISK_MIN_FREE_GB" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$DISK_MIN_FREE_GB" -gt 0 ] && [ "$avail_bytes" -lt $((DISK_MIN_FREE_GB * 1073741824)) ]; then
+        warn=1
+      fi
+      ;;
+  esac
+  echo "$free_gb $warn $dir"
+}
 
 compute_cpu_pct() {
   local now_ticks now_ns dt_ticks dt_ns clk_tck
@@ -212,6 +264,7 @@ compute_cpu_pct() {
 evaluate_and_apply() {
   local apply=$1
   local fki_loaded=0 xnu_loaded=0 max_temp_mc cpu_pct target_poll state cur_poll=na fb_dump_ms=na cpu_gov jc_state
+  local disk_free_gb=na disk_warn=0 disk_dir=/ now_ts
 
   [ -e "$HC_POLL_PATH" ] && fki_loaded=1
   [ -d /sys/module/xnu ] && xnu_loaded=1
@@ -240,8 +293,17 @@ evaluate_and_apply() {
   [ -r "$FB_DUMP_MS_PATH" ] && fb_dump_ms=$(tr -d '\n' < "$FB_DUMP_MS_PATH" 2>/dev/null || echo na)
   cpu_gov=$(read_cpu_governor)
   jc_state=$(jetson_clocks_status)
+  read -r disk_free_gb disk_warn disk_dir <<< "$(sample_disk_space)"
 
-  echo "fki_loaded=$fki_loaded xnu_loaded=$xnu_loaded state=$state max_temp_mc=$max_temp_mc drm_cpu_pct=$cpu_pct target_hc_poll_us=$target_poll hc_poll_us=$cur_poll fb_dump_ms=$fb_dump_ms cpu_gov=$cpu_gov jetson_clocks=$jc_state"
+  if [ "$MODE" = daemon ] && [ "$disk_warn" = 1 ]; then
+    now_ts=$(date +%s)
+    if [ $((now_ts - LAST_DISK_WARN_TS)) -ge "$DISK_WARN_INTERVAL_S" ]; then
+      echo "warning: low host disk space on $disk_dir: ${disk_free_gb} GiB free (< ${DISK_MIN_FREE_GB} GiB)" >&2
+      LAST_DISK_WARN_TS=$now_ts
+    fi
+  fi
+
+  echo "fki_loaded=$fki_loaded xnu_loaded=$xnu_loaded state=$state max_temp_mc=$max_temp_mc drm_cpu_pct=$cpu_pct target_hc_poll_us=$target_poll hc_poll_us=$cur_poll fb_dump_ms=$fb_dump_ms cpu_gov=$cpu_gov jetson_clocks=$jc_state disk_free_gb=$disk_free_gb disk_warn=$disk_warn"
 }
 
 case "$MODE" in
