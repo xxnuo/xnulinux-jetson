@@ -16,6 +16,7 @@ for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
     -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" \
+    -e "s|/sys/class/drm|$R/sys/class/drm|g" \
     "$REPO/scripts/$s" > "$P/scripts/$s"
 done
 
@@ -38,6 +39,7 @@ stub lscpu < /dev/null
 stub sync < /dev/null
 stub systemctl < /dev/null
 stub systemd-run < /dev/null
+stub xrandr < /dev/null
 stub sleep <<'EOF'
 case $1 in 20) set -- 0.3;; 5) set -- 0.6;; 3|2|1) set -- 0.2;; esac	# the script's waits, shortened
 PATH=${PATH#*:} exec sleep "$@"
@@ -185,6 +187,49 @@ boot; s=$?
 check 'default SPARSE_MEM=0 omits sparse_mem=1 and runs drop_caches/compact_memory' \
   [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*sparse_mem=' "$T/calls")" = 0 -a -e "$R/proc/sys/vm/drop_caches" -a -e "$R/proc/sys/vm/compact_memory" ]
 boot stop
+
+# ---- DRM display resolution auto-detection and explicit override
+host
+mkdir -p "$R/sys/class/drm/card2-DP-1"
+echo connected > "$R/sys/class/drm/card2-DP-1/status"
+printf '1920x1080\n1280x720\n' > "$R/sys/class/drm/card2-DP-1/modes"
+boot; s=$?
+check 'auto-detects native 1920x1080 from connected DRM output when FB_WIDTH/FB_HEIGHT unset' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1920 fb_height=1080' "$T/calls")" = 1 ]
+boot stop
+host
+mkdir -p "$R/sys/class/drm/card2-DP-1"
+echo connected > "$R/sys/class/drm/card2-DP-1/status"
+printf '1920x1080\n' > "$R/sys/class/drm/card2-DP-1/modes"
+FB_WIDTH=1280 FB_HEIGHT=800 boot; s=$?
+check 'explicit FB_WIDTH/FB_HEIGHT overrides connected DRM output mode' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1280 fb_height=800' "$T/calls")" = 1 ]
+boot stop
+host
+mkdir -p "$R/sys/class/drm/card2-DP-1"
+echo connected > "$R/sys/class/drm/card2-DP-1/status"
+printf '3840x2160\n1920x1080\n' > "$R/sys/class/drm/card2-DP-1/modes"
+boot; s=$?
+check 'auto-halves 3840x2160 DRM output to 1920x1080 1x framebuffer' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1920 fb_height=1080' "$T/calls")" = 1 ]
+boot stop
+host
+mkdir -p "$R/sys/class/drm/card2-DP-1"
+echo disconnected > "$R/sys/class/drm/card2-DP-1/status"
+stub xrandr <<'EOF'
+cat <<'OUT'
+Screen 0: minimum 8 x 8, current 1920 x 1080, maximum 32767 x 32767
+DP-0 disconnected (normal left inverted right x axis y axis)
+HDMI-0 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 1209mm x 680mm
+   3840x2160     30.00 +  59.94
+   1920x1080     60.00*
+OUT
+EOF
+boot; s=$?
+check 'falls back to xrandr active connected output (Thor PCIe GPU) when DRM sysfs is disconnected' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1920 fb_height=1080' "$T/calls")" = 1 ]
+boot stop
+stub xrandr < /dev/null
 
 # ---- the installer
 host; : > "$T/sudo-asks"

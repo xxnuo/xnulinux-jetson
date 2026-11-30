@@ -634,68 +634,24 @@ static void refresh_fb_map(const char *fb_path, int is_dev_fb, size_t *fb_map_by
 
 struct dirty_band {
 	int y0, y1; /* inclusive row range */
-	int x0, x1; /* pixel range [x0, x1) */
 };
-
-/* Return 1 if row differs and write tight [x0, x1) changed pixel range, else 0. */
-static int row_diff_bounds(const uint8_t *src, const uint8_t *dst, int width, int *x0_out, int *x1_out)
-{
-	const size_t row_bytes = (size_t)width * 4u;
-	if (memcmp(src, dst, row_bytes) == 0)
-		return 0;
-
-	const uint64_t *s64 = (const uint64_t *)src;
-	const uint64_t *d64 = (const uint64_t *)dst;
-	int words = width / 2;
-	int lo = 0;
-	while (lo < words && s64[lo] == d64[lo])
-		lo++;
-	int hi = words;
-	while (hi > lo && s64[hi - 1] == d64[hi - 1])
-		hi--;
-
-	int x0 = lo * 2;
-	int x1 = hi * 2;
-	if ((width & 1) && memcmp(src + (size_t)(width - 1) * 4u, dst + (size_t)(width - 1) * 4u, 4u) != 0) {
-		if (lo == words)
-			x0 = width - 1;
-		x1 = width;
-	}
-	if (x0 >= x1) {
-		x0 = 0;
-		x1 = width;
-	}
-	*x0_out = x0;
-	*x1_out = x1;
-	return 1;
-}
 
 static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width, int height,
 			    uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
 {
+	const size_t row_bytes = (size_t)width * 4u;
 	int nbands = 0;
 	for (int y = 0; y < height; y++) {
 		size_t off = (size_t)y * (size_t)stride;
-		int x0 = 0, x1 = 0;
-		if (!row_diff_bounds(src + off, shadow + off, width, &x0, &x1))
+		if (memcmp(src + off, shadow + off, row_bytes) == 0)
 			continue;
 		if (nbands > 0 && y - bands[nbands - 1].y1 <= DIRTY_BAND_MERGE_GAP) {
-			struct dirty_band *b = &bands[nbands - 1];
-			b->y1 = y;
-			if (x0 < b->x0)
-				b->x0 = x0;
-			if (x1 > b->x1)
-				b->x1 = x1;
+			bands[nbands - 1].y1 = y;
 		} else if (nbands < MAX_DIRTY_BANDS) {
-			bands[nbands++] = (struct dirty_band){ y, y, x0, x1 };
+			bands[nbands++] = (struct dirty_band){ y, y };
 		} else {
 			/* Collapse into last band if too fragmented. */
-			struct dirty_band *b = &bands[MAX_DIRTY_BANDS - 1];
-			b->y1 = y;
-			if (x0 < b->x0)
-				b->x0 = x0;
-			if (x1 > b->x1)
-				b->x1 = x1;
+			bands[MAX_DIRTY_BANDS - 1].y1 = y;
 		}
 	}
 	return nbands;
@@ -1055,7 +1011,7 @@ int main(int argc, char **argv)
 				int nbands = 0;
 
 				if (force_full || !shadow) {
-					bands[0] = (struct dirty_band){ 0, height - 1, 0, width };
+					bands[0] = (struct dirty_band){ 0, height - 1 };
 					nbands = 1;
 				} else if (hot_frames > 0 || seq_changed) {
 					nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
@@ -1077,26 +1033,28 @@ int main(int argc, char **argv)
 				}
 
 				if (nbands > 0) {
+					const size_t row_bytes = (size_t)width * 4u;
 					for (int bi = 0; bi < nbands; bi++) {
 						int y0 = bands[bi].y0;
 						int y1 = bands[bi].y1;
-						int x0 = bands[bi].x0;
-						int x1 = bands[bi].x1;
-						size_t span_bytes = (size_t)(x1 - x0) * 4u;
-						size_t x_byte = (size_t)x0 * 4u;
+						size_t band_off = (size_t)y0 * (size_t)fb_stride;
+						const uint8_t *upload_src = src + band_off;
 						if (shadow) {
-							for (int y = y0; y <= y1; y++) {
-								size_t off = (size_t)y * (size_t)fb_stride + x_byte;
-								memcpy(shadow + off, src + off, span_bytes);
+							if ((size_t)fb_stride == row_bytes) {
+								memcpy(shadow + band_off, src + band_off,
+								       (size_t)(y1 - y0 + 1) * row_bytes);
+							} else {
+								for (int y = y0; y <= y1; y++) {
+									size_t off = (size_t)y * (size_t)fb_stride;
+									memcpy(shadow + off, src + off, row_bytes);
+								}
 							}
+							upload_src = shadow + band_off;
 						}
-						struct sdl_rect rect = { x0, y0, x1 - x0, y1 - y0 + 1 };
-						sdl.UpdateTexture(tex, &rect,
-								  src + (size_t)y0 * (size_t)fb_stride + x_byte,
-								  (int)fb_stride);
+						struct sdl_rect rect = { 0, y0, width, y1 - y0 + 1 };
+						sdl.UpdateTexture(tex, &rect, upload_src, (int)fb_stride);
 					}
-					if (force_full)
-						sdl.RenderClear(ren);
+					sdl.RenderClear(ren);
 					sdl.RenderCopy(ren, tex, NULL, NULL);
 					sdl.RenderPresent(ren);
 					force_full = 0;

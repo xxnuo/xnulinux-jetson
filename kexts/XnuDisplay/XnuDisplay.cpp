@@ -329,7 +329,7 @@ private:
     // committed and clears it after the write, and the copy thread shows a surface once it is clear.
     uint32_t fSeedFence;
     uint64_t fSeedWaits, fSeedWaitNs, fSeedWaitMaxNs, fSeedLate;
-    volatile bool fLastFrameLate;
+    volatile bool fLastFrameLate, fSeenPending;
     bool framePending(IOSurface *);
     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
     SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
@@ -853,9 +853,9 @@ void XnuDisplay::program_hardware_gated()
                 reinterpret_cast<OSObject *>(fShown)->release();
             fShown = surface;
         }
-        // Only schedule follow-up refresh copies when pixel fencing is disabled or the last frame timed out;
-        // with fSeedFence active, awaitFrame() already waits for XnuDisplayPending to clear before copying.
-        fRefreshLeft = (!fSeedFence || fLastFrameLate || fFrames <= 2) ? kRefreshTicks : 0;
+        // Only schedule follow-up refresh copies when pixel fencing is disabled, not yet observed
+        // from XnuCpuMetal, or the last frame timed out.
+        fRefreshLeft = (!fSeedFence || !fSeenPending || fLastFrameLate || fFrames <= 2) ? kRefreshTicks : 0;
     } else if ((layers & 2) && fGpu.ready()) {
         IOSurface *cur = at<IOSurface *>(swap, kSwapMainSurface + 8);
         if (cur) {
@@ -984,6 +984,7 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
         fLastFrameLate = false;
         return true;
     }
+    fSeenPending = true;
     const uint64_t begin = mach_absolute_time();
     uint64_t ns = 0;
     bool pending = true, newer = false;
