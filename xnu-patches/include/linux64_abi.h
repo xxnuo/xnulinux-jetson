@@ -62,6 +62,12 @@ enum linux64_call {
 	LINUX64_CALL_MEM_POPULATE   = 827,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
 	LINUX64_CALL_MEM_RELEASE    = 828,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
+	LINUX64_CALL_EDISK_POLL     = 831,	/* a1 = struct linux64_edisk_info: poll hotplug extra disk slot 1..8 */
+	LINUX64_CALL_EDISK_RW       = 832,	/* a1 = struct linux64_edisk_rw_req: read/write on extra disk slot */
+	LINUX64_CALL_EDISK_RW_SG    = 833,	/* a1 = struct linux64_edisk_sg_req: zero-copy physical SG I/O on extra disk */
+	LINUX64_CALL_EDISK_DISCARD  = 834,	/* a1 = struct linux64_edisk_rw_req (off, len): discard/TRIM on extra disk */
+	LINUX64_CALL_EDISK_SYNC     = 835,	/* a1 = struct linux64_edisk_sync_req: flush extra disk to stable storage */
+	LINUX64_CALL_EDISK_EJECTED  = 836,	/* a1 = struct linux64_edisk_sync_req: guest acknowledges extra disk eject */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
@@ -247,6 +253,51 @@ struct linux64_disk_sg_req {
 	const struct linux64_sg_ent *ents;
 	__UINT32_TYPE__ nents;
 	__UINT32_TYPE__ reserved;
+	__INT64_TYPE__ result;
+};
+
+/* Hot-pluggable extra disks (slots 1..LINUX64_MAX_EXTRA_DISKS; slot 0 is the fixed boot disk). */
+#define LINUX64_MAX_EXTRA_DISKS 8U
+#define LINUX64_EDISK_PRESENT   (1U << 0)
+#define LINUX64_EDISK_READONLY  (1U << 1)
+#define LINUX64_EDISK_REMOVABLE (1U << 2)
+#define LINUX64_EDISK_EJECT_REQ (1U << 3)
+
+struct linux64_edisk_info {
+	__UINT32_TYPE__ slot;
+	__UINT32_TYPE__ gen;
+	__UINT32_TYPE__ flags;
+	__UINT32_TYPE__ block_size;
+	__UINT64_TYPE__ size;
+	char label[32];
+	__INT64_TYPE__ result;
+};
+
+struct linux64_edisk_rw_req {
+	__UINT32_TYPE__ slot;
+	__UINT32_TYPE__ gen;
+	__UINT64_TYPE__ write;
+	__UINT64_TYPE__ off;
+	__UINT64_TYPE__ len;
+	void *buf;
+	__INT64_TYPE__ result;
+};
+
+struct linux64_edisk_sg_req {
+	__UINT32_TYPE__ slot;
+	__UINT32_TYPE__ gen;
+	__UINT64_TYPE__ write;
+	__UINT64_TYPE__ off;
+	__UINT64_TYPE__ len;
+	const struct linux64_sg_ent *ents;
+	__UINT32_TYPE__ nents;
+	__UINT32_TYPE__ reserved;
+	__INT64_TYPE__ result;
+};
+
+struct linux64_edisk_sync_req {
+	__UINT32_TYPE__ slot;
+	__UINT32_TYPE__ gen;
 	__INT64_TYPE__ result;
 };
 

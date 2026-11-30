@@ -279,6 +279,24 @@ check 'explicit SOC_NAME environment variable overrides value in identity file' 
   [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*soc_name="Custom SoC Override" ' "$T/calls")" = 1 ]
 boot stop
 
+# ---- EXTRA_DISKS, DISK_DISCARD_MIN_KB, and DISK_MIN_FREE_GB
+host
+EXTRA_DISKS="/var/tmp/extra1.img,/var/tmp/extra2.img:ro" DISK_DISCARD_MIN_KB=128 boot; s=$?
+check 'SPARSE_MEM=0 passes extra_disks and disk_discard_min_kb to insmod xnu-ko/xnu.ko' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*extra_disks="/var/tmp/extra1.img,/var/tmp/extra2.img:ro" disk_discard_min_kb=128' "$T/calls")" = 1 ]
+boot stop
+host
+SPARSE_MEM=1 EXTRA_DISKS="/var/tmp/extra1.img" DISK_DISCARD_MIN_KB=256 boot; s=$?
+check 'SPARSE_MEM=1 passes extra_disks and disk_discard_min_kb to insmod xnu-ko/xnu.ko' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*extra_disks="/var/tmp/extra1.img" disk_discard_min_kb=256' "$T/calls")" = 1 ]
+boot stop
+host
+: > "$R/var/tmp/mac.img"
+DISK="$R/var/tmp/mac.img" DISK_MIN_FREE_GB=9999999 boot; s=$?
+check 'low host disk space warns to stderr without failing boot' \
+  [ $s = 0 -a "$(grep -c '^warning: low host disk space' "$T/out")" = 1 ]
+boot stop
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?

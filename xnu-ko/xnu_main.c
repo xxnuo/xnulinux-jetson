@@ -14,10 +14,12 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #endif
 #include "../fki-ko/fki.h"
 #include "xrt.h"
@@ -25,6 +27,7 @@
 #include "adt.h"
 #include "world.h"
 #include "../xnu-patches/include/linux64_abi.h"
+#include "xnu_disk_ctl.h"
 
 static char *image = "xnu/kernel.macho";
 module_param(image, charp, 0444);
@@ -236,7 +239,7 @@ static int disk_dio = 1;
 module_param(disk_dio, int, 0644);
 static int disk_discard = 1;
 module_param(disk_discard, int, 0644);
-static int disk_discard_min_kb = 64;
+static int disk_discard_min_kb = 4;
 module_param(disk_discard_min_kb, int, 0644);
 /*
  * A flush the hosted system asks of that disk (LINUX64_CALL_DISK_SYNC: DKIOCSYNCHRONIZE, F_FULLFSYNC, a journal's or a
@@ -246,11 +249,16 @@ module_param(disk_discard_min_kb, int, 0644);
 static int disk_sync = 1;
 module_param(disk_sync, int, 0644);
 static unsigned long disk_dio_hits, disk_dio_fallbacks, disk_sg_hits, disk_sync_hits;
+static unsigned long disk_discard_hits, disk_discard_bytes;
 module_param(disk_dio_hits, ulong, 0444);
 module_param(disk_dio_fallbacks, ulong, 0444);
 module_param(disk_sg_hits, ulong, 0444);
 module_param(disk_sync_hits, ulong, 0444);
+module_param(disk_discard_hits, ulong, 0444);
+module_param(disk_discard_bytes, ulong, 0444);
 static void *dk_file, *dk_dio_file; static fki_u64 dk_size;
+static char *extra_disks;
+module_param(extra_disks, charp, 0444);
 static volatile unsigned int *xnu_net_rx_queued, *xnu_net_rx_irq, *xnu_net_waiter_armed;
 
 static void xnu_net_rx_notify(void)
@@ -1742,7 +1750,603 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 #define XNU_DISK_DIO_BATCH 256
 static void *disk_dio_pages[XNU_MAX_CPUS][XNU_DISK_DIO_BATCH];
 
-static noinline long disk_rw_direct(struct linux64_rw_req *q)
+static unsigned long xnu_strnlen_b(const char *s, unsigned long max)
+{
+	unsigned long n = 0;
+
+	if (!s)
+		return 0;
+	while (n < max && s[n])
+		n++;
+	return n;
+}
+
+static void xnu_strlcpy_z(char *dst, const char *src, unsigned long size)
+{
+	unsigned long i = 0;
+
+	if (!size)
+		return;
+	if (src) {
+		while (i + 1 < size && src[i]) {
+			dst[i] = src[i];
+			i++;
+		}
+	}
+	while (i < size)
+		dst[i++] = '\0';
+}
+
+struct xnu_edisk_slot {
+	void *file;
+	void *dio_file;
+	fki_u64 size;
+	u32_t gen;
+	u32_t block_size;
+	u32_t in_flight;
+	int present;
+	int readonly;
+	int eject_req;
+	int dio;
+	unsigned long rw_bytes;
+	unsigned long sg_hits;
+	unsigned long discard_hits;
+	unsigned long discard_bytes;
+	unsigned long sync_hits;
+	char path[XNU_DISK_PATH_MAX];
+	char label[XNU_DISK_LABEL_MAX];
+};
+
+static struct xnu_edisk_slot edisk_slots[XNU_DISK_MAX_SLOTS];
+static u32_t edisk_next_gen = 1;
+
+static void edisk_reap_slots(void);
+
+#ifdef __KERNEL__
+static DEFINE_SPINLOCK(edisk_lock);
+static DEFINE_MUTEX(edisk_ctl_mutex);
+static DECLARE_WAIT_QUEUE_HEAD(edisk_drain_wait);
+static DECLARE_WAIT_QUEUE_HEAD(xnu_disk_ctl_close_wait);
+static atomic_t xnu_disk_ctl_users = ATOMIC_INIT(0);
+static bool xnu_disk_ctl_registered;
+#define edisk_lock_irqsave(flags) spin_lock_irqsave(&edisk_lock, (flags))
+#define edisk_unlock_irqrestore(flags) spin_unlock_irqrestore(&edisk_lock, (flags))
+static void *edisk_reap_thread;
+static unsigned long edisk_reap_flag;
+static int edisk_reap_thread_fn(void *arg)
+{
+	(void)arg;
+	while (!fki_thread_should_stop()) {
+		fki_thread_wait_timeout(&edisk_reap_flag, 1000);
+		if (fki_thread_should_stop())
+			break;
+		WRITE_ONCE(edisk_reap_flag, 0);
+		edisk_reap_slots();
+	}
+	return 0;
+}
+static inline void edisk_schedule_reap(void)
+{
+	if (!xchg(&edisk_reap_flag, 1UL) && edisk_reap_thread)
+		fki_thread_wake(edisk_reap_thread);
+}
+static inline void edisk_wake_drain(void) { wake_up_all(&edisk_drain_wait); }
+static inline void edisk_ctl_lock(void) { mutex_lock(&edisk_ctl_mutex); }
+static inline void edisk_ctl_unlock(void) { mutex_unlock(&edisk_ctl_mutex); }
+#else
+#define edisk_lock_irqsave(flags) do { (flags) = 0; } while (0)
+#define edisk_unlock_irqrestore(flags) do { (void)(flags); } while (0)
+static inline void edisk_schedule_reap(void) {}
+static inline void edisk_wake_drain(void) {}
+static inline void edisk_ctl_lock(void) {}
+static inline void edisk_ctl_unlock(void) {}
+#endif
+
+static void edisk_default_label(const char *path, char out[XNU_DISK_LABEL_MAX])
+{
+	const char *base = path;
+
+	if (path) {
+		for (const char *p = path; *p; p++) {
+			if (*p == '/' && p[1])
+				base = p + 1;
+		}
+	}
+	if (!base || !base[0])
+		base = "XnuExtDisk";
+	xnu_strlcpy_z(out, base, XNU_DISK_LABEL_MAX);
+}
+
+static u32_t edisk_slot_flags(const struct xnu_edisk_slot *s)
+{
+	u32_t fl = 0;
+
+	if (s->present) {
+		fl |= XNU_DISK_F_PRESENT | XNU_DISK_F_REMOVABLE;
+		if (s->readonly)
+			fl |= XNU_DISK_F_READONLY;
+		if (s->eject_req)
+			fl |= XNU_DISK_F_EJECT_REQ;
+		if (s->dio)
+			fl |= XNU_DISK_F_DIO;
+	}
+	return fl;
+}
+
+static void edisk_close_files(void *file, void *dio_file, int was_ro)
+{
+	if (dio_file)
+		fki_file_close(dio_file);
+	if (file) {
+		if (!was_ro)
+			fki_file_fsync(file);
+		fki_file_close(file);
+	}
+}
+
+static void edisk_reap_slots(void)
+{
+	edisk_ctl_lock();
+	for (unsigned i = 0; i < XNU_DISK_MAX_SLOTS; i++) {
+		unsigned long flags;
+		struct xnu_edisk_slot *s = &edisk_slots[i];
+		void *f = 0, *dio_f = 0;
+		int was_ro = 0;
+
+		edisk_lock_irqsave(flags);
+		if (!s->present && s->in_flight == 0 && (s->file || s->dio_file)) {
+			f = s->file;
+			dio_f = s->dio_file;
+			was_ro = s->readonly;
+			s->file = 0;
+			s->dio_file = 0;
+			s->eject_req = 0;
+			s->size = 0;
+			s->dio = 0;
+			s->path[0] = '\0';
+			s->label[0] = '\0';
+		}
+		edisk_unlock_irqrestore(flags);
+		edisk_close_files(f, dio_f, was_ro);
+	}
+	edisk_ctl_unlock();
+}
+
+static int edisk_attach_slot(u32_t req_slot, const char *path, const char *label,
+			     u32_t req_flags, struct xnu_disk_attach_req *out)
+{
+	unsigned long path_len = xnu_strnlen_b(path, XNU_DISK_PATH_MAX);
+	unsigned long flags;
+	u32_t slot = 0, gen;
+	int writable = !(req_flags & XNU_DISK_F_READONLY);
+	fki_u64 sz = 0;
+	void *f, *dio_f;
+	struct xnu_edisk_slot *s;
+
+	if (!path || path_len == 0 || path_len >= XNU_DISK_PATH_MAX || req_slot > XNU_DISK_MAX_SLOTS)
+		return -22;
+	edisk_reap_slots();
+	edisk_ctl_lock();
+	edisk_lock_irqsave(flags);
+	if (req_slot == 0) {
+		for (u32_t i = 0; i < XNU_DISK_MAX_SLOTS; i++) {
+			if (!edisk_slots[i].present && !edisk_slots[i].file) {
+				slot = i + 1U;
+				break;
+			}
+		}
+		if (!slot) {
+			edisk_unlock_irqrestore(flags);
+			edisk_ctl_unlock();
+			return -28;
+		}
+	} else {
+		slot = req_slot;
+		if (edisk_slots[slot - 1U].present || edisk_slots[slot - 1U].file) {
+			edisk_unlock_irqrestore(flags);
+			edisk_ctl_unlock();
+			return -16;
+		}
+	}
+	edisk_unlock_irqrestore(flags);
+
+	f = fki_file_open(path, writable, &sz);
+	if (!f) {
+		edisk_ctl_unlock();
+		return -2;
+	}
+	if (sz < 4096ULL) {
+		fki_file_close(f);
+		edisk_ctl_unlock();
+		return -22;
+	}
+	dio_f = (READ_ONCE(disk_dio) || (req_flags & XNU_DISK_F_DIO)) ?
+		fki_file_open_direct(path, writable, 0) : 0;
+
+	edisk_lock_irqsave(flags);
+	s = &edisk_slots[slot - 1U];
+	gen = edisk_next_gen++;
+	if (edisk_next_gen == 0)
+		edisk_next_gen = 1;
+	s->file = f;
+	s->dio_file = dio_f;
+	s->size = sz;
+	s->gen = gen;
+	s->block_size = 512U;
+	s->in_flight = 0;
+	s->present = 1;
+	s->readonly = !writable;
+	s->eject_req = 0;
+	s->dio = (dio_f != 0);
+	s->rw_bytes = 0;
+	s->sg_hits = 0;
+	s->discard_hits = 0;
+	s->discard_bytes = 0;
+	s->sync_hits = 0;
+	xnu_strlcpy_z(s->path, path, XNU_DISK_PATH_MAX);
+	if (label && label[0])
+		xnu_strlcpy_z(s->label, label, XNU_DISK_LABEL_MAX);
+	else
+		edisk_default_label(path, s->label);
+	if (out) {
+		out->slot = slot;
+		out->flags = edisk_slot_flags(s);
+		out->size = sz;
+		out->gen = gen;
+		out->reserved = 0;
+		x_memcpy(out->path, s->path, XNU_DISK_PATH_MAX);
+		x_memcpy(out->label, s->label, XNU_DISK_LABEL_MAX);
+	}
+	edisk_unlock_irqrestore(flags);
+	edisk_ctl_unlock();
+	logkv("xnu: extra disk attached, slot", slot);
+	logkv("xnu: extra disk bytes", sz);
+	return 0;
+}
+
+#ifdef __KERNEL__
+static bool edisk_slot_drained(u32_t slot, u32_t force)
+{
+	unsigned long flags;
+	struct xnu_edisk_slot *s = &edisk_slots[slot - 1U];
+	bool done;
+
+	edisk_lock_irqsave(flags);
+	done = force ? (s->in_flight == 0) : (!s->present && s->in_flight == 0);
+	edisk_unlock_irqrestore(flags);
+	return done;
+}
+#endif
+
+static int edisk_detach_slot(u32_t slot, u32_t force, u32_t timeout_ms)
+{
+	unsigned long flags;
+	struct xnu_edisk_slot *s;
+	void *f = 0, *dio_f = 0;
+	int was_ro = 0;
+
+	if (slot < 1U || slot > XNU_DISK_MAX_SLOTS)
+		return -22;
+	edisk_ctl_lock();
+	edisk_lock_irqsave(flags);
+	s = &edisk_slots[slot - 1U];
+	if (!s->present && !s->file && !s->dio_file) {
+		edisk_unlock_irqrestore(flags);
+		edisk_ctl_unlock();
+		return -6;
+	}
+	s->eject_req = 1;
+	if (force)
+		s->present = 0;
+	edisk_unlock_irqrestore(flags);
+
+#ifdef __KERNEL__
+	if (timeout_ms > 0)
+		wait_event_timeout(edisk_drain_wait, edisk_slot_drained(slot, force),
+				   msecs_to_jiffies(timeout_ms));
+#else
+	(void)timeout_ms;
+#endif
+
+	edisk_lock_irqsave(flags);
+	if (s->in_flight != 0 || (!force && s->present)) {
+		edisk_unlock_irqrestore(flags);
+		edisk_ctl_unlock();
+		return -16;
+	}
+	f = s->file;
+	dio_f = s->dio_file;
+	was_ro = s->readonly;
+	s->file = 0;
+	s->dio_file = 0;
+	s->present = 0;
+	s->eject_req = 0;
+	s->size = 0;
+	s->dio = 0;
+	s->path[0] = '\0';
+	s->label[0] = '\0';
+	edisk_unlock_irqrestore(flags);
+
+	edisk_close_files(f, dio_f, was_ro);
+	edisk_ctl_unlock();
+	logkv("xnu: extra disk detached, slot", slot);
+	return 0;
+}
+
+static void edisk_list_slots(struct xnu_disk_list_req *out)
+{
+	unsigned long flags;
+
+	out->count = XNU_DISK_MAX_SLOTS;
+	out->reserved = 0;
+	edisk_lock_irqsave(flags);
+	for (u32_t i = 0; i < XNU_DISK_MAX_SLOTS; i++) {
+		const struct xnu_edisk_slot *s = &edisk_slots[i];
+		struct xnu_disk_slot_stat *st = &out->slots[i];
+
+		st->slot = i + 1U;
+		st->gen = s->gen;
+		st->flags = edisk_slot_flags(s);
+		st->in_flight = s->in_flight;
+		st->size = s->present ? s->size : 0ULL;
+		st->rw_bytes = s->rw_bytes;
+		st->sg_hits = s->sg_hits;
+		st->discard_hits = s->discard_hits;
+		st->discard_bytes = s->discard_bytes;
+		st->sync_hits = s->sync_hits;
+		if (s->present || s->file) {
+			x_memcpy(st->label, s->label, XNU_DISK_LABEL_MAX);
+			x_memcpy(st->path, s->path, XNU_DISK_PATH_MAX);
+		} else {
+			xnu_strlcpy_z(st->label, 0, XNU_DISK_LABEL_MAX);
+			xnu_strlcpy_z(st->path, 0, XNU_DISK_PATH_MAX);
+		}
+	}
+	edisk_unlock_irqrestore(flags);
+}
+
+static int edisk_attach_boot_param(void)
+{
+	const char *p = extra_disks;
+
+	if (!p || !p[0])
+		return 0;
+	while (*p) {
+		char buf[XNU_DISK_PATH_MAX];
+		unsigned long len = 0;
+		u32_t fl = XNU_DISK_F_REMOVABLE;
+		int err;
+
+		while (*p && *p != ',') {
+			if (len + 1 >= sizeof(buf))
+				return -22;
+			buf[len++] = *p++;
+		}
+		buf[len] = '\0';
+		if (*p == ',')
+			p++;
+		if (len == 0)
+			continue;
+		if (len >= 4 && buf[len - 3] == ':' && buf[len - 2] == 'r' && buf[len - 1] == 'o') {
+			buf[len - 3] = '\0';
+			fl |= XNU_DISK_F_READONLY;
+		}
+		err = edisk_attach_slot(0, buf, 0, fl, 0);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+static void edisk_cleanup_all(void)
+{
+#ifdef __KERNEL__
+	if (edisk_reap_thread) {
+		fki_thread_stop(edisk_reap_thread);
+		edisk_reap_thread = 0;
+	}
+	WRITE_ONCE(edisk_reap_flag, 0);
+#endif
+	edisk_ctl_lock();
+	for (u32_t i = 0; i < XNU_DISK_MAX_SLOTS; i++) {
+		unsigned long flags;
+		struct xnu_edisk_slot *s = &edisk_slots[i];
+		void *f = 0, *dio_f = 0;
+		int was_ro = 0;
+
+		edisk_lock_irqsave(flags);
+		f = s->file;
+		dio_f = s->dio_file;
+		was_ro = s->readonly;
+		s->file = 0;
+		s->dio_file = 0;
+		s->present = 0;
+		s->eject_req = 0;
+		s->readonly = 0;
+		s->dio = 0;
+		s->in_flight = 0;
+		s->size = 0;
+		s->block_size = 0;
+		s->gen = 0;
+		s->rw_bytes = 0;
+		s->sg_hits = 0;
+		s->discard_hits = 0;
+		s->discard_bytes = 0;
+		s->sync_hits = 0;
+		s->path[0] = '\0';
+		s->label[0] = '\0';
+		edisk_unlock_irqrestore(flags);
+		edisk_close_files(f, dio_f, was_ro);
+	}
+	edisk_next_gen = 1;
+	edisk_ctl_unlock();
+}
+
+static int edisk_io_begin(u32_t slot, u32_t gen, int write,
+			  void **file_out, void **dio_out, fki_u64 *size_out)
+{
+	unsigned long flags;
+	struct xnu_edisk_slot *s;
+
+	if (slot < 1U || slot > XNU_DISK_MAX_SLOTS)
+		return -6;
+	edisk_lock_irqsave(flags);
+	s = &edisk_slots[slot - 1U];
+	if (!s->present || s->gen != gen || s->eject_req || !s->file) {
+		edisk_unlock_irqrestore(flags);
+		return -6;
+	}
+	if (write && s->readonly) {
+		edisk_unlock_irqrestore(flags);
+		return -30;
+	}
+	s->in_flight++;
+	if (file_out)
+		*file_out = s->file;
+	if (dio_out)
+		*dio_out = s->dio_file;
+	if (size_out)
+		*size_out = s->size;
+	edisk_unlock_irqrestore(flags);
+	return 0;
+}
+
+static void edisk_io_end(u32_t slot, unsigned long rw_bytes, unsigned long sg_hits,
+			 unsigned long discard_hits, unsigned long discard_bytes,
+			 unsigned long sync_hits)
+{
+	unsigned long flags;
+	struct xnu_edisk_slot *s = &edisk_slots[slot - 1U];
+	int wake;
+
+	edisk_lock_irqsave(flags);
+	s->rw_bytes += rw_bytes;
+	s->sg_hits += sg_hits;
+	s->discard_hits += discard_hits;
+	s->discard_bytes += discard_bytes;
+	s->sync_hits += sync_hits;
+	if (s->in_flight > 0)
+		s->in_flight--;
+	wake = (s->in_flight == 0 && (s->eject_req || !s->present));
+	edisk_unlock_irqrestore(flags);
+	if (wake)
+		edisk_wake_drain();
+}
+
+#ifdef __KERNEL__
+static int xnu_disk_ctl_open(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	(void)filp;
+	if (!READ_ONCE(xnu_disk_ctl_registered))
+		return -ENODEV;
+	atomic_inc(&xnu_disk_ctl_users);
+	return 0;
+}
+
+static int xnu_disk_ctl_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	(void)filp;
+	if (atomic_dec_and_test(&xnu_disk_ctl_users))
+		wake_up_all(&xnu_disk_ctl_close_wait);
+	return 0;
+}
+
+static long xnu_disk_ctl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	(void)filp;
+	if (!READ_ONCE(xnu_disk_ctl_registered))
+		return -ENODEV;
+	if (cmd == XNU_DISK_CTL_ATTACH) {
+		struct xnu_disk_attach_req req;
+		int err;
+
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+			return -EFAULT;
+		req.path[XNU_DISK_PATH_MAX - 1] = '\0';
+		req.label[XNU_DISK_LABEL_MAX - 1] = '\0';
+		err = edisk_attach_slot(req.slot, req.path, req.label, req.flags, &req);
+		if (err)
+			return err;
+		if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+			edisk_detach_slot(req.slot, 1, 0);
+			return -EFAULT;
+		}
+		return 0;
+	}
+	if (cmd == XNU_DISK_CTL_DETACH) {
+		struct xnu_disk_detach_req req;
+
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+			return -EFAULT;
+		return edisk_detach_slot(req.slot, req.force, req.timeout_ms);
+	}
+	if (cmd == XNU_DISK_CTL_LIST) {
+		struct xnu_disk_list_req *req;
+		int err = 0;
+
+		edisk_reap_slots();
+		req = kzalloc(sizeof(*req), GFP_KERNEL);
+
+		if (!req)
+			return -ENOMEM;
+		edisk_list_slots(req);
+		if (copy_to_user((void __user *)arg, req, sizeof(*req)))
+			err = -EFAULT;
+		kfree(req);
+		return err;
+	}
+	return -ENOTTY;
+}
+
+static const struct file_operations xnu_disk_ctl_fops = {
+	.owner = THIS_MODULE,
+	.open = xnu_disk_ctl_open,
+	.release = xnu_disk_ctl_release,
+	.unlocked_ioctl = xnu_disk_ctl_ioctl,
+};
+
+static struct miscdevice xnu_disk_ctl_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "xnu-disk-ctl",
+	.fops = &xnu_disk_ctl_fops,
+	.mode = 0660,
+};
+
+static void xnu_disk_ctl_register(void)
+{
+	int err;
+
+	if (xnu_disk_ctl_registered)
+		return;
+	atomic_set(&xnu_disk_ctl_users, 0);
+	err = misc_register(&xnu_disk_ctl_dev);
+	if (err) {
+		logkv("xnu: failed to register /dev/xnu-disk-ctl, err", (u64_t)(long)err);
+	} else {
+		WRITE_ONCE(xnu_disk_ctl_registered, true);
+		WRITE_ONCE(edisk_reap_flag, 0);
+		if (!edisk_reap_thread)
+			edisk_reap_thread = fki_thread_start_host(edisk_reap_thread_fn, 0, "xnu-edisk-reap");
+		logs("xnu: /dev/xnu-disk-ctl registered");
+	}
+}
+
+static void xnu_disk_ctl_deregister(void)
+{
+	if (READ_ONCE(xnu_disk_ctl_registered)) {
+		WRITE_ONCE(xnu_disk_ctl_registered, false);
+		misc_deregister(&xnu_disk_ctl_dev);
+		wait_event_timeout(xnu_disk_ctl_close_wait, atomic_read(&xnu_disk_ctl_users) == 0, 5 * HZ);
+	}
+}
+#else
+static inline void xnu_disk_ctl_register(void) {}
+static inline void xnu_disk_ctl_deregister(void) {}
+#endif
+
+static noinline long disk_rw_direct_file(void *file, void *dio_file, struct linux64_rw_req *q)
 {
 	void *stack_pages[64];
 	int cpu = linux_cpu_of_slot[this_slot()];
@@ -1750,12 +2354,14 @@ static noinline long disk_rw_direct(struct linux64_rw_req *q)
 	unsigned int max_batch = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? XNU_DISK_DIO_BATCH : 64;
 	unsigned long total = (unsigned long)q->len;
 	unsigned long done = 0;
-	void *dio = READ_ONCE(disk_dio) ? dk_dio_file : NULL;
+	void *dio = READ_ONCE(disk_dio) ? dio_file : NULL;
 
+	if (!file)
+		return -6;
 	if (!q->buf || !total || (((unsigned long)q->buf | total | q->off) & 4095ULL) ||
 	    (sparse_mem ? !sparse_active : (!img.region.va || img.region.size < 4096ULL))) {
 		disk_dio_fallbacks++;
-		return fki_file_rw(dk_file, (int)q->write, q->buf, total, q->off);
+		return fki_file_rw(file, (int)q->write, q->buf, total, q->off);
 	}
 
 	while (done < total) {
@@ -1804,7 +2410,7 @@ static noinline long disk_rw_direct(struct linux64_rw_req *q)
 				linux_pages[i] = (char *)img.region.va + (pa - img.region.pa);
 			}
 		}
-		r = fki_file_rw_direct_pages(dk_file, dio, (int)q->write,
+		r = fki_file_rw_direct_pages(file, dio, (int)q->write,
 					     (char *)q->buf + done, linux_pages,
 					     nr_pages, chunk, q->off + done);
 		if (r < 0)
@@ -1819,7 +2425,7 @@ static noinline long disk_rw_direct(struct linux64_rw_req *q)
 fallback:
 	disk_dio_fallbacks++;
 	{
-		long fb = fki_file_rw(dk_file, (int)q->write,
+		long fb = fki_file_rw(file, (int)q->write,
 				      (char *)q->buf + done, total - done, q->off + done);
 		if (fb < 0)
 			return done ? (long)done : fb;
@@ -1827,19 +2433,29 @@ fallback:
 	}
 }
 
-static noinline long disk_rw_sg(struct linux64_disk_sg_req *q)
+static long disk_rw_common(void *file, void *dio_file, struct linux64_rw_req *q)
+{
+	if (!file)
+		return -6;
+	if (!el0_mode && mode == 3 && (READ_ONCE(disk_dio) ? dio_file != NULL : 1))
+		return disk_rw_direct_file(file, dio_file, q);
+	return fki_file_rw(file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
+}
+
+static noinline long disk_rw_sg_file(void *file, void *dio_file,
+				     struct linux64_disk_sg_req *q, unsigned long *sg_hits_out)
 {
 	void *stack_pages[64];
 	int cpu = linux_cpu_of_slot[this_slot()];
 	void **linux_pages = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? disk_dio_pages[cpu] : stack_pages;
 	unsigned int max_batch = (cpu >= 0 && cpu < XNU_MAX_CPUS) ? XNU_DISK_DIO_BATCH : 64;
-	void *dio = READ_ONCE(disk_dio) ? dk_dio_file : NULL;
+	void *dio = READ_ONCE(disk_dio) ? dio_file : NULL;
 	unsigned long total = (unsigned long)q->len;
 	unsigned long done = 0;
 	unsigned int ei = 0;
 	u64_t eoff = 0;
 
-	if (!dk_file)
+	if (!file)
 		return -6;
 	if (el0_mode || mode != 3 || !q->ents || !q->nents || !total ||
 	    ((total | q->off) & 4095ULL) ||
@@ -1910,16 +2526,44 @@ static noinline long disk_rw_sg(struct linux64_disk_sg_req *q)
 		}
 		if (!nr_pages)
 			break;
-		r = fki_file_rw_direct_pages(dk_file, dio, (int)q->write, NULL,
+		r = fki_file_rw_direct_pages(file, dio, (int)q->write, NULL,
 					     linux_pages, nr_pages, chunk, q->off + done);
 		if (r < 0)
 			return done ? (long)done : r;
-		disk_sg_hits++;
+		if (sg_hits_out)
+			(*sg_hits_out)++;
 		done += (unsigned long)r;
 		if ((unsigned long)r < chunk)
 			break;
 	}
 	return (long)done;
+}
+
+static long disk_discard_common(void *file, fki_u64 size, fki_u64 off, unsigned long len,
+				unsigned long *hits_out, unsigned long *bytes_out)
+{
+	int min_kb;
+	u64_t min_bytes;
+	long r;
+
+	if (!file)
+		return -6;
+	if (!READ_ONCE(disk_discard))
+		return 0;
+	min_kb = READ_ONCE(disk_discard_min_kb);
+	min_bytes = min_kb > 0 ? ((u64_t)min_kb << 10) : 0ULL;
+	if (!len || len < min_bytes || off >= size || len > size - off)
+		return 0;
+	r = fki_file_discard(file, off, len);
+	if (r == 0) {
+		disk_discard_hits++;
+		disk_discard_bytes += len;
+		if (hits_out)
+			*hits_out += 1;
+		if (bytes_out)
+			*bytes_out += len;
+	}
+	return r;
 }
 
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2)
@@ -2161,14 +2805,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_DISK_RW) {		/* block disk I/O: q->result = bytes moved or -errno */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
-		if (q) {
-			if (!dk_file)
-				q->result = -6;
-			else if (!el0_mode && mode == 3 && (READ_ONCE(disk_dio) ? dk_dio_file != NULL : 1))
-				q->result = disk_rw_direct(q);
-			else
-				q->result = fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
-		}
+		if (q)
+			q->result = disk_rw_common(dk_file, dk_dio_file, q);
 		if (q && q->result > 0) {
 			int c = linux_cpu_of_slot[this_slot()];
 			if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += (unsigned long)q->result;
@@ -2178,7 +2816,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_DISK_RW_SG) {		/* zero-copy physical scatter-gather disk I/O */
 		struct linux64_disk_sg_req *q = (struct linux64_disk_sg_req *)a1;
 		if (q) {
-			q->result = disk_rw_sg(q);
+			q->result = disk_rw_sg_file(dk_file, dk_dio_file, q, &disk_sg_hits);
 			if (q->result > 0) {
 				int c = linux_cpu_of_slot[this_slot()];
 				if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += (unsigned long)q->result;
@@ -2188,20 +2826,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_DISK_DISCARD) {	/* TRIM / UNMAP on the block disk */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
-		if (q) {
-			if (!dk_file) {
-				q->result = -6;
-			} else if (!READ_ONCE(disk_discard)) {
-				q->result = 0;
-			} else {
-				int min_kb = READ_ONCE(disk_discard_min_kb);
-				u64_t min_bytes = min_kb > 0 ? ((u64_t)min_kb << 10) : 0ULL;
-				if (q->len < min_bytes || q->off >= dk_size || q->len > dk_size - q->off)
-					q->result = 0;
-				else
-					q->result = fki_file_discard(dk_file, q->off, (unsigned long)q->len);
-			}
-		}
+		if (q)
+			q->result = disk_discard_common(dk_file, dk_size, q->off, (unsigned long)q->len, 0, 0);
 		return 0;
 	}
 	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
@@ -2215,6 +2841,155 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 				*(long long *)a1 = r;
 			} else {
 				*(long long *)a1 = 0;
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_EDISK_POLL) {		/* poll hotplug extra disk slot 1..8 */
+		struct linux64_edisk_info *q = (struct linux64_edisk_info *)a1;
+		if (q) {
+			if (q->slot < 1U || q->slot > XNU_DISK_MAX_SLOTS) {
+				q->result = -22;
+			} else {
+				unsigned long flags;
+				struct xnu_edisk_slot *s;
+				u32_t fl = 0;
+
+				edisk_lock_irqsave(flags);
+				s = &edisk_slots[q->slot - 1U];
+				q->gen = s->gen;
+				q->block_size = s->block_size ? s->block_size : 512U;
+				q->size = s->present ? s->size : 0ULL;
+				if (s->present) {
+					fl |= LINUX64_EDISK_PRESENT | LINUX64_EDISK_REMOVABLE;
+					if (s->readonly)
+						fl |= LINUX64_EDISK_READONLY;
+					if (s->eject_req)
+						fl |= LINUX64_EDISK_EJECT_REQ;
+					x_memcpy(q->label, s->label, XNU_DISK_LABEL_MAX);
+				} else {
+					xnu_strlcpy_z(q->label, 0, XNU_DISK_LABEL_MAX);
+				}
+				q->flags = fl;
+				q->result = 0;
+				edisk_unlock_irqrestore(flags);
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_EDISK_RW) {		/* hotplug extra disk read/write */
+		struct linux64_edisk_rw_req *q = (struct linux64_edisk_rw_req *)a1;
+		if (q) {
+			void *f = 0, *dio_f = 0;
+			int err = edisk_io_begin(q->slot, q->gen, (int)q->write, &f, &dio_f, 0);
+			if (err) {
+				q->result = err;
+			} else {
+				struct linux64_rw_req tmp = {
+					.write = q->write, .off = q->off, .len = q->len,
+					.buf = q->buf, .result = -6
+				};
+				long r = disk_rw_common(f, dio_f, &tmp);
+				unsigned long moved = r > 0 ? (unsigned long)r : 0UL;
+
+				q->result = r;
+				edisk_io_end(q->slot, moved, 0, 0, 0, 0);
+				if (moved) {
+					int c = linux_cpu_of_slot[this_slot()];
+					if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += moved;
+				}
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_EDISK_RW_SG) {		/* hotplug extra disk zero-copy SG I/O */
+		struct linux64_edisk_sg_req *q = (struct linux64_edisk_sg_req *)a1;
+		if (q) {
+			void *f = 0, *dio_f = 0;
+			int err = edisk_io_begin(q->slot, q->gen, (int)q->write, &f, &dio_f, 0);
+			if (err) {
+				q->result = err;
+			} else {
+				struct linux64_disk_sg_req tmp = {
+					.write = q->write, .off = q->off, .len = q->len,
+					.ents = q->ents, .nents = q->nents, .reserved = 0, .result = -38
+				};
+				unsigned long sg_hits = 0;
+				long r = disk_rw_sg_file(f, dio_f, &tmp, &sg_hits);
+				unsigned long moved = r > 0 ? (unsigned long)r : 0UL;
+
+				q->result = r;
+				if (sg_hits)
+					disk_sg_hits += sg_hits;
+				edisk_io_end(q->slot, moved, sg_hits, 0, 0, 0);
+				if (moved) {
+					int c = linux_cpu_of_slot[this_slot()];
+					if (c >= 0 && c < XNU_MAX_CPUS) acct_disk_cpu[c] += moved;
+				}
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_EDISK_DISCARD) {	/* hotplug extra disk discard/TRIM */
+		struct linux64_edisk_rw_req *q = (struct linux64_edisk_rw_req *)a1;
+		if (q) {
+			void *f = 0;
+			fki_u64 sz = 0;
+			int err = edisk_io_begin(q->slot, q->gen, 1, &f, 0, &sz);
+			if (err) {
+				q->result = err;
+			} else {
+				unsigned long dhits = 0, dbytes = 0;
+				q->result = disk_discard_common(f, sz, q->off, (unsigned long)q->len, &dhits, &dbytes);
+				edisk_io_end(q->slot, 0, 0, dhits, dbytes, 0);
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_EDISK_SYNC) {		/* hotplug extra disk fsync */
+		struct linux64_edisk_sync_req *q = (struct linux64_edisk_sync_req *)a1;
+		if (q) {
+			void *f = 0;
+			int err = edisk_io_begin(q->slot, q->gen, 0, &f, 0, 0);
+			if (err) {
+				q->result = err;
+			} else {
+				long r = 0;
+				unsigned long shits = 0;
+				if (READ_ONCE(disk_sync)) {
+					r = fki_file_sync(f);
+					if (r == 0) {
+						disk_sync_hits++;
+						shits = 1;
+					}
+				}
+				q->result = r;
+				edisk_io_end(q->slot, 0, 0, 0, 0, shits);
+			}
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_EDISK_EJECTED) {	/* guest acknowledges hotplug extra disk eject */
+		struct linux64_edisk_sync_req *q = (struct linux64_edisk_sync_req *)a1;
+		if (q) {
+			if (q->slot < 1U || q->slot > XNU_DISK_MAX_SLOTS) {
+				q->result = -6;
+			} else {
+				unsigned long flags;
+				struct xnu_edisk_slot *s = &edisk_slots[q->slot - 1U];
+
+				edisk_lock_irqsave(flags);
+				if (!s->present || s->gen != q->gen) {
+					q->result = -6;
+					edisk_unlock_irqrestore(flags);
+				} else {
+					s->present = 0;
+					s->eject_req = 0;
+					q->result = 0;
+					edisk_unlock_irqrestore(flags);
+					edisk_wake_drain();
+					edisk_schedule_reap();
+				}
 			}
 		}
 		return 0;
@@ -2402,6 +3177,24 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_HALT) {	/* the hosted system shut down: XNU would spin with this CPU's interrupts masked */
 		if (dk_file)
 			fki_file_sync(dk_file);
+		for (u32_t slot = 1U; slot <= XNU_DISK_MAX_SLOTS; slot++) {
+			unsigned long flags;
+			u32_t gen = 0;
+			int do_sync = 0;
+			void *f = 0;
+
+			edisk_lock_irqsave(flags);
+			if (edisk_slots[slot - 1U].present && !edisk_slots[slot - 1U].readonly &&
+			    edisk_slots[slot - 1U].file) {
+				gen = edisk_slots[slot - 1U].gen;
+				do_sync = 1;
+			}
+			edisk_unlock_irqrestore(flags);
+			if (do_sync && edisk_io_begin(slot, gen, 0, &f, 0, 0) == 0) {
+				fki_file_sync(f);
+				edisk_io_end(slot, 0, 0, 0, 0, 0);
+			}
+		}
 		logs(a1 ? "xnu: the hosted system asked for a restart: run ended" : "xnu: the hosted system halted: run ended");
 		return 1;
 	}
@@ -4290,6 +5083,7 @@ static void xnu_cleanup(void)
 	xnu_net_rx_irq = 0;
 	xnu_net_waiter_armed = 0;
 	sparse_stop_memd();
+	xnu_disk_ctl_deregister();
 	xnu_fb_deregister();
 	sparse_detach_va();
 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
@@ -4333,6 +5127,7 @@ static void xnu_cleanup(void)
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (dk_dio_file) { fki_file_close(dk_dio_file); dk_dio_file = 0; }
 	if (dk_file) { fki_file_fsync(dk_file); fki_file_close(dk_file); dk_file = 0; }
+	edisk_cleanup_all();
 	if (ci_file) { fki_file_close(ci_file); ci_file = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
 }
@@ -4412,6 +5207,11 @@ static int __init xnu_init(void)
 		else
 			logs("xnu: block disk using buffered bounce I/O");
 	}
+	if (extra_disks) {
+		err = edisk_attach_boot_param();
+		if (err) { logkv("xnu: cannot attach extra_disks, err", (u64_t)(long)err); goto fail; }
+	}
+	xnu_disk_ctl_register();
 	if (hostdisk) {
 		hd_file = fki_file_open(hostdisk, hostdisk_rw, &hd_size);
 		if (!hd_file) { logs("xnu: cannot open the host disk"); err = -2; goto fail; }

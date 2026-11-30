@@ -12,7 +12,8 @@
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
-#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
+#   DISK (/var/tmp/mac.img)  EXTRA_DISKS  DISK_DISCARD_MIN_KB  DISK_MIN_FREE_GB (10)  RAM_MB (7900)  BOOTARGS
+#   CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw; xnu.ko also exposes zero-copy /dev/xnu-fb)  FB_WIDTH (1280)  FB_HEIGHT (800)  FB_HZ (120)  FB_HIDPI (auto|0|1)
 #   KEYSTORE (/var/tmp/xnu-keystore.bin)  PERSIST_KEYSTORE (1: keep valid 1M keystore across boots)  KEYSTORE_RESET (0|1)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IDENTITY_FILE (/var/tmp/xnu-identity.conf)  IDENTITY_RESET (0|1)  XNU_MODEL  XNU_PRODUCT_NAME  SOC_NAME  XNU_ECID  XNU_SERIAL  XNU_MLB  XNU_MAC  XNU_MODEL_NUMBER  XNU_REGION_INFO
@@ -494,6 +495,25 @@ if [ "$SPARSE_MEM" = 1 ]; then
   [ -n "${BALLOON_AUTO_SCAVENGE:-}" ] && SPARSE_ARGS+=("balloon_auto_scavenge=$BALLOON_AUTO_SCAVENGE")
   [ -n "${SPARSE_POOL_CHUNKS:-}" ] && SPARSE_ARGS+=("sparse_pool_chunks=$SPARSE_POOL_CHUNKS")
 fi
+DISK_ARGS=()
+[ -n "${EXTRA_DISKS:-}" ] && DISK_ARGS+=("extra_disks=\"$EXTRA_DISKS\"")
+[ -n "${DISK_DISCARD_MIN_KB:-}" ] && DISK_ARGS+=("disk_discard_min_kb=$DISK_DISCARD_MIN_KB")
+DISK_MIN_FREE_GB=${DISK_MIN_FREE_GB:-10}
+check_disk_free_space() {
+  local target=$1 min_gb=$2 dir avail_bytes free_gb
+  [ -e "$target" ] || return 0
+  case "$min_gb" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$min_gb" -gt 0 ] || return 0
+  dir=$(dirname "$target")
+  [ -d "$dir" ] || return 0
+  avail_bytes=$(df -P -B1 "$dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)
+  case "$avail_bytes" in ''|*[!0-9]*) return 0 ;; esac
+  free_gb=$((avail_bytes / 1073741824))
+  if [ "$avail_bytes" -lt $((min_gb * 1073741824)) ]; then
+    echo "warning: low host disk space on $dir: ${free_gb} GiB free (< ${min_gb} GiB)" >&2
+  fi
+}
+check_disk_free_space "$DISK" "$DISK_MIN_FREE_GB" || true
 # mode=3: the kernel collection; the run lasts until the hosted system halts.
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
@@ -501,7 +521,7 @@ if [ "$SPARSE_MEM" = 1 ]; then
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${SPARSE_ARGS[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+    console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${SPARSE_ARGS[@]}" "${DISK_ARGS[@]}" ${VM16K:-} ${XNU_ARGS:-} \
     > "$INSMOD_LOG" 2>&1 < /dev/null &
   sleep 5
 else
@@ -510,7 +530,7 @@ else
     sudo dmesg -C
     sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
       ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-      console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+      console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${DISK_ARGS[@]}" ${VM16K:-} ${XNU_ARGS:-} \
       > "$INSMOD_LOG" 2>&1 < /dev/null &
     sleep 5
     if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
