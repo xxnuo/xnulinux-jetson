@@ -33,6 +33,16 @@ WQ_ORIG=/var/tmp/xnu-wq-cpumask.orig
 KTHREAD_AFFINITY_FILE=${KTHREAD_AFFINITY_FILE:-/run/xnu-kthread-affinity}
 PROC_ROOT=${PROC_ROOT:-/proc}
 MEMINFO_FILE=${MEMINFO_FILE:-/proc/meminfo}
+DT_COMPAT_FILE=${DT_COMPAT_FILE:-/proc/device-tree/compatible}
+NVME_THREADED_IRQ_FILE=${NVME_THREADED_IRQ_FILE:-/sys/module/nvme/parameters/use_threaded_interrupts}
+reset_tmp_file() {
+  local f=$1
+  [ -n "$f" ] || return 0
+  if [ -e "$f" ] && ! [ -w "$f" ]; then
+    sudo rm -f "$f" 2>/dev/null || true
+  fi
+  : > "$f" 2>/dev/null || { sudo rm -f "$f" 2>/dev/null || true; : > "$f"; }
+}
 JETSON_CLOCKS=${JETSON_CLOCKS:-auto}
 JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-/var/tmp/xnu-jetson-clocks.conf}
 THERM_HIGH_MC=${THERM_HIGH_MC:-78000}
@@ -132,7 +142,7 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))" 2
       [ -n "$all_mask" ] && echo "$all_mask" | sudo tee "$WQ_CPUMASK" >/dev/null 2>&1 || true
     fi
   fi
-  rm -f "$WQ_ORIG"
+  rm -f "$WQ_ORIG" 2>/dev/null || sudo rm -f "$WQ_ORIG" 2>/dev/null || true
 }
 if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced first) and remove xnu.ko
   if [ ! -d /sys/module/xnu ]; then
@@ -141,10 +151,12 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
     echo "no hosted system is running"; exit 0
   fi
   # Flush guest APFS dirty buffers before halting XNU; optional graceful halt when STOP_GRACEFUL_HALT=1.
-  printf 'sync; sync\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null || true
+  printf 'sync; sync\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null ||
+    printf 'sync; sync\n' | sudo tee -a "${CONSOLE_IN:-/var/tmp/console-in}" >/dev/null 2>&1 || true
   sleep "${STOP_SYNC_WAIT:-3}"
   if [ "${STOP_GRACEFUL_HALT:-0}" = 1 ]; then
-    printf 'halt\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null || true
+    printf 'halt\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null ||
+      printf 'halt\n' | sudo tee -a "${CONSOLE_IN:-/var/tmp/console-in}" >/dev/null 2>&1 || true
     for _ in $(seq 1 "${STOP_HALT_WAIT:-15}"); do
       pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
       sleep 1
@@ -348,7 +360,7 @@ if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
   echo "fki: dynamic alloc_contig/CMA mode (carve_mb=0)"
 fi
 # the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the persistent keystore & identity
-: > "$CONSOLE_IN"; : > "$INPUT_IN"; [ -z "$FB_DUMP" ] || : > "$FB_DUMP"
+reset_tmp_file "$CONSOLE_IN"; reset_tmp_file "$INPUT_IN"; [ -z "$FB_DUMP" ] || reset_tmp_file "$FB_DUMP"
 PERSIST_KEYSTORE=${PERSIST_KEYSTORE:-1}
 if [ "$PERSIST_KEYSTORE" = 0 ] || [ "${KEYSTORE_RESET:-0}" = 1 ] || [ ! -f "$KEYSTORE" ] || [ "$(stat -c%s "$KEYSTORE" 2>/dev/null || echo 0)" -ne 1048576 ]; then
   rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"
@@ -422,7 +434,10 @@ fi
 if [ -n "$HOSTCPUS" ] && [ "$CPUS_ISOLATE" = 1 ]; then
   # Keep unbound kernel workqueues (jbd2/ext4/writeback) and systemd slices off XNU's CPUs.
   if [ -r "$WQ_CPUMASK" ] && { [ -w "$WQ_CPUMASK" ] || sudo test -w "$WQ_CPUMASK" 2>/dev/null; }; then
-    [ -s "$WQ_ORIG" ] || cat "$WQ_CPUMASK" > "$WQ_ORIG" 2>/dev/null || true
+    if [ ! -s "$WQ_ORIG" ]; then
+      reset_tmp_file "$WQ_ORIG" 2>/dev/null || true
+      cat "$WQ_CPUMASK" > "$WQ_ORIG" 2>/dev/null || true
+    fi
     echo "$MASK" | sudo tee "$WQ_CPUMASK" >/dev/null 2>&1 || true
   fi
   sudo systemctl set-property --runtime init.scope AllowedCPUs="$HOSTCPUS" 2>/dev/null || true
@@ -569,6 +584,15 @@ check_disk_free_space() {
   fi
 }
 check_disk_free_space "$DISK" "$DISK_MIN_FREE_GB" || true
+check_orin_nvme_irq() {
+  if [ -r "$DT_COMPAT_FILE" ] && tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qx 'nvidia,tegra234'; then
+    if [ "$(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || true)" = "1" ]; then
+      echo "warning: Orin (tegra234) has nvme.use_threaded_interrupts=1 (causes 30s NVMe I/O timeouts under XNU); set nvme.use_threaded_interrupts=0 in /boot/extlinux/extlinux.conf and reboot" >&2
+    fi
+  fi
+}
+check_orin_nvme_irq || true
+reset_tmp_file "$INSMOD_LOG"
 # mode=3: the kernel collection; the run lasts until the hosted system halts.
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it

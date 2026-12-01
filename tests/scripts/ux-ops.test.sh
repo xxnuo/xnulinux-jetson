@@ -380,4 +380,42 @@ finally:
 PY
 check 'xnu-share.sh serves atomic PUT, ETag GET, LOCK/UNLOCK, and PROPFIND cleanly' [ $? = 0 ]
 
+# ---- 7. xnu-selkies.sh Orin (tegra234) encoder fallback & Restart=on-failure
+mkdir -p "$T/selkies/bin" "$T/selkies-run"
+printf '#!/bin/bash\nexit 0\n' > "$T/selkies/bin/selkies"
+chmod +x "$T/selkies/bin/selkies"
+printf '#!/bin/bash\necho "V4L2_PROBE_SHOULD_NOT_RUN" >&2\nexit 1\n' > "$T/selkies/bin/python"
+chmod +x "$T/selkies/bin/python"
+stub systemctl <<'EOF'
+case "${1:-}" in
+  is-active) echo "active" ;;
+esac
+exit 0
+EOF
+stub systemd-run <<'EOF'
+printf '%s\n' "$*" > "$T/systemd-run.args"
+exit 0
+EOF
+stub ss <<'EOF'
+echo "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*"
+EOF
+stub xrandr <<'EOF'
+echo "Screen 0: minimum 8 x 8, current 1920 x 1080, maximum 32767 x 32767"
+echo "DP-1 connected primary 1920x1080+0+0"
+EOF
+stub xwininfo <<'EOF'
+exit 1
+EOF
+printf 'nvidia,p3737-0000+p3701-0005\0nvidia,tegra234\0' > "$T/dt-orin"
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin.out" 2>&1; s=$?
+check 'xnu-selkies.sh selects CPU/CRF backend automatically on Orin (tegra234) with Restart=on-failure' \
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=true$" "$T/selkies-run/run.sh" && grep -q "^RESOLVED_BACKEND=cpu$" "$T/selkies-run/run.sh" && grep -q "^RATE_CONTROL_MODE=crf$" "$T/selkies-run/run.sh" && grep -q -- "-p Restart=on-failure" "$T/systemd-run.args" && ! grep -q "V4L2_PROBE_SHOULD_NOT_RUN" "$T/selkies-orin.out"'
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false USE_CPU=false \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-hw.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin-hw.out" 2>&1; s=$?
+check 'xnu-selkies.sh respects explicit USE_CPU=false override on Orin (tegra234)' \
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=false$" "$T/selkies-run/run-hw.sh" && grep -q "^RESOLVED_BACKEND=hw$" "$T/selkies-run/run-hw.sh"'
+
 finish

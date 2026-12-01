@@ -321,6 +321,28 @@ check 'low host disk space warns to stderr without failing boot' \
   [ $s = 0 -a "$(grep -c '^warning: low host disk space' "$T/out")" = 1 ]
 boot stop
 
+# ---- Orin (tegra234) NVMe threaded IRQ check
+host
+printf 'nvidia,tegra234\0' > "$R/dt-orin"
+echo 1 > "$R/nvme-threaded"
+DT_COMPAT_FILE="$R/dt-orin" NVME_THREADED_IRQ_FILE="$R/nvme-threaded" boot; s=$?
+check 'tegra234 with nvme.use_threaded_interrupts=1 emits warning without failing boot' \
+  [ $s = 0 -a "$(grep -c '^warning: Orin (tegra234) has nvme.use_threaded_interrupts=1' "$T/out")" = 1 ]
+boot stop
+host
+echo 0 > "$R/nvme-threaded"
+DT_COMPAT_FILE="$R/dt-orin" NVME_THREADED_IRQ_FILE="$R/nvme-threaded" boot; s=$?
+check 'tegra234 with nvme.use_threaded_interrupts=0 emits no NVMe warning' \
+  [ $s = 0 -a "$(grep -c '^warning: Orin (tegra234) has nvme.use_threaded_interrupts=1' "$T/out")" = 0 ]
+boot stop
+host
+printf 'nvidia,tegra264\0' > "$R/dt-thor"
+echo 1 > "$R/nvme-threaded"
+DT_COMPAT_FILE="$R/dt-thor" NVME_THREADED_IRQ_FILE="$R/nvme-threaded" boot; s=$?
+check 'tegra264 emits no Orin NVMe warning' \
+  [ $s = 0 -a "$(grep -c '^warning: Orin (tegra234) has nvme.use_threaded_interrupts=1' "$T/out")" = 0 ]
+boot stop
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?

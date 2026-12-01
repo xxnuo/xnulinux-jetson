@@ -23,6 +23,7 @@ CERT_REGEN="${CERT_REGEN:-0}"
 MODE="${MODE:-websockets}"
 ENCODER="${ENCODER:-h264enc}"
 USE_CPU="${USE_CPU:-auto}"
+DT_COMPAT_FILE="${DT_COMPAT_FILE:-/proc/device-tree/compatible}"
 CPU_ENCODE_THREADING="${CPU_ENCODE_THREADING:-auto}"
 ENCODE_DRI="${ENCODE_DRI:-auto}"
 RENDER_DRI="${RENDER_DRI:-auto}"
@@ -46,7 +47,7 @@ AUDIO_BRIDGE="${AUDIO_BRIDGE:-1}"
 AUDIO_PORT="${AUDIO_PORT:-47130}"
 AUDIO_RECV="${AUDIO_RECV:-$SCRIPT_DIR/xnu-audio/xnu-audio-recv.py}"
 UI_TITLE="${UI_TITLE:-xnulinux ($(hostname -s))}"
-RUN_SCRIPT="/run/xnu-selkies-run.sh"
+RUN_SCRIPT="${RUN_SCRIPT:-/run/xnu-selkies-run.sh}"
 
 usage() {
 	local proto="http"
@@ -172,6 +173,10 @@ PY
 	[ "$res" = "ok" ]
 }
 
+is_tegra234() {
+	[ -r "$DT_COMPAT_FILE" ] && tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qx 'nvidia,tegra234'
+}
+
 # Resolves hardware vs CPU backend and sets:
 #   RESOLVED_USE_CPU, RESOLVED_BACKEND, RESOLVED_PRELOAD,
 #   RESOLVED_ENCODE_DRI, RESOLVED_RENDER_DRI, RESOLVED_AUTO_GPU,
@@ -223,11 +228,16 @@ resolve_encoder_backend() {
 			fi
 		fi
 
-		# Standard Tegra V4L2 (Orin) or desktop GPU probe when Thor NVENC path was not selected.
+		# Standard Tegra V4L2 or desktop GPU probe when Thor NVENC path was not selected.
+		# On Orin (nvidia,tegra234), pixelflux's Tegra V4L2 H264 encoder SIGSEGVs in
+		# tegraH264EncoderDestroy on client STOP_VIDEO; keep software CRF/threading unless USE_CPU=false.
 		if [ "$RESOLVED_USE_CPU" != "false" ]; then
 			if [ "$USE_CPU" = "false" ]; then
 				RESOLVED_USE_CPU="false"
 				RESOLVED_BACKEND="hw"
+			elif is_tegra234; then
+				RESOLVED_USE_CPU="true"
+				RESOLVED_BACKEND="cpu"
 			else
 				local try_dri="" try_auto="true"
 				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
@@ -339,7 +349,7 @@ cmd_start() {
 	resolve_encoder_backend
 
 	local run_tmp
-	run_tmp=$(sudo mktemp /run/xnu-selkies-run.XXXXXX)
+	run_tmp=$(sudo mktemp "${RUN_SCRIPT}.XXXXXX")
 	sudo tee "$run_tmp" >/dev/null <<EOF
 #!/bin/bash
 set -euo pipefail
@@ -452,7 +462,8 @@ EOF
 		-p CPUAffinity="$HOSTCPUS" \
 		-p User="$SELKIES_USER" \
 		-p Group="$SELKIES_USER" \
-		-p Restart=no \
+		-p Restart=on-failure \
+		-p RestartSec=2 \
 		/bin/bash "$RUN_SCRIPT"
 
 	local ok=0
@@ -490,12 +501,12 @@ cmd_status() {
 	ss -tln 2>/dev/null | grep -E ":${PORT}[[:space:]]" | sed 's/^/  /' || echo "  (not listening on :$PORT)"
 	local proto="http" host_ip
 	[ "$ENABLE_HTTPS" = "true" ] && proto="https"
-	host_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+	host_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 	[ -n "$host_ip" ] && echo "url: ${proto}://${host_ip}:${PORT}/"
 	echo "display:"
 	DISPLAY="$DISPLAY_NUM" xrandr --query 2>/dev/null | grep -E 'Screen 0| connected' | sed 's/^/  /' || echo "  (DISPLAY=$DISPLAY_NUM unavailable)"
 	echo "modules:"
-	lsmod | grep -E '^(fki|xnu)[[:space:]]' | sed 's/^/  /' || echo "  (none)"
+	lsmod 2>/dev/null | grep -E '^(fki|xnu)[[:space:]]' | sed 's/^/  /' || echo "  (none)"
 	ls -la /dev/xnu-fb 2>/dev/null | sed 's/^/  /' || echo "  missing: /dev/xnu-fb"
 }
 
