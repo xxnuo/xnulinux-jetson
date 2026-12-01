@@ -3967,7 +3967,37 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 
 /* ======================== Dynamic _MTLDevice Subclass ======================== */
 
-static Xm2vDevice *gXm2vDevice = nullptr;
+// The bridge's device. A process that finds what the device can do in the registry (XcmCaps, below) gets its Metal device
+// at once and opens this one behind it, on another thread: whoever needs the handle first waits for it there. Metal
+// makes the device while the application's first window waits for it, and what the open takes (a Vulkan instance and
+// a device made on the host: 0.6 s on an NVIDIA host) is time the main thread has work for. An open that fails there
+// ends the process (initWithAcceleratorPort).
+static Xm2vDevice *gXm2vDeviceOpened = nullptr;
+static std::atomic<bool> gDeviceOpening{false};
+static dispatch_group_t gDeviceOpenGroup;
+static Xm2vDevice *xcmDeviceHandle() {
+    if (__builtin_expect(gDeviceOpening.load(std::memory_order_acquire), 0))
+        dispatch_group_wait(gDeviceOpenGroup, DISPATCH_TIME_FOREVER);
+    return gXm2vDeviceOpened;
+}
+#define gXm2vDevice xcmDeviceHandle()
+
+// What Metal asks of a device before it draws with it. The first process that opens the GPU after a boot (WindowServer)
+// leaves this on the accelerator's registry entry (kexts/XnuDrm: the property "XnuMetalCaps", written once), and later
+// processes answer from it while their own device is still opening. In memory only: a new boot asks the device again.
+struct XcmCaps {
+    uint32_t magic, version;            // 'XCAP', 1
+    char backend[16];                   // "venus": the driver the answers are of
+    char name[128];
+    uint64_t maxBufferLength, threads[3];
+    uint32_t nFamilies, pad;
+    struct { int64_t family; uint64_t yes; } families[32];
+};
+static const uint32_t kXcmCapsMagic = 0x58434150, kXcmCapsVersion = 1;
+static const int64_t kXcmCapsFamilies[] = { 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010,   // Apple1..
+                                            2001, 2002, 3001, 3002, 3003, 4001, 4002, 5001, 5002 };  // Mac, Common, MacCatalyst, Metal3, Metal4
+static XcmCaps gCaps;
+static bool gCapsKnown;     // set before the device object is made, never changed after
 static uint64_t gRegistryID = 0x584e554350550001ULL;
 static id gSingletonDevice = nil;
 
@@ -3978,6 +4008,7 @@ static Xm2vBuffer *xcmAllocSharedReadbackBuffer(size_t len) {
 
 static NSString *xcmDev_name(id, SEL) {
     char buf[256] = {};
+    if (gCapsKnown && gCaps.name[0]) return [NSString stringWithUTF8String:gCaps.name];
     if (gXm2vDevice && xm2v_device_name(gXm2vDevice, buf, sizeof(buf)) > 0)
         return [NSString stringWithUTF8String:buf];
     return @"XnuMetal";
@@ -3997,11 +4028,13 @@ static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
 static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
 static NSUInteger xcmDev_maxBufferLength(id, SEL) {
+    if (gCapsKnown) return (NSUInteger)gCaps.maxBufferLength;
     return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
 }
 static MTLSize xcmDev_maxThreadsPerThreadgroup(id, SEL) {
     uint64_t v[3] = {256, 256, 256};
-    if (gXm2vDevice) xm2v_device_max_threads_per_threadgroup(gXm2vDevice, v);
+    if (gCapsKnown) memcpy(v, gCaps.threads, sizeof(v));
+    else if (gXm2vDevice) xm2v_device_max_threads_per_threadgroup(gXm2vDevice, v);
     return MTLSizeMake((NSUInteger)v[0], (NSUInteger)v[1], (NSUInteger)v[2]);
 }
 static NSUInteger xcmDev_maxTex2D(id, SEL) { return 16384; }
@@ -4024,6 +4057,9 @@ static bool xcmBridgeSupportsFamily(int64_t family) {
     static const void *dev;
     static struct { int64_t family; bool yes; } known[32];
     static unsigned n;
+    if (gCapsKnown) {
+        for (uint32_t i = 0; i < gCaps.nFamilies; i++) if (gCaps.families[i].family == family) return gCaps.families[i].yes != 0;
+    }
     const void *d = gXm2vDevice;
     if (!d) return false;
     os_unfair_lock_lock(&lock);
@@ -6592,17 +6628,69 @@ static std::string xcmResolveIcdLibraryPath(const std::string &icdJsonPath) {
     return full.fileSystemRepresentation;
 }
 
+static id xcmMakeDeviceObject(unsigned port);
+
+// What the registry has of the device, when it is of the driver this process would open (gCaps, gCapsKnown).
+static bool xcmCapsFromRegistry(unsigned port, const char *backend) {
+    if (!port) return false;
+    CFTypeRef p = IORegistryEntryCreateCFProperty(port, CFSTR("XnuMetalCaps"), kCFAllocatorDefault, 0);
+    if (!p) return false;
+    bool ok = false;
+    if (CFGetTypeID(p) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)p) == (CFIndex)sizeof(XcmCaps)) {
+        XcmCaps c;
+        memcpy(&c, CFDataGetBytePtr((CFDataRef)p), sizeof(c));
+        c.backend[sizeof(c.backend) - 1] = 0; c.name[sizeof(c.name) - 1] = 0;
+        if (c.magic == kXcmCapsMagic && c.version == kXcmCapsVersion && !strcmp(c.backend, backend) &&
+            c.nFamilies <= sizeof(c.families) / sizeof(c.families[0])) {
+            gCaps = c;
+            ok = true;
+        }
+    }
+    CFRelease(p);
+    return ok;
+}
+
+// The open device's answers to the registry, for the processes that start later. Once a boot, and only WindowServer's
+// user or root may (the kext checks): any other process leaves it to them.
+static void xcmCapsToRegistry(unsigned port, const char *backend) {
+    if (!port || (getuid() != 0 && getuid() != 88)) return;
+    CFTypeRef have = IORegistryEntryCreateCFProperty(port, CFSTR("XnuMetalCaps"), kCFAllocatorDefault, 0);
+    if (have) { CFRelease(have); return; }
+    XcmCaps c = {};
+    c.magic = kXcmCapsMagic; c.version = kXcmCapsVersion;
+    strlcpy(c.backend, backend, sizeof(c.backend));
+    if (xm2v_device_name(gXm2vDeviceOpened, c.name, sizeof(c.name)) <= 0) c.name[0] = 0;
+    c.maxBufferLength = xm2v_device_max_buffer_length(gXm2vDeviceOpened);
+    c.threads[0] = c.threads[1] = c.threads[2] = 256;
+    xm2v_device_max_threads_per_threadgroup(gXm2vDeviceOpened, c.threads);
+    for (int64_t f : kXcmCapsFamilies) {
+        c.families[c.nFamilies].family = f;
+        c.families[c.nFamilies].yes = xm2v_device_supports_family(gXm2vDeviceOpened, f);
+        c.nFamilies++;
+    }
+    io_connect_t conn = IO_OBJECT_NULL;
+    if (IOServiceOpen(port, mach_task_self(), 0x584e4452 /* 'XNDR': the bridge's user client */, &conn) != KERN_SUCCESS) return;
+    kern_return_t kr = IOConnectCallStructMethod(conn, 3, &c, sizeof(c), nullptr, nullptr);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: the device's capabilities were not taken by the kernel (%#x)", kr);
+}
+
 extern "C" id xnu_cpu_metal_open_device_direct(const char *loader, void *direct_driver_pfn,
                                                const char *icd_json, const char *cache_dir, unsigned port) {
     if (gSingletonDevice) return gSingletonDevice;
-    gXm2vDevice = xm2v_device_open_direct(loader, direct_driver_pfn, icd_json, cache_dir);
-    if (!gXm2vDevice) {
+    gXm2vDeviceOpened = xm2v_device_open_direct(loader, direct_driver_pfn, icd_json, cache_dir);
+    if (!gXm2vDeviceOpened) {
         const char *err = xm2v_last_error();
         fprintf(stderr, "XnuCpuMetal: xm2v_device_open failed (cache=%s): %s\n", cache_dir ?: "(null)", err ?: "?");
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: xm2v_device_open failed (prog=%{public}s uid=%u cache=%{public}s): %{public}s",
                      getprogname(), (unsigned)getuid(), cache_dir ?: "(null)", err ?: "?");
         return nil;
     }
+    return xcmMakeDeviceObject(port);
+}
+
+// The Metal device object. The bridge's device is open, or is being opened and its answers are in gCaps.
+static id xcmMakeDeviceObject(unsigned port) {
     if (port) {
         uint64_t rid = 0;
         if (IORegistryEntryGetRegistryEntryID(port, &rid) == KERN_SUCCESS && rid != 0)
@@ -6639,6 +6727,11 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     static dispatch_once_t once;
     dispatch_once(&once, ^{ kept = [NSMutableArray array]; });
     @synchronized(kept) { [kept addObject:self]; }
+
+    // One device a process, whichever thread asks first: a second one waits here and gets the first one's.
+    static std::mutex openLock;
+    std::lock_guard<std::mutex> opening(openLock);
+    if (gSingletonDevice) return gSingletonDevice;
 
     Dl_info info = {};
     std::string contentsDir;
@@ -6795,10 +6888,46 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
 
     if (!customDriver && !useVenus) configureLavapipeEnv();
 
+    // The driver this process opens by itself (no override names another), where its device is one to open behind the
+    // Metal device: what the registry's answers must be of. Venus only: its open waits for the host and loads nothing
+    // (below), and lavapipe's makes LLVM's JIT, which asks dyld for the process's images.
+    const char *backend = (customDriver || forcedBackend || (envLoader && envLoader[0]) || !useVenus) ? nullptr : "venus";
+
     void *directPfn = directDylib.empty() ? nullptr : xcmLoadDirectDriver(directDylib);
+
+    // Behind the Metal device nothing is loaded: the caller may be inside an image's initializer under a dlopen, where
+    // dyld lets no other thread load an image until the initializer returns, and a thread that loads one behind a
+    // caller waiting for the device would wait for the caller. The driver is loaded (above) and the Vulkan loader is
+    // loaded here, on the caller's thread; the bridge finds the loader loaded (patches/metal2vulkan/0005).
+    if (backend && directPfn && xcmCapsFromRegistry(port, backend) && dlopen(loader.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+        gCapsKnown = true;
+        gDeviceOpenGroup = dispatch_group_create();
+        dispatch_group_enter(gDeviceOpenGroup);
+        gDeviceOpening.store(true, std::memory_order_release);
+        std::string cache(cacheDir);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            Xm2vDevice *d = xm2v_device_open_direct(loader.c_str(), directPfn, icdJson.c_str(), cache.c_str());
+            if (!d) {
+                // Metal has this process's device already, with the answers of the device WindowServer opened: no other
+                // driver can stand in for it now (lavapipe's limits are not the bridge's), and a device that makes
+                // nothing would fail later, somewhere else. The process stops here and says why.
+                const char *err = xm2v_last_error();
+                fprintf(stderr, "XnuCpuMetal: the %s device did not open behind its Metal device: %s\n", backend, err ?: "?");
+                os_log_fault(OS_LOG_DEFAULT, "XnuCpuMetal: the %{public}s device did not open behind its Metal device (prog=%{public}s uid=%u): %{public}s",
+                             backend, getprogname(), (unsigned)getuid(), err ?: "?");
+                abort();
+            }
+            gXm2vDeviceOpened = d;
+            gDeviceOpening.store(false, std::memory_order_release);
+            dispatch_group_leave(gDeviceOpenGroup);
+        });
+        return xcmMakeDeviceObject(port);
+    }
+
     id dev = nil;
     if (directPfn || !icdJson.empty()) {
         dev = xnu_cpu_metal_open_device_direct(loader.c_str(), directPfn, icdJson.c_str(), cacheDir, port);
+        if (dev && backend) xcmCapsToRegistry(port, backend);
     }
     if (!dev && useVenus && !forcedBackend && !customDriver && !lvpDylib.empty()) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: Venus backend open failed (%{public}s), falling back to lavapipe",
