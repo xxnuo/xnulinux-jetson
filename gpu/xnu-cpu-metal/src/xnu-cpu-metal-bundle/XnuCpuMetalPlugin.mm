@@ -210,14 +210,26 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
 
 /* ======================== Base Object ======================== */
 
-@interface XcmObject : NSObject
+@class XcmCommandBuffer;
+
+@interface XcmObject : NSObject {
+    os_unfair_lock _cbLock;
+    __weak XcmCommandBuffer *_lastCmdBuf;
+}
 @property (nonatomic, copy) NSString *label;
+- (void)xcmNoteCommandBuffer:(XcmCommandBuffer *)cb;
 @end
 @implementation XcmObject
+- (instancetype)init {
+    if ((self = [super init])) _cbLock = OS_UNFAIR_LOCK_INIT;
+    return self;
+}
 - (uint64_t)globalTraceObjectID { return 0; }
-- (BOOL)isComplete { return YES; }
-- (BOOL)isWriteComplete { return YES; }
-- (void)waitUntilComplete {}
+- (void)xcmNoteCommandBuffer:(XcmCommandBuffer *)cb {
+    os_unfair_lock_lock(&_cbLock);
+    _lastCmdBuf = cb;
+    os_unfair_lock_unlock(&_cbLock);
+}
 @end
 
 /* ======================== Buffer ======================== */
@@ -946,8 +958,9 @@ static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
     return ((uint32_t)s.red & 0xffu) | (((uint32_t)s.green & 0xffu) << 8) |
            (((uint32_t)s.blue & 0xffu) << 16) | (((uint32_t)s.alpha & 0xffu) << 24);
 }
-- (BOOL)isWriteComplete { return YES; }
-- (BOOL)canGenerateMipmapLevels { return YES; }
+// AppleMetalOpenGLRenderer's gldGenerateTexMipmaps aborts in the CPU path when an MTLTexture exists;
+// returning NO routes mipmap generation through [MTLBlitCommandEncoder generateMipmapsForTexture:].
+- (BOOL)canGenerateMipmapLevels { return NO; }
 - (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice { (void)level; (void)slice; }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid = { _handle ? xm2v_texture_gpu_resource_id(_handle) : 0 };
@@ -2378,6 +2391,8 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
     if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
     [_cmdBuf retainResource:texture];
     [(XcmTexture *)texture syncFromIOSurfaceIfNeeded];
+    if (((XcmTexture *)texture)->_iosurface)
+        [_cmdBuf markDirtyIOSurfaceTexture:(XcmTexture *)texture];
     xm2v_blit_encoder_generate_mipmaps(_handle, ((XcmTexture *)texture)->_handle);
 }
 - (void)synchronizeResource:(id<MTLResource>)resource {
@@ -2387,6 +2402,10 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
         xm2v_blit_encoder_synchronize_buffer(_handle, ((XcmBuffer *)resource)->_handle);
     else if ([resource isKindOfClass:[XcmTexture class]])
         xm2v_blit_encoder_synchronize_texture(_handle, ((XcmTexture *)resource)->_handle);
+}
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)slice; (void)level;
+    [self synchronizeResource:texture];
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (!_handle || !fence || ![(id)fence isKindOfClass:[XcmFence class]]) return;
@@ -2439,6 +2458,8 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
 - (void)retainResource:(id)obj {
     if (!obj) return;
+    if ([obj isKindOfClass:[XcmObject class]])
+        [(XcmObject *)obj xcmNoteCommandBuffer:self];
     XcmBuffer *fb = nil;
     if ([obj isKindOfClass:[XcmBuffer class]]) {
         XcmBuffer *b = (XcmBuffer *)obj;
@@ -2863,6 +2884,27 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
+@end
+
+@implementation XcmObject (Completion)
+- (BOOL)isComplete {
+    os_unfair_lock_lock(&_cbLock);
+    XcmCommandBuffer *cb = _lastCmdBuf;
+    os_unfair_lock_unlock(&_cbLock);
+    if (!cb) return YES;
+    MTLCommandBufferStatus st = [cb status];
+    return !(st >= MTLCommandBufferStatusCommitted && st < MTLCommandBufferStatusCompleted);
+}
+- (BOOL)isWriteComplete { return [self isComplete]; }
+- (void)waitUntilComplete {
+    os_unfair_lock_lock(&_cbLock);
+    XcmCommandBuffer *cb = _lastCmdBuf;
+    os_unfair_lock_unlock(&_cbLock);
+    if (!cb) return;
+    MTLCommandBufferStatus st = [cb status];
+    if (st >= MTLCommandBufferStatusCommitted && st < MTLCommandBufferStatusCompleted)
+        [cb waitUntilCompleted];
+}
 @end
 
 @interface XcmQueue : XcmObject {

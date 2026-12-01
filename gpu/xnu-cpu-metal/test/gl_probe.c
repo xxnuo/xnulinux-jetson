@@ -160,18 +160,22 @@ static int test_core_profile(const char *label, CGLOpenGLProfile profile) {
   glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo0);
   glBindBufferBase(GL_UNIFORM_BUFFER, 1, ubo1);
 
-  uint8_t texels[4 * 4] = {
-      200, 100, 50, 255, 200, 100, 50, 255,
-      200, 100, 50, 255, 200, 100, 50, 255,
-  };
+  uint8_t texels[16 * 16 * 4];
+  for (size_t i = 0; i < sizeof(texels); i += 4) {
+    texels[i + 0] = 200;
+    texels[i + 1] = 100;
+    texels[i + 2] = 50;
+    texels[i + 3] = 255;
+  }
   GLuint tex = 0;
   glGenTextures(1, &tex);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, tex);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                texels);
+  glGenerateMipmap(GL_TEXTURE_2D);
 
   glUseProgram(prog);
   glUniform2f(glGetUniformLocation(prog, "u_bias"), 0.0f, 0.0f);
