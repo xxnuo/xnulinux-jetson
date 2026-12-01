@@ -14,6 +14,9 @@
 //   0 call(in_ptr, in_len, out_ptr, out_max) -> reply_len   a message for xnudrmd (xnudrm_proto.h), client id filled in
 //   1 map(gem_handle, size) -> (user address, map id)        XNUDRM_MAP, then the pages mapped into the task
 //   2 unmap(map id)
+//
+// In addition to 'XNDR' DRM clients, WindowServer opens IOAccelerator with type 0 / 0x20 (IOAccelSurface / IOAccelSurface2)
+// and XnuCpuMetal.bundle opens type 'XGLS' to share backing IOSurface IDs between OpenGL clients and WindowServer.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -23,6 +26,11 @@
 #include <sys/errno.h>
 #include <libkern/copyio.h>
 #include "../../gpu/xnu-drm/xnudrm_proto.h"
+
+static constexpr UInt32 kAccelSurfaceType = 0u;
+static constexpr UInt32 kAccelSurface2Type = 0x20u;
+static constexpr UInt32 kGlSurfaceRegType = 0x58474C53u; // 'XGLS'
+static constexpr unsigned kMaxGlSurfaces = 256;
 
 extern "C" {
 long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
@@ -82,6 +90,44 @@ static long hostcallBuf(const void *in, unsigned long len, void *out, unsigned l
 	return r;
 }
 
+struct GlSurfaceEntry {
+	bool inUse;
+	uint32_t sid;
+	uint32_t mode;
+	uint32_t width;
+	uint32_t height;
+	uint32_t scaledW;
+	uint32_t scaledH;
+	uint32_t iosurfId[4];
+	uint32_t refcnt;
+};
+
+static IOLock *gSurfLock;
+static GlSurfaceEntry gSurfaces[kMaxGlSurfaces];
+
+static GlSurfaceEntry *findSurfaceLocked(uint32_t sid)
+{
+	if (!sid) return nullptr;
+	for (unsigned i = 0; i < kMaxGlSurfaces; i++) {
+		if (gSurfaces[i].inUse && gSurfaces[i].sid == sid) return &gSurfaces[i];
+	}
+	return nullptr;
+}
+
+static GlSurfaceEntry *allocSurfaceLocked(uint32_t sid)
+{
+	if (!sid) return nullptr;
+	GlSurfaceEntry *e = findSurfaceLocked(sid);
+	if (e) return e;
+	for (unsigned i = 0; i < kMaxGlSurfaces; i++) {
+		if (!gSurfaces[i].inUse) {
+			gSurfaces[i] = (GlSurfaceEntry){ .inUse = true, .sid = sid };
+			return &gSurfaces[i];
+		}
+	}
+	return nullptr;
+}
+
 class XnuDrm : public IOService {
 	OSDeclareDefaultStructors(XnuDrm)
 public:
@@ -90,8 +136,11 @@ public:
 
 class AGXDeviceUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(AGXDeviceUserClient)
+	enum ClientKind { kClientNone = 0, kClientDrm = 1, kClientAccelSurface = 2, kClientGlRegistry = 3 };
+	ClientKind fKind = kClientNone;
 	task_t fTask = nullptr;
 	uint32_t fClient = 0;		// xnudrmd's client id (0: not open)
+	uint32_t fSurfaceID = 0;	// WindowServer IOAccelSurface ID
 	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; void *drm4k; };
 	IOLock *fSlotLock = nullptr;
 	Slot *fSlots = nullptr;
@@ -100,6 +149,8 @@ class AGXDeviceUserClient : public IOUserClient {
 	IOReturn doCall(IOExternalMethodArguments *a);
 	IOReturn doMap(IOExternalMethodArguments *a);
 	IOReturn doUnmap(IOExternalMethodArguments *a);
+	IOReturn doAccelSurface(uint32_t selector, IOExternalMethodArguments *a);
+	IOReturn doGlRegistry(uint32_t selector, IOExternalMethodArguments *a);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
 	IOReturn clientClose() override;
@@ -113,6 +164,10 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 
 static bool bridgeInit()
 {
+	if (!gSurfLock) {
+		gSurfLock = IOLockAlloc();
+		if (!gSurfLock) return false;
+	}
 	if (gPoolLock) return true;
 	IOLock *lk = IOLockAlloc();
 	if (!lk) return false;
@@ -149,11 +204,22 @@ bool XnuDrm::start(IOService *provider)
 
 bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
-	// only libxnudrm's opens (type 'XNDR'): Metal or anything else opening the accelerator gets no bridge client
-	if (type != XNUDRM_CONNECT_TYPE) return false;
+	if (type != XNUDRM_CONNECT_TYPE && type != kAccelSurfaceType &&
+	    type != kAccelSurface2Type && type != kGlSurfaceRegType) {
+		return false;
+	}
 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
 	if (!bridgeInit()) return false;	// opened on the accelerator before XnuDrm started
 	fTask = owningTask;
+	if (type == kAccelSurfaceType || type == kAccelSurface2Type) {
+		fKind = kClientAccelSurface;
+		return true;
+	}
+	if (type == kGlSurfaceRegType) {
+		fKind = kClientGlRegistry;
+		return true;
+	}
+	fKind = kClientDrm;
 	xnudrm_hdr r;
 	long n = simple(XNUDRM_OPEN, XNUDRM_VERSION, 0, &r);
 	if (n < 0 || r.status) {
@@ -356,9 +422,172 @@ IOReturn AGXDeviceUserClient::doUnmap(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
+static bool readStructIn(IOExternalMethodArguments *a, void *dst, uint32_t len)
+{
+	if (a->structureInput && a->structureInputSize >= len) {
+		memcpy(dst, a->structureInput, len);
+		return true;
+	}
+	if (a->structureInputDescriptor && a->structureInputDescriptor->getLength() >= len) {
+		return a->structureInputDescriptor->readBytes(0, dst, len) == len;
+	}
+	return false;
+}
+
+IOReturn AGXDeviceUserClient::doAccelSurface(uint32_t selector, IOExternalMethodArguments *a)
+{
+	switch (selector) {
+	case 7: { // kIOAccelSurfaceSetIDMode
+		if (a->scalarInputCount < 2) return kIOReturnBadArgument;
+		uint32_t sid = (uint32_t)a->scalarInput[0];
+		uint32_t mode = (uint32_t)a->scalarInput[1];
+		if (!sid) return kIOReturnBadArgument;
+		IOLockLock(gSurfLock);
+		if (fSurfaceID && fSurfaceID != sid) {
+			GlSurfaceEntry *prev = findSurfaceLocked(fSurfaceID);
+			if (prev && prev->refcnt > 0 && --prev->refcnt == 0) *prev = (GlSurfaceEntry){};
+			fSurfaceID = 0;
+		}
+		GlSurfaceEntry *e = allocSurfaceLocked(sid);
+		if (!e) {
+			IOLockUnlock(gSurfLock);
+			return kIOReturnNoMemory;
+		}
+		if (fSurfaceID != sid) {
+			e->refcnt++;
+			fSurfaceID = sid;
+		}
+		e->mode = mode;
+		IOLockUnlock(gSurfLock);
+		return kIOReturnSuccess;
+	}
+	case 8: { // kIOAccelSurfaceSetScale
+		struct { int16_t bx, by, bw, bh; int16_t sw, sh; } sc;
+		if (fSurfaceID && readStructIn(a, &sc, sizeof(sc))) {
+			IOLockLock(gSurfLock);
+			GlSurfaceEntry *e = findSurfaceLocked(fSurfaceID);
+			if (e) {
+				if (e->width == 0 && sc.bw > 0 && sc.bh > 0) {
+					e->width = (uint32_t)sc.bw;
+					e->height = (uint32_t)sc.bh;
+				}
+				if (sc.sw > 0 && sc.sh > 0) {
+					uint32_t nsw = (uint32_t)sc.sw, nsh = (uint32_t)sc.sh;
+					if ((e->scaledW && e->scaledW != nsw) || (e->scaledH && e->scaledH != nsh)) {
+						for (int i = 0; i < 4; i++) e->iosurfId[i] = 0;
+					}
+					e->scaledW = nsw;
+					e->scaledH = nsh;
+				}
+			}
+			IOLockUnlock(gSurfLock);
+		}
+		return kIOReturnSuccess;
+	}
+	case 6:  // kIOAccelSurfaceSetShapeBacking
+	case 9:  // kIOAccelSurfaceSetShape
+	case 17: { // kIOAccelSurfaceSetShapeBackingAndLength
+		struct { uint32_t num_rects; int16_t x, y, w, h; } rgn;
+		if (fSurfaceID && readStructIn(a, &rgn, sizeof(rgn)) && rgn.w > 0 && rgn.h > 0) {
+			uint32_t nw = (uint32_t)rgn.w, nh = (uint32_t)rgn.h;
+			IOLockLock(gSurfLock);
+			GlSurfaceEntry *e = findSurfaceLocked(fSurfaceID);
+			if (e) {
+				if ((e->width && e->width != nw) || (e->height && e->height != nh)) {
+					for (int i = 0; i < 4; i++) e->iosurfId[i] = 0;
+				}
+				e->width = nw;
+				e->height = nh;
+			}
+			IOLockUnlock(gSurfLock);
+		}
+		return kIOReturnSuccess;
+	}
+	case 2: // kIOAccelSurfaceGetState
+		if (a->scalarOutputCount >= 1) a->scalarOutput[0] = 1; // kIOAccelSurfaceStateIdleBit
+		return kIOReturnSuccess;
+	case 16: // kIOAccelSurfaceControl
+		if (a->scalarOutputCount >= 1) a->scalarOutput[0] = 0;
+		return kIOReturnSuccess;
+	default:
+		if (a->structureOutput && a->structureOutputSize > 0)
+			memset(a->structureOutput, 0, a->structureOutputSize);
+		if (a->scalarOutput && a->scalarOutputCount > 0) {
+			for (uint32_t i = 0; i < a->scalarOutputCount; i++) a->scalarOutput[i] = 0;
+		}
+		return kIOReturnSuccess;
+	}
+}
+
+IOReturn AGXDeviceUserClient::doGlRegistry(uint32_t selector, IOExternalMethodArguments *a)
+{
+	switch (selector) {
+	case 0: { // QUERY_SURFACE(sid) -> (mode, w, h, id0, id1, id2, id3)
+		if (a->scalarInputCount != 1 || a->scalarOutputCount < 7) return kIOReturnBadArgument;
+		uint32_t sid = (uint32_t)a->scalarInput[0];
+		IOLockLock(gSurfLock);
+		GlSurfaceEntry *e = findSurfaceLocked(sid);
+		if (!e) {
+			IOLockUnlock(gSurfLock);
+			return kIOReturnNotFound;
+		}
+		uint32_t w = e->width ? e->width : e->scaledW;
+		uint32_t h = e->height ? e->height : e->scaledH;
+		a->scalarOutput[0] = e->mode;
+		a->scalarOutput[1] = w;
+		a->scalarOutput[2] = h;
+		for (int i = 0; i < 4; i++) a->scalarOutput[3 + i] = e->iosurfId[i];
+		IOLockUnlock(gSurfLock);
+		return kIOReturnSuccess;
+	}
+	case 1: { // BIND_IOSURFACE(sid, bufIdx, iosurfId, w, h, expectedOldId) -> (storedIosurfId)
+		if (a->scalarInputCount < 5 || a->scalarOutputCount < 1) return kIOReturnBadArgument;
+		uint32_t sid = (uint32_t)a->scalarInput[0];
+		uint32_t bufIdx = (uint32_t)a->scalarInput[1];
+		uint32_t iosId = (uint32_t)a->scalarInput[2];
+		uint32_t w = (uint32_t)a->scalarInput[3];
+		uint32_t h = (uint32_t)a->scalarInput[4];
+		uint32_t expectedOld = (a->scalarInputCount >= 6) ? (uint32_t)a->scalarInput[5] : 0u;
+		if (!sid || bufIdx >= 4) return kIOReturnBadArgument;
+		IOLockLock(gSurfLock);
+		GlSurfaceEntry *e = findSurfaceLocked(sid);
+		if (!e) {
+			IOLockUnlock(gSurfLock);
+			return kIOReturnNotFound;
+		}
+		if (e->width == 0 && w > 0 && h > 0) {
+			e->width = w;
+			e->height = h;
+		}
+		if (iosId != 0 && (e->iosurfId[bufIdx] == 0 || e->iosurfId[bufIdx] == expectedOld)) {
+			e->iosurfId[bufIdx] = iosId;
+		}
+		a->scalarOutput[0] = e->iosurfId[bufIdx];
+		IOLockUnlock(gSurfLock);
+		return kIOReturnSuccess;
+	}
+	case 2: { // CLEAR_IOSURFACES(sid)
+		if (a->scalarInputCount != 1) return kIOReturnBadArgument;
+		uint32_t sid = (uint32_t)a->scalarInput[0];
+		IOLockLock(gSurfLock);
+		GlSurfaceEntry *e = findSurfaceLocked(sid);
+		if (e) {
+			for (int i = 0; i < 4; i++) e->iosurfId[i] = 0;
+		}
+		IOLockUnlock(gSurfLock);
+		return kIOReturnSuccess;
+	}
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
     OSObject *, void *)
 {
+	if (fKind == kClientAccelSurface) return doAccelSurface(selector, a);
+	if (fKind == kClientGlRegistry) return doGlRegistry(selector, a);
+	if (fKind != kClientDrm) return kIOReturnNotOpen;
 	switch (selector) {
 	case 0: if (a->scalarInputCount != 4 || a->scalarOutputCount != 1) return kIOReturnBadArgument; return doCall(a);
 	case 1: if (a->scalarInputCount != 2 || a->scalarOutputCount != 2) return kIOReturnBadArgument; return doMap(a);
@@ -369,6 +598,13 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 
 IOReturn AGXDeviceUserClient::clientClose()
 {
+	if (fKind == kClientAccelSurface && fSurfaceID && gSurfLock) {
+		IOLockLock(gSurfLock);
+		GlSurfaceEntry *e = findSurfaceLocked(fSurfaceID);
+		if (e && e->refcnt > 0 && --e->refcnt == 0) *e = (GlSurfaceEntry){};
+		fSurfaceID = 0;
+		IOLockUnlock(gSurfLock);
+	}
 	if (fSlotLock) IOLockLock(fSlotLock);
 	for (unsigned i = 0; i < fNSlots; i++) {
 		if (fSlots[i].map) { fSlots[i].map->release(); fSlots[i].md->release(); fSlots[i] = (Slot){}; }

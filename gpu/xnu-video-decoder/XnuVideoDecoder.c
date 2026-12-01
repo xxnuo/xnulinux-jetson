@@ -22,6 +22,10 @@ static int xnu_debug_enabled(void);
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if __has_include(<ptrauth.h>)
 #include <ptrauth.h>
 #endif
@@ -398,6 +402,27 @@ static void *pending_pop_oldest(XnuVideoDecoderStorage *s)
 	return ref;
 }
 
+static void copy_nv12_plane_to_p010(uint8_t *dst_base, size_t dst_stride_bytes,
+    const uint8_t *src_base, size_t src_stride_bytes, uint32_t w, uint32_t h)
+{
+	for (uint32_t r = 0; r < h; r++) {
+		uint16_t *dst = (uint16_t *)(dst_base + (size_t)r * dst_stride_bytes);
+		const uint8_t *src = src_base + (size_t)r * src_stride_bytes;
+		uint32_t x = 0;
+#if defined(__aarch64__)
+		for (; x + 16u <= w; x += 16u) {
+			uint8x16_t v = vld1q_u8(src + x);
+			uint16x8_t lo = vshll_n_u8(vget_low_u8(v), 8);
+			uint16x8_t hi = vshll_high_n_u8(v, 8);
+			vst1q_u16(dst + x, lo);
+			vst1q_u16(dst + x + 8u, hi);
+		}
+#endif
+		for (; x < w; x++)
+			dst[x] = (uint16_t)src[x] << 8;
+	}
+}
+
 static OSStatus emit_decoded_from_shm(XnuVideoDecoderStorage *s, const struct xnudrm_nvdec_decode *d)
 {
 	void *frame_ref = pending_pop(s, d->out_frame_id);
@@ -439,16 +464,40 @@ static OSStatus emit_decoded_from_shm(XnuVideoDecoderStorage *s, const struct xn
 		uint8_t *dst_y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		size_t dst_y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 		const uint8_t *src_y = s->shm_va + d->y_off;
-		for (uint32_t r = 0; r < h; r++)
-			memcpy(dst_y + (size_t)r * dst_y_stride, src_y + (size_t)r * d->y_stride, w);
 
 		uint8_t *dst_uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t dst_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		const uint8_t *src_uv = s->shm_va + d->uv_off;
 		uint32_t uv_h = (h + 1u) / 2u;
+		size_t pb_uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+		if (pb_uv_h < uv_h) uv_h = (uint32_t)pb_uv_h;
 		uint32_t uv_w = (w + 1u) & ~1u;
-		for (uint32_t r = 0; r < uv_h; r++)
-			memcpy(dst_uv + (size_t)r * dst_uv_stride, src_uv + (size_t)r * d->uv_stride, uv_w);
+
+		if (dst_y && dst_uv && d->y_stride >= w && d->uv_stride >= uv_w) {
+			OSType pf = CVPixelBufferGetPixelFormatType(pb);
+			int is_p010 = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+			    pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+
+			if (is_p010) {
+				if (dst_y_stride >= (size_t)w * 2u && dst_uv_stride >= (size_t)uv_w * 2u) {
+					copy_nv12_plane_to_p010(dst_y, dst_y_stride, src_y, d->y_stride, w, h);
+					copy_nv12_plane_to_p010(dst_uv, dst_uv_stride, src_uv, d->uv_stride, uv_w, uv_h);
+				}
+			} else if (dst_y_stride >= w && dst_uv_stride >= uv_w) {
+				if (dst_y_stride == d->y_stride) {
+					memcpy(dst_y, src_y, (size_t)dst_y_stride * h);
+				} else {
+					for (uint32_t r = 0; r < h; r++)
+						memcpy(dst_y + (size_t)r * dst_y_stride, src_y + (size_t)r * d->y_stride, w);
+				}
+				if (dst_uv_stride == d->uv_stride) {
+					memcpy(dst_uv, src_uv, (size_t)dst_uv_stride * uv_h);
+				} else {
+					for (uint32_t r = 0; r < uv_h; r++)
+						memcpy(dst_uv + (size_t)r * dst_uv_stride, src_uv + (size_t)r * d->uv_stride, uv_w);
+				}
+			}
+		}
 	}
 
 	CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -702,10 +751,14 @@ static OSStatus xnu_decoder_start_session(
 	if (attrs) {
 		SInt32 fmt_420v = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 		SInt32 fmt_420f = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+		SInt32 fmt_p010v = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+		SInt32 fmt_p010f = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
 		CFNumberRef cf_420v = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_420v);
 		CFNumberRef cf_420f = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_420f);
-		const void *vals[2] = { cf_420v, cf_420f };
-		CFArrayRef fmts = CFArrayCreate(kCFAllocatorDefault, vals, 2, &kCFTypeArrayCallBacks);
+		CFNumberRef cf_p010v = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_p010v);
+		CFNumberRef cf_p010f = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_p010f);
+		const void *vals[4] = { cf_420v, cf_420f, cf_p010v, cf_p010f };
+		CFArrayRef fmts = CFArrayCreate(kCFAllocatorDefault, vals, 4, &kCFTypeArrayCallBacks);
 		CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, fmts);
 
 		SInt32 w = (SInt32)s->width;
@@ -726,6 +779,8 @@ static OSStatus xnu_decoder_start_session(
 		if (fmts) CFRelease(fmts);
 		if (cf_420v) CFRelease(cf_420v);
 		if (cf_420f) CFRelease(cf_420f);
+		if (cf_p010v) CFRelease(cf_p010v);
+		if (cf_p010f) CFRelease(cf_p010f);
 		CFRelease(attrs);
 	}
 
