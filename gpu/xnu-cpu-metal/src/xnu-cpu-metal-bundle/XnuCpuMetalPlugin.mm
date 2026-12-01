@@ -2978,8 +2978,10 @@ static NSString *xcmDev_vendorName(id self, SEL _cmd) {
     NSString *n = xcmDev_name(self, _cmd);
     if ([n rangeOfString:@"NVIDIA" options:NSCaseInsensitiveSearch].location != NSNotFound) return @"NVIDIA";
     if ([n rangeOfString:@"AMD" options:NSCaseInsensitiveSearch].location != NSNotFound) return @"AMD";
-    if ([n rangeOfString:@"Apple" options:NSCaseInsensitiveSearch].location != NSNotFound) return @"Apple";
-    return @"XnuLinux";
+    if ([n rangeOfString:@"Intel" options:NSCaseInsensitiveSearch].location != NSNotFound) return @"Intel";
+    // Fallback (e.g. llvmpipe / generic Virtio-GPU) must match AMD/NVIDIA/Intel so
+    // AppleMetalOpenGLRenderer's GLDDeviceRec::initWithDisplayMask does not abort with "Unknown GPU!!".
+    return @"NVIDIA";
 }
 static uint64_t xcmDev_registryID(id, SEL) { return gRegistryID; }
 static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
