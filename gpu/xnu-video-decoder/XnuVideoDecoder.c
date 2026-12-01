@@ -113,8 +113,12 @@ struct PendingFrame {
 
 typedef struct {
 	pthread_mutex_t mu;
+	pthread_cond_t copy_done_cv;
 	int mu_inited;
 	int invalidated;
+	uint32_t active_copies;
+	uint32_t release_slot_mask;
+	uint64_t frames_emitted;
 	CMVideoCodecType requested_codec;
 	uint32_t nvdec_codec;
 	uint32_t width;
@@ -132,6 +136,9 @@ typedef struct {
 	uint8_t *extradata;
 	uint32_t extradata_len;
 	int sent_extradata;
+
+	uint8_t *scratch_buf;
+	size_t scratch_cap;
 
 	uint64_t next_frame_id;
 	struct PendingFrame pending[MAX_PENDING_FRAMES];
@@ -402,44 +409,158 @@ static void *pending_pop_oldest(XnuVideoDecoderStorage *s)
 	return ref;
 }
 
+static int nvdec_call_ring_locked(XnuVideoDecoderStorage *s, uint32_t nr, struct xnudrm_nvdec_decode *req)
+{
+	uint32_t rel = s->release_slot_mask;
+	s->release_slot_mask = 0;
+	req->flags |= XNUDRM_NVDEC_FLAG_RING_SLOTS;
+	req->reserved = rel;
+	int rc = xnudrm_nvdec_call(s->conn, nr, req, sizeof(*req));
+	if (rc != 0)
+		s->release_slot_mask |= rel;
+	return rc;
+}
+
+static inline void widen_u8_to_p010_line(uint16_t *dst, const uint8_t *src, size_t n)
+{
+	size_t x = 0;
+#if defined(__aarch64__)
+	for (; x + 64u <= n; x += 64u) {
+		__builtin_prefetch(src + x + 256u, 0, 0);
+		uint8x16_t v0 = vld1q_u8(src + x);
+		uint8x16_t v1 = vld1q_u8(src + x + 16u);
+		uint8x16_t v2 = vld1q_u8(src + x + 32u);
+		uint8x16_t v3 = vld1q_u8(src + x + 48u);
+		vst1q_u16(dst + x,       vshll_n_u8(vget_low_u8(v0), 8));
+		vst1q_u16(dst + x + 8u,  vshll_high_n_u8(v0, 8));
+		vst1q_u16(dst + x + 16u, vshll_n_u8(vget_low_u8(v1), 8));
+		vst1q_u16(dst + x + 24u, vshll_high_n_u8(v1, 8));
+		vst1q_u16(dst + x + 32u, vshll_n_u8(vget_low_u8(v2), 8));
+		vst1q_u16(dst + x + 40u, vshll_high_n_u8(v2, 8));
+		vst1q_u16(dst + x + 48u, vshll_n_u8(vget_low_u8(v3), 8));
+		vst1q_u16(dst + x + 56u, vshll_high_n_u8(v3, 8));
+	}
+	for (; x + 16u <= n; x += 16u) {
+		uint8x16_t v = vld1q_u8(src + x);
+		vst1q_u16(dst + x,      vshll_n_u8(vget_low_u8(v), 8));
+		vst1q_u16(dst + x + 8u, vshll_high_n_u8(v, 8));
+	}
+#endif
+	for (; x < n; x++)
+		dst[x] = (uint16_t)src[x] << 8;
+}
+
 static void copy_nv12_plane_to_p010(uint8_t *dst_base, size_t dst_stride_bytes,
     const uint8_t *src_base, size_t src_stride_bytes, uint32_t w, uint32_t h)
 {
+	if (h == 0 || w == 0)
+		return;
+	if (dst_stride_bytes == src_stride_bytes * 2u && src_stride_bytes >= w) {
+		widen_u8_to_p010_line((uint16_t *)dst_base, src_base, src_stride_bytes * (size_t)h);
+		return;
+	}
 	for (uint32_t r = 0; r < h; r++) {
 		uint16_t *dst = (uint16_t *)(dst_base + (size_t)r * dst_stride_bytes);
 		const uint8_t *src = src_base + (size_t)r * src_stride_bytes;
-		uint32_t x = 0;
-#if defined(__aarch64__)
-		for (; x + 16u <= w; x += 16u) {
-			uint8x16_t v = vld1q_u8(src + x);
-			uint16x8_t lo = vshll_n_u8(vget_low_u8(v), 8);
-			uint16x8_t hi = vshll_high_n_u8(v, 8);
-			vst1q_u16(dst + x, lo);
-			vst1q_u16(dst + x + 8u, hi);
-		}
-#endif
-		for (; x < w; x++)
-			dst[x] = (uint16_t)src[x] << 8;
+		widen_u8_to_p010_line(dst, src, w);
 	}
 }
 
-static OSStatus emit_decoded_from_shm(XnuVideoDecoderStorage *s, const struct xnudrm_nvdec_decode *d)
+static void copy_nv12_plane_8bit(uint8_t *dst_base, size_t dst_stride,
+    const uint8_t *src_base, size_t src_stride, uint32_t w, uint32_t h)
 {
+	if (h == 0 || w == 0)
+		return;
+	if (dst_stride == src_stride) {
+		memcpy(dst_base, src_base, dst_stride * (size_t)h);
+	} else {
+		for (uint32_t r = 0; r < h; r++)
+			memcpy(dst_base + (size_t)r * dst_stride, src_base + (size_t)r * src_stride, w);
+	}
+}
+
+struct CopyFrameSliceCtx {
+	uint8_t *dst_y;
+	size_t dst_y_stride;
+	const uint8_t *src_y;
+	size_t src_y_stride;
+	uint8_t *dst_uv;
+	size_t dst_uv_stride;
+	const uint8_t *src_uv;
+	size_t src_uv_stride;
+	uint32_t w;
+	uint32_t h;
+	uint32_t uv_w;
+	uint32_t uv_h;
+	uint32_t nslices;
+	int is_p010;
+};
+
+static void copy_frame_slice_fn(void *vctx, size_t slice)
+{
+	const struct CopyFrameSliceCtx *c = (const struct CopyFrameSliceCtx *)vctx;
+	uint32_t y0 = (uint32_t)(((uint64_t)c->h * slice) / c->nslices);
+	uint32_t y1 = (uint32_t)(((uint64_t)c->h * (slice + 1u)) / c->nslices);
+	uint32_t uv0 = (uint32_t)(((uint64_t)c->uv_h * slice) / c->nslices);
+	uint32_t uv1 = (uint32_t)(((uint64_t)c->uv_h * (slice + 1u)) / c->nslices);
+
+	if (c->is_p010) {
+		copy_nv12_plane_to_p010(
+		    c->dst_y + (size_t)y0 * c->dst_y_stride, c->dst_y_stride,
+		    c->src_y + (size_t)y0 * c->src_y_stride, c->src_y_stride,
+		    c->w, y1 - y0);
+		copy_nv12_plane_to_p010(
+		    c->dst_uv + (size_t)uv0 * c->dst_uv_stride, c->dst_uv_stride,
+		    c->src_uv + (size_t)uv0 * c->src_uv_stride, c->src_uv_stride,
+		    c->uv_w, uv1 - uv0);
+	} else {
+		copy_nv12_plane_8bit(
+		    c->dst_y + (size_t)y0 * c->dst_y_stride, c->dst_y_stride,
+		    c->src_y + (size_t)y0 * c->src_y_stride, c->src_y_stride,
+		    c->w, y1 - y0);
+		copy_nv12_plane_8bit(
+		    c->dst_uv + (size_t)uv0 * c->dst_uv_stride, c->dst_uv_stride,
+		    c->src_uv + (size_t)uv0 * c->src_uv_stride, c->src_uv_stride,
+		    c->uv_w, uv1 - uv0);
+	}
+}
+
+/* Called with s->mu HELD; releases s->mu during CVPixelBuffer copy & emit, returns with s->mu HELD. */
+static OSStatus emit_decoded_from_shm_locked(XnuVideoDecoderStorage *s, const struct xnudrm_nvdec_decode *d)
+{
+	uint32_t out_slot = XNUDRM_NVDEC_OUT_SLOT(d->reserved);
 	void *frame_ref = pending_pop(s, d->out_frame_id);
 	if (!frame_ref)
 		frame_ref = pending_pop_oldest(s);
-	if (!frame_ref)
+	if (!frame_ref || !s->session || !s->shm_va || s->invalidated) {
+		if (out_slot < XNUDRM_NVDEC_MAX_SLOTS)
+			s->release_slot_mask |= (1u << out_slot);
 		return noErr;
+	}
+
+	VTDecoderSessionRef session = s->session;
+	const uint8_t *shm_va = s->shm_va;
+	uint64_t shm_size = s->shm_size;
+	struct xnudrm_nvdec_decode dc = *d;
+	s->active_copies++;
+	pthread_mutex_unlock(&s->mu);
 
 	CVPixelBufferRef pb = NULL;
-	CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(s->session);
+	CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session);
 	CVReturn cvr = kCVReturnError;
 	if (pool)
 		cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
 	if (cvr != kCVReturnSuccess || !pb) {
-		OSStatus st = VTDecoderSessionCreatePixelBuffer(s->session, NULL, &pb);
+		OSStatus st = VTDecoderSessionCreatePixelBuffer(session, NULL, &pb);
 		if (st != noErr || !pb) {
-			VTDecoderSessionEmitDecodedFrame(s->session, frame_ref, kVTAllocationFailedErr, 0, NULL);
+			pthread_mutex_lock(&s->mu);
+			if (out_slot < XNUDRM_NVDEC_MAX_SLOTS)
+				s->release_slot_mask |= (1u << out_slot);
+			if (--s->active_copies == 0)
+				pthread_cond_broadcast(&s->copy_done_cv);
+			pthread_mutex_unlock(&s->mu);
+			VTDecoderSessionEmitDecodedFrame(session, frame_ref, kVTAllocationFailedErr, 0, NULL);
+			pthread_mutex_lock(&s->mu);
 			return kVTAllocationFailedErr;
 		}
 	}
@@ -447,63 +568,96 @@ static OSStatus emit_decoded_from_shm(XnuVideoDecoderStorage *s, const struct xn
 	cvr = CVPixelBufferLockBaseAddress(pb, 0);
 	if (cvr != kCVReturnSuccess) {
 		CVPixelBufferRelease(pb);
-		VTDecoderSessionEmitDecodedFrame(s->session, frame_ref, kVTVideoDecoderBadDataErr, 0, NULL);
+		pthread_mutex_lock(&s->mu);
+		if (out_slot < XNUDRM_NVDEC_MAX_SLOTS)
+			s->release_slot_mask |= (1u << out_slot);
+		if (--s->active_copies == 0)
+			pthread_cond_broadcast(&s->copy_done_cv);
+		pthread_mutex_unlock(&s->mu);
+		VTDecoderSessionEmitDecodedFrame(session, frame_ref, kVTVideoDecoderBadDataErr, 0, NULL);
+		pthread_mutex_lock(&s->mu);
 		return kVTVideoDecoderBadDataErr;
 	}
 
-	uint32_t w = d->width;
-	uint32_t h = d->height;
+	uint32_t w = dc.width;
+	uint32_t h = dc.height;
 	size_t pb_w = CVPixelBufferGetWidth(pb);
 	size_t pb_h = CVPixelBufferGetHeight(pb);
 	if (pb_w < w) w = (uint32_t)pb_w;
 	if (pb_h < h) h = (uint32_t)pb_h;
 
 	if (CVPixelBufferIsPlanar(pb) && CVPixelBufferGetPlaneCount(pb) >= 2 &&
-	    (uint64_t)d->y_off + (uint64_t)d->y_stride * h <= s->shm_size &&
-	    (uint64_t)d->uv_off + (uint64_t)d->uv_stride * ((h + 1u) / 2u) <= s->shm_size) {
+	    (uint64_t)dc.y_off + (uint64_t)dc.y_stride * h <= shm_size &&
+	    (uint64_t)dc.uv_off + (uint64_t)dc.uv_stride * ((h + 1u) / 2u) <= shm_size) {
 		uint8_t *dst_y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		size_t dst_y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-		const uint8_t *src_y = s->shm_va + d->y_off;
+		const uint8_t *src_y = shm_va + dc.y_off;
 
 		uint8_t *dst_uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t dst_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-		const uint8_t *src_uv = s->shm_va + d->uv_off;
+		const uint8_t *src_uv = shm_va + dc.uv_off;
 		uint32_t uv_h = (h + 1u) / 2u;
 		size_t pb_uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
 		if (pb_uv_h < uv_h) uv_h = (uint32_t)pb_uv_h;
 		uint32_t uv_w = (w + 1u) & ~1u;
 
-		if (dst_y && dst_uv && d->y_stride >= w && d->uv_stride >= uv_w) {
+		if (dst_y && dst_uv && dc.y_stride >= w && dc.uv_stride >= uv_w) {
 			OSType pf = CVPixelBufferGetPixelFormatType(pb);
 			int is_p010 = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
 			    pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
 
 			if (is_p010) {
 				if (dst_y_stride >= (size_t)w * 2u && dst_uv_stride >= (size_t)uv_w * 2u) {
-					copy_nv12_plane_to_p010(dst_y, dst_y_stride, src_y, d->y_stride, w, h);
-					copy_nv12_plane_to_p010(dst_uv, dst_uv_stride, src_uv, d->uv_stride, uv_w, uv_h);
+					if ((size_t)w * h >= 1920u * 1080u) {
+						struct CopyFrameSliceCtx ctx = {
+							.dst_y = dst_y, .dst_y_stride = dst_y_stride,
+							.src_y = src_y, .src_y_stride = dc.y_stride,
+							.dst_uv = dst_uv, .dst_uv_stride = dst_uv_stride,
+							.src_uv = src_uv, .src_uv_stride = dc.uv_stride,
+							.w = w, .h = h, .uv_w = uv_w, .uv_h = uv_h,
+							.nslices = 4, .is_p010 = 1,
+						};
+						dispatch_apply_f(4, DISPATCH_APPLY_AUTO, &ctx, copy_frame_slice_fn);
+					} else {
+						copy_nv12_plane_to_p010(dst_y, dst_y_stride, src_y, dc.y_stride, w, h);
+						copy_nv12_plane_to_p010(dst_uv, dst_uv_stride, src_uv, dc.uv_stride, uv_w, uv_h);
+					}
 				}
 			} else if (dst_y_stride >= w && dst_uv_stride >= uv_w) {
-				if (dst_y_stride == d->y_stride) {
-					memcpy(dst_y, src_y, (size_t)dst_y_stride * h);
+				if ((size_t)w * h >= 1920u * 1080u) {
+					struct CopyFrameSliceCtx ctx = {
+						.dst_y = dst_y, .dst_y_stride = dst_y_stride,
+						.src_y = src_y, .src_y_stride = dc.y_stride,
+						.dst_uv = dst_uv, .dst_uv_stride = dst_uv_stride,
+						.src_uv = src_uv, .src_uv_stride = dc.uv_stride,
+						.w = w, .h = h, .uv_w = uv_w, .uv_h = uv_h,
+						.nslices = 4, .is_p010 = 0,
+					};
+					dispatch_apply_f(4, DISPATCH_APPLY_AUTO, &ctx, copy_frame_slice_fn);
 				} else {
-					for (uint32_t r = 0; r < h; r++)
-						memcpy(dst_y + (size_t)r * dst_y_stride, src_y + (size_t)r * d->y_stride, w);
-				}
-				if (dst_uv_stride == d->uv_stride) {
-					memcpy(dst_uv, src_uv, (size_t)dst_uv_stride * uv_h);
-				} else {
-					for (uint32_t r = 0; r < uv_h; r++)
-						memcpy(dst_uv + (size_t)r * dst_uv_stride, src_uv + (size_t)r * d->uv_stride, uv_w);
+					copy_nv12_plane_8bit(dst_y, dst_y_stride, src_y, dc.y_stride, w, h);
+					copy_nv12_plane_8bit(dst_uv, dst_uv_stride, src_uv, dc.uv_stride, uv_w, uv_h);
 				}
 			}
 		}
 	}
 
 	CVPixelBufferUnlockBaseAddress(pb, 0);
-	OSStatus emit_st = VTDecoderSessionEmitDecodedFrame(s->session, frame_ref, noErr, 0, pb);
-	XVD_LOG("emit_decoded pb=%p %ux%u emit_st=%d", pb, w, h, (int)emit_st);
+
+	/* Return SHM slot ownership before emitting frame to VideoToolbox callback. */
+	pthread_mutex_lock(&s->mu);
+	if (out_slot < XNUDRM_NVDEC_MAX_SLOTS)
+		s->release_slot_mask |= (1u << out_slot);
+	s->frames_emitted++;
+	if (--s->active_copies == 0)
+		pthread_cond_broadcast(&s->copy_done_cv);
+	pthread_mutex_unlock(&s->mu);
+
+	OSStatus emit_st = VTDecoderSessionEmitDecodedFrame(session, frame_ref, noErr, 0, pb);
+	XVD_LOG("emit_decoded pb=%p %ux%u slot=%u emit_st=%d", pb, w, h, out_slot, (int)emit_st);
 	CVPixelBufferRelease(pb);
+
+	pthread_mutex_lock(&s->mu);
 	return emit_st;
 }
 
@@ -514,15 +668,22 @@ static void drain_host_frames_locked(XnuVideoDecoderStorage *s, int send_flush, 
 
 	if (send_flush) {
 		struct xnudrm_nvdec_decode fl = { .session_id = s->session_id };
-		if (xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_FLUSH, &fl, sizeof(fl)) == 0) {
+		if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_FLUSH, &fl) == 0) {
 			for (int iter = 0; iter < MAX_PENDING_FRAMES * 2; iter++) {
-				if (fl.has_frame && emit_frames && s->session)
-					emit_decoded_from_shm(s, &fl);
-				if (!fl.more_frames)
+				if (fl.has_frame) {
+					if (emit_frames && s->session && !s->invalidated) {
+						emit_decoded_from_shm_locked(s, &fl);
+					} else {
+						uint32_t sl = XNUDRM_NVDEC_OUT_SLOT(fl.reserved);
+						if (sl < XNUDRM_NVDEC_MAX_SLOTS)
+							s->release_slot_mask |= (1u << sl);
+					}
+				}
+				if (!fl.more_frames || s->invalidated)
 					break;
 				memset(&fl, 0, sizeof(fl));
 				fl.session_id = s->session_id;
-				if (xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_PULL, &fl, sizeof(fl)) != 0)
+				if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &fl) != 0)
 					break;
 			}
 		}
@@ -533,8 +694,12 @@ drop_pending:
 		for (;;) {
 			void *ref = pending_pop_oldest(s);
 			if (!ref) break;
-			if (s->session)
-				VTDecoderSessionEmitDecodedFrame(s->session, ref, noErr, kVTDecodeInfo_FrameDropped, NULL);
+			VTDecoderSessionRef session = s->session;
+			if (session) {
+				pthread_mutex_unlock(&s->mu);
+				VTDecoderSessionEmitDecodedFrame(session, ref, noErr, kVTDecodeInfo_FrameDropped, NULL);
+				pthread_mutex_lock(&s->mu);
+			}
 		}
 	}
 }
@@ -547,6 +712,8 @@ static void xnu_decoder_invalidate(CMBaseObjectRef obj)
 	pthread_mutex_lock(&s->mu);
 	if (!s->invalidated) {
 		s->invalidated = 1;
+		while (s->active_copies > 0)
+			pthread_cond_wait(&s->copy_done_cv, &s->mu);
 		drain_host_frames_locked(s, 0, 0, 1);
 		if (s->conn && s->session_id) {
 			struct xnudrm_nvdec_destroy ds = { .session_id = s->session_id };
@@ -582,7 +749,11 @@ static void xnu_decoder_finalize(CMBaseObjectRef obj)
 	}
 	free(s->extradata);
 	s->extradata = NULL;
+	free(s->scratch_buf);
+	s->scratch_buf = NULL;
+	s->scratch_cap = 0;
 	if (s->mu_inited) {
+		pthread_cond_destroy(&s->copy_done_cv);
 		pthread_mutex_destroy(&s->mu);
 		s->mu_inited = 0;
 	}
@@ -695,6 +866,8 @@ static OSStatus xnu_decoder_start_session(
 	s->height = (uint32_t)dims.height;
 	s->next_frame_id = 1;
 	s->sent_extradata = 0;
+	s->release_slot_mask = 0;
+	s->frames_emitted = 0;
 	extract_annexb_extradata(s, fmt);
 
 	io_connect_t conn = 0;
@@ -794,6 +967,29 @@ static OSStatus xnu_decoder_start_session(
 	return noErr;
 }
 
+static const uint8_t *get_block_buffer_bytes(XnuVideoDecoderStorage *s, CMBlockBufferRef bb, size_t len)
+{
+	size_t len_at_off = 0;
+	size_t total_len = 0;
+	char *ptr = NULL;
+	if (CMBlockBufferGetDataPointer(bb, 0, &len_at_off, &total_len, &ptr) == kCMBlockBufferNoErr &&
+	    ptr && len_at_off >= len) {
+		return (const uint8_t *)ptr;
+	}
+
+	if (len > s->scratch_cap) {
+		size_t new_cap = len < 65536u ? 65536u : len;
+		uint8_t *nb = realloc(s->scratch_buf, new_cap);
+		if (!nb)
+			return NULL;
+		s->scratch_buf = nb;
+		s->scratch_cap = new_cap;
+	}
+	if (CMBlockBufferCopyDataBytes(bb, 0, len, s->scratch_buf) != noErr)
+		return NULL;
+	return s->scratch_buf;
+}
+
 static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef sbuf, int reset_flag)
 {
 	CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
@@ -822,45 +1018,36 @@ static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef s
 		if (nls != 1 && nls != 2 && nls != 4)
 			nls = 4;
 
-		uint8_t *tmp = malloc(raw_len);
-		if (!tmp)
+		const uint8_t *src = get_block_buffer_bytes(s, bb, raw_len);
+		if (!src)
 			return 0;
-		if (CMBlockBufferCopyDataBytes(bb, 0, raw_len, tmp) != noErr) {
-			free(tmp);
-			return 0;
-		}
 		size_t pos = 0;
 		while (pos + nls <= raw_len) {
 			uint32_t nlen = 0;
 			for (uint32_t k = 0; k < nls; k++)
-				nlen = (nlen << 8) | tmp[pos + k];
+				nlen = (nlen << 8) | src[pos + k];
 			pos += nls;
 			if (nlen == 0 || pos + nlen > raw_len)
 				break;
 			if (w + 4 + nlen > cap)
 				break;
 			dst[w++] = 0; dst[w++] = 0; dst[w++] = 0; dst[w++] = 1;
-			memcpy(dst + w, tmp + pos, nlen);
+			memcpy(dst + w, src + pos, nlen);
 			w += nlen;
 			pos += nlen;
 		}
-		free(tmp);
 	} else if (s->nvdec_codec == XNUDRM_NVDEC_CODEC_AV1 && !s->sent_extradata && s->extradata && s->extradata_len > 0) {
 		if (raw_len > cap)
 			raw_len = cap;
-		uint8_t *tmp = malloc(raw_len);
-		if (!tmp)
+		const uint8_t *src = get_block_buffer_bytes(s, bb, raw_len);
+		if (!src)
 			return 0;
-		if (CMBlockBufferCopyDataBytes(bb, 0, raw_len, tmp) != noErr) {
-			free(tmp);
-			return 0;
-		}
 		/* Inspect leading OBUs (skipping an optional Temporal Delimiter OBU) for an existing Sequence Header (type 1). */
 		size_t pos = 0;
 		size_t td_end = 0;
 		int has_seq_hdr = 0;
 		for (int n = 0; n < 4 && pos < raw_len; n++) {
-			uint8_t hdr = tmp[pos++];
+			uint8_t hdr = src[pos++];
 			uint8_t obu_type = (hdr >> 3) & 0x0F;
 			uint8_t ext_flag = (hdr >> 2) & 0x01;
 			uint8_t has_size = (hdr >> 1) & 0x01;
@@ -873,7 +1060,7 @@ static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef s
 			if (has_size) {
 				size_ok = 0;
 				for (int i = 0; i < 8 && pos < raw_len; i++) {
-					uint8_t b = tmp[pos++];
+					uint8_t b = src[pos++];
 					obu_size |= (uint64_t)(b & 0x7Fu) << (7 * i);
 					if (!(b & 0x80u)) {
 						size_ok = 1;
@@ -895,24 +1082,29 @@ static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef s
 
 		if (!has_seq_hdr && (size_t)s->extradata_len + raw_len <= cap) {
 			if (td_end > 0) {
-				memcpy(dst + w, tmp, td_end);
+				memcpy(dst + w, src, td_end);
 				w += td_end;
 			}
 			memcpy(dst + w, s->extradata, s->extradata_len);
 			w += s->extradata_len;
-			memcpy(dst + w, tmp + td_end, raw_len - td_end);
+			memcpy(dst + w, src + td_end, raw_len - td_end);
 			w += raw_len - td_end;
 		} else {
-			memcpy(dst, tmp, raw_len);
+			memcpy(dst, src, raw_len);
 			w = raw_len;
 		}
 		s->sent_extradata = 1;
-		free(tmp);
 	} else {
 		if (raw_len > cap)
 			raw_len = cap;
-		if (CMBlockBufferCopyDataBytes(bb, 0, raw_len, dst) != noErr)
+		size_t len_at_off = 0, total_len = 0;
+		char *ptr = NULL;
+		if (CMBlockBufferGetDataPointer(bb, 0, &len_at_off, &total_len, &ptr) == kCMBlockBufferNoErr &&
+		    ptr && len_at_off >= raw_len) {
+			memcpy(dst, ptr, raw_len);
+		} else if (CMBlockBufferCopyDataBytes(bb, 0, raw_len, dst) != noErr) {
 			return 0;
+		}
 		w = raw_len;
 	}
 
@@ -952,30 +1144,44 @@ static OSStatus xnu_decoder_decode_frame(
 		if (rst && CFGetTypeID(rst) == CFBooleanGetTypeID() && CFBooleanGetValue(rst)) {
 			reset_flag = 1;
 			drain_host_frames_locked(s, 1, 1, 1);
+			s->release_slot_mask = 0;
+			if (s->invalidated) {
+				pthread_mutex_unlock(&s->mu);
+				return kVTInvalidSessionErr;
+			}
 		}
 	}
 
 	size_t bs_len = write_sample_to_shm(s, sbuf, reset_flag);
 	XVD_LOG("decode_frame bs_len=%zu reset=%d", bs_len, reset_flag);
 	if (bs_len == 0) {
-		VTDecoderSessionEmitDecodedFrame(s->session, frameRef, noErr, kVTDecodeInfo_FrameDropped, NULL);
+		VTDecoderSessionRef session = s->session;
 		pthread_mutex_unlock(&s->mu);
+		if (session)
+			VTDecoderSessionEmitDecodedFrame(session, frameRef, noErr, kVTDecodeInfo_FrameDropped, NULL);
 		return noErr;
 	}
 
 	uint64_t fid = s->next_frame_id++;
 	if (pending_push(s, fid, frameRef) != 0) {
 		drain_host_frames_locked(s, 1, 1, 1);
-		if (pending_push(s, fid, frameRef) != 0) {
-			VTDecoderSessionEmitDecodedFrame(s->session, frameRef, kVTAllocationFailedErr, 0, NULL);
+		if (s->invalidated) {
 			pthread_mutex_unlock(&s->mu);
+			return kVTInvalidSessionErr;
+		}
+		if (pending_push(s, fid, frameRef) != 0) {
+			VTDecoderSessionRef session = s->session;
+			pthread_mutex_unlock(&s->mu);
+			if (session)
+				VTDecoderSessionEmitDecodedFrame(session, frameRef, kVTAllocationFailedErr, 0, NULL);
 			return kVTAllocationFailedErr;
 		}
 	}
 
 	CMTime pts = CMSampleBufferGetPresentationTimeStamp(sbuf);
 	uint64_t pts_ns = CMTIME_IS_NUMERIC(pts) ? (uint64_t)(CMTimeGetSeconds(pts) * 1e9) : 0ULL;
-	int is_sync = !(frameFlags & kVTDecodeFrame_EnableAsynchronousDecompression);
+	int do_not_output = !!(frameFlags & kVTDecodeFrame_DoNotOutputFrame);
+	int is_sync = !do_not_output && !(frameFlags & kVTDecodeFrame_EnableAsynchronousDecompression);
 
 	struct xnudrm_nvdec_decode req = {
 		.session_id = s->session_id,
@@ -986,13 +1192,14 @@ static OSStatus xnu_decoder_decode_frame(
 		.bitstream_len = (uint32_t)bs_len,
 	};
 
-	int rc = xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_DECODE, &req, sizeof(req));
+	int rc = nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_DECODE, &req);
 	if (rc != 0) {
 		XVD_LOG("decode_frame DECODE err=%d fid=%llu", rc, (unsigned long long)fid);
 		void *dropped = pending_pop(s, fid);
-		if (dropped)
-			VTDecoderSessionEmitDecodedFrame(s->session, dropped, kVTVideoDecoderBadDataErr, 0, NULL);
+		VTDecoderSessionRef session = s->session;
 		pthread_mutex_unlock(&s->mu);
+		if (dropped && session)
+			VTDecoderSessionEmitDecodedFrame(session, dropped, kVTVideoDecoderBadDataErr, 0, NULL);
 		return kVTVideoDecoderBadDataErr;
 	}
 
@@ -1000,34 +1207,51 @@ static OSStatus xnu_decoder_decode_frame(
 	for (int iter = 0; iter < MAX_PENDING_FRAMES && req.has_frame; iter++) {
 		if (req.out_frame_id == fid)
 			emitted_current = 1;
-		emit_decoded_from_shm(s, &req);
-		if (!req.more_frames)
+		emit_decoded_from_shm_locked(s, &req);
+		if (!req.more_frames || s->invalidated)
 			break;
 		memset(&req, 0, sizeof(req));
 		req.session_id = s->session_id;
-		if (xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_PULL, &req, sizeof(req)) != 0)
+		if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &req) != 0)
 			break;
 	}
 
-	/* If caller asked for synchronous completion and frame is still in flight, poll with bounded wait. */
-	for (int retry = 0; retry < 4 && !emitted_current && is_sync; retry++) {
+	if (do_not_output && !emitted_current && !s->invalidated) {
+		void *dropped = pending_pop(s, fid);
+		VTDecoderSessionRef session = s->session;
+		if (dropped && session) {
+			pthread_mutex_unlock(&s->mu);
+			VTDecoderSessionEmitDecodedFrame(session, dropped, noErr, kVTDecodeInfo_FrameDropped, NULL);
+			pthread_mutex_lock(&s->mu);
+			emitted_current = 1;
+		}
+	}
+
+	/* If caller asked for synchronous completion and frame is still in flight, poll with bounded waits (<=25ms/call). */
+	int max_retries = (s->frames_emitted == 0) ? 8 : 2;
+	for (int retry = 0; retry < max_retries && !emitted_current && is_sync && !s->invalidated; retry++) {
 		struct xnudrm_nvdec_decode p = {
 			.session_id = s->session_id,
 			.flags = XNUDRM_NVDEC_FLAG_WAIT,
 		};
-		if (xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_PULL, &p, sizeof(p)) != 0 || !p.has_frame)
+		if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &p) != 0)
 			break;
+		if (!p.has_frame) {
+			if (s->frames_emitted > 0)
+				break;
+			continue;
+		}
 		if (p.out_frame_id == fid)
 			emitted_current = 1;
-		emit_decoded_from_shm(s, &p);
-		while (p.more_frames) {
+		emit_decoded_from_shm_locked(s, &p);
+		while (p.more_frames && !s->invalidated) {
 			memset(&p, 0, sizeof(p));
 			p.session_id = s->session_id;
-			if (xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_PULL, &p, sizeof(p)) != 0 || !p.has_frame)
+			if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &p) != 0 || !p.has_frame)
 				break;
 			if (p.out_frame_id == fid)
 				emitted_current = 1;
-			emit_decoded_from_shm(s, &p);
+			emit_decoded_from_shm_locked(s, &p);
 		}
 	}
 
@@ -1055,16 +1279,40 @@ static OSStatus xnu_decoder_wait_for_async(VTVideoDecoderRef dec)
 		return kVTInvalidSessionErr;
 	pthread_mutex_lock(&s->mu);
 	if (!s->invalidated && s->conn && s->session_id) {
-		for (int iter = 0; iter < 8 && pending_count(s) > 0; iter++) {
+		int empty_streak = 0;
+		for (int iter = 0; iter < MAX_PENDING_FRAMES && pending_count(s) > 0 && !s->invalidated; iter++) {
 			struct xnudrm_nvdec_decode p = {
 				.session_id = s->session_id,
 				.flags = XNUDRM_NVDEC_FLAG_WAIT,
 			};
-			if (xnudrm_nvdec_call(s->conn, XNUDRM_NVDEC_IOCTL_PULL, &p, sizeof(p)) != 0 || !p.has_frame)
+			if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &p) != 0)
 				break;
-			emit_decoded_from_shm(s, &p);
+			if (!p.has_frame) {
+				if (s->frames_emitted > 0 || ++empty_streak >= 4)
+					break;
+				continue;
+			}
+			empty_streak = 0;
+			emit_decoded_from_shm_locked(s, &p);
 			if (!p.more_frames && pending_count(s) == 0)
 				break;
+		}
+		/*
+		 * VideoToolbox's WaitForAsynchronousFrames blocks in FigSemaphoreWaitRelative until EVERY
+		 * previously-async frameRef is emitted. For non-outputting packets (e.g. AV1 invisible alt-ref
+		 * show_frame=0 or decoder-buffered warmup packets), emit FrameDropped WITHOUT flushing NVDEC DPB
+		 * so reference frames stay intact and playback never deadlocks.
+		 */
+		while (pending_count(s) > 0 && !s->invalidated) {
+			void *ref = pending_pop_oldest(s);
+			if (!ref)
+				break;
+			VTDecoderSessionRef session = s->session;
+			if (session) {
+				pthread_mutex_unlock(&s->mu);
+				VTDecoderSessionEmitDecodedFrame(session, ref, noErr, kVTDecodeInfo_FrameDropped, NULL);
+				pthread_mutex_lock(&s->mu);
+			}
 		}
 	}
 	pthread_mutex_unlock(&s->mu);
@@ -1119,6 +1367,7 @@ static OSStatus create_instance_for_codec(
 	XnuVideoDecoderStorage *s = CMBaseObjectGetDerivedStorage(obj);
 	memset(s, 0, sizeof(*s));
 	pthread_mutex_init(&s->mu, NULL);
+	pthread_cond_init(&s->copy_done_cv, NULL);
 	s->mu_inited = 1;
 	s->requested_codec = map_codec_fourcc(codecType) ? codecType : fallbackCodec;
 	*decoderOut = obj;

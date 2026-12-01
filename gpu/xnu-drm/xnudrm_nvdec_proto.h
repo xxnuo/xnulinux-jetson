@@ -10,7 +10,7 @@
 
 #include <stdint.h>
 
-#define XNUDRM_NVDEC_VERSION       1u
+#define XNUDRM_NVDEC_VERSION       2u
 
 #define XNUDRM_NVDEC_IOCTL_BASE    0x58564400u /* 'XVD\0' */
 #define XNUDRM_NVDEC_IOCTL_CAPS    0x58564400u
@@ -23,12 +23,13 @@
 /* Reserved GEM/SHM handle namespace above virglrenderer handles. */
 #define XNUDRM_NVDEC_HANDLE_BASE   0x7F000000u
 
-/* Shared memory layout per decode session (total 28 MiB). */
+/* Shared memory layout per decode session (total 44 MiB: 4 MiB bitstream + 40 MiB dynamic frame ring). */
 #define XNUDRM_NVDEC_BITSTREAM_OFF 0u
 #define XNUDRM_NVDEC_BITSTREAM_CAP (4u << 20)
 #define XNUDRM_NVDEC_FRAME_OFF     (4u << 20)
-#define XNUDRM_NVDEC_FRAME_CAP     (24u << 20)
+#define XNUDRM_NVDEC_FRAME_CAP     (40u << 20)
 #define XNUDRM_NVDEC_SHM_SIZE      (XNUDRM_NVDEC_FRAME_OFF + XNUDRM_NVDEC_FRAME_CAP)
+#define XNUDRM_NVDEC_MAX_SLOTS     16u
 
 /* Codec fourcc values (host/guest little-endian char constants). */
 #define XNUDRM_NVDEC_CODEC_H264    0x61766331u /* 'avc1' */
@@ -43,9 +44,10 @@
 #define XNUDRM_NVDEC_CAP_AV1       (1u << 3)
 
 /* Decode flags. */
-#define XNUDRM_NVDEC_FLAG_RESET    (1u << 0)
-#define XNUDRM_NVDEC_FLAG_SYNC     (1u << 1) /* synchronous decode: wait for output frame */
-#define XNUDRM_NVDEC_FLAG_WAIT     (1u << 2) /* bounded wait on PULL instead of 0ms poll */
+#define XNUDRM_NVDEC_FLAG_RESET      (1u << 0)
+#define XNUDRM_NVDEC_FLAG_SYNC       (1u << 1) /* synchronous decode: bounded wait for output frame */
+#define XNUDRM_NVDEC_FLAG_WAIT       (1u << 2) /* bounded wait on PULL instead of 0ms poll */
+#define XNUDRM_NVDEC_FLAG_RING_SLOTS (1u << 3) /* reserved carries release_slot_mask (in) / out_slot (out) */
 
 struct xnudrm_nvdec_caps {
 	uint32_t version;
@@ -94,7 +96,10 @@ struct xnudrm_nvdec_decode {
 	uint32_t uv_off;
 	uint32_t uv_stride;
 	uint32_t full_range;
-	uint32_t reserved;
+	uint32_t reserved; /* with XNUDRM_NVDEC_FLAG_RING_SLOTS: in=release_slot_mask (low 16b), out=out_slot */
 };
+
+#define XNUDRM_NVDEC_RELEASE_MASK(v) ((uint32_t)(v) & 0xFFFFu)
+#define XNUDRM_NVDEC_OUT_SLOT(v)     ((uint32_t)(v) & 0xFFFFu)
 
 #endif
