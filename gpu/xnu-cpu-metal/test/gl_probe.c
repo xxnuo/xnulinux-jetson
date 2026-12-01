@@ -77,7 +77,7 @@ static int test_core_profile(const char *label, CGLOpenGLProfile profile) {
     return 1;
   }
 
-  GLuint fbo = 0, rbo = 0;
+  GLuint fbo = 0, rbo = 0, ds_rbo = 0;
   glGenFramebuffers(1, &fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glGenRenderbuffers(1, &rbo);
@@ -85,6 +85,11 @@ static int test_core_profile(const char *label, CGLOpenGLProfile profile) {
   glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 64, 64);
   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                             GL_RENDERBUFFER, rbo);
+  glGenRenderbuffers(1, &ds_rbo);
+  glBindRenderbuffer(GL_RENDERBUFFER, ds_rbo);
+  glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 64, 64);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                            GL_RENDERBUFFER, ds_rbo);
   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
     fprintf(stderr, "[%s] incomplete FBO\n", label);
     CGLSetCurrentContext(NULL);
@@ -93,7 +98,16 @@ static int test_core_profile(const char *label, CGLOpenGLProfile profile) {
   }
   glViewport(0, 0, 64, 64);
   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
+  glClearDepth(1.0);
+  glClearStencil(0);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glDepthMask(GL_TRUE);
+  glEnable(GL_STENCIL_TEST);
+  glStencilFunc(GL_ALWAYS, 1, 0xFF);
+  glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+  glStencilMask(0xFF);
 
   const char *vs_src =
       "#version 330 core\n"
@@ -194,6 +208,8 @@ static int test_core_profile(const char *label, CGLOpenGLProfile profile) {
   const uint8_t want[4] = {100, 200, 25, 255};
   int fail = (gerr != GL_NO_ERROR) || check_pixel(label, px, want, 4);
 
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_DEPTH_TEST);
   glDeleteTextures(1, &tex);
   glDeleteBuffers(1, &ubo0);
   glDeleteBuffers(1, &ubo1);
@@ -202,6 +218,7 @@ static int test_core_profile(const char *label, CGLOpenGLProfile profile) {
   glDeleteProgram(prog);
   glDeleteShader(vs);
   glDeleteShader(fs);
+  glDeleteRenderbuffers(1, &ds_rbo);
   glDeleteRenderbuffers(1, &rbo);
   glDeleteFramebuffers(1, &fbo);
   CGLSetCurrentContext(NULL);

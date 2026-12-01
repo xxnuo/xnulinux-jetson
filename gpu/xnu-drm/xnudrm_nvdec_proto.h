@@ -44,6 +44,8 @@
 
 /* Decode flags. */
 #define XNUDRM_NVDEC_FLAG_RESET    (1u << 0)
+#define XNUDRM_NVDEC_FLAG_SYNC     (1u << 1) /* synchronous decode: wait for output frame */
+#define XNUDRM_NVDEC_FLAG_WAIT     (1u << 2) /* bounded wait on PULL instead of 0ms poll */
 
 struct xnudrm_nvdec_caps {
 	uint32_t version;

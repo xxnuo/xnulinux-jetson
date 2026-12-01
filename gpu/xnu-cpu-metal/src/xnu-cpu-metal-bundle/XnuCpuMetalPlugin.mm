@@ -1540,6 +1540,10 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 @public
     Xm2vDepthStencil *_handle;
     id _device;
+    BOOL _readsDepth;
+    BOOL _writesDepth;
+    BOOL _readsStencil;
+    BOOL _writesStencil;
 }
 - (instancetype)initWithHandle:(Xm2vDepthStencil *)h device:(id)dev;
 @end
@@ -1550,6 +1554,10 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 }
 - (void)dealloc { if (_handle) { xm2v_depth_stencil_release(_handle); _handle = nullptr; } }
 - (id<MTLDevice>)device { return _device; }
+- (BOOL)readsDepth { return _readsDepth; }
+- (BOOL)writesDepth { return _writesDepth; }
+- (BOOL)readsStencil { return _readsStencil; }
+- (BOOL)writesStencil { return _writesStencil; }
 @end
 
 @interface XcmEvent : XcmObject {
@@ -1886,6 +1894,17 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
     if (!_handle || !fence || ![(id)fence isKindOfClass:[XcmFence class]]) return;
     [_cmdBuf retainResource:fence];
     xm2v_compute_encoder_wait_fence(_handle, ((XcmFence *)fence)->_handle);
+}
+- (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    (void)lodMinClamp; (void)lodMaxClamp;
+    [self setSamplerState:sampler atIndex:index];
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    (void)indirectBuffer; (void)indirectBufferOffset; (void)threadsPerThreadgroup;
+}
+- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)indirectBuffer; (void)indirectBufferOffset;
 }
 - (void)endEncoding {
     if (_handle) { xm2v_compute_encoder_end(_handle); _handle = nullptr; }
@@ -2280,6 +2299,10 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)io indirectBuffer:(id<MTLBuffer>)ind indirectBufferOffset:(NSUInteger)indo {
     (void)primitiveType; (void)indexType; (void)ib; (void)io; (void)ind; (void)indo;
+}
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
+    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
 }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
@@ -3775,6 +3798,38 @@ static id xcmDev_newGLDrawable(id, SEL) {
 - (NSDictionary *)performanceStatistics { return @{}; }
 - (NSData *)vertexPluginReturnData { return _vertexPluginData; }
 - (NSData *)fragmentPluginReturnData { return _fragmentPluginData; }
+- (NSData *)pluginReturnData { return _vertexPluginData ?: _fragmentPluginData; }
+@end
+
+@interface XcmGLComputePipelineReflection : NSObject {
+@public
+    NSArray *_args;
+    NSData *_pluginData;
+}
+@end
+
+@implementation XcmGLComputePipelineReflection
+- (NSArray *)arguments { return _args ?: @[]; }
+- (NSArray *)bindings { return _args ?: @[]; }
+- (NSData *)pluginReturnData { return _pluginData; }
+- (uint64_t)usageFlags { return 0; }
+- (NSDictionary *)performanceStatistics { return @{}; }
+@end
+
+@implementation XcmFunction (GLReflection)
+- (id)reflectionWithOptions:(NSUInteger)options {
+    (void)options;
+    NSMutableArray *args = [NSMutableArray arrayWithCapacity:_glArgs.size()];
+    for (const auto &g : _glArgs) {
+        XcmGLArgument *a = [[XcmGLArgument alloc] init];
+        a->_info = g;
+        [args addObject:a];
+    }
+    XcmGLComputePipelineReflection *refl = [[XcmGLComputePipelineReflection alloc] init];
+    refl->_args = args;
+    refl->_pluginData = _glPluginData;
+    return refl;
+}
 @end
 
 static std::string xcmExtractEntryNameFromNode(const std::string &nodeText) {
@@ -4565,7 +4620,34 @@ static id xcmDev_newDepthStencil(id self, SEL, MTLDepthStencilDescriptor *desc) 
     fillStencil(desc.frontFaceStencil, dsd.front_face_stencil);
     fillStencil(desc.backFaceStencil, dsd.back_face_stencil);
     Xm2vDepthStencil *ds = xm2v_depth_stencil_new(gXm2vDevice, &dsd);
-    return ds ? [[XcmDepthStencil alloc] initWithHandle:ds device:self] : nil;
+    if (!ds) return nil;
+    XcmDepthStencil *obj = [[XcmDepthStencil alloc] initWithHandle:ds device:self];
+    if (obj) {
+        auto stencilWrites = [](MTLStencilDescriptor *st) -> BOOL {
+            return st && st.writeMask != 0 &&
+                   (st.stencilFailureOperation != MTLStencilOperationKeep ||
+                    st.depthFailureOperation != MTLStencilOperationKeep ||
+                    st.depthStencilPassOperation != MTLStencilOperationKeep);
+        };
+        auto stencilReads = [](MTLStencilDescriptor *st) -> BOOL {
+            return st && ((st.stencilCompareFunction != MTLCompareFunctionAlways && st.readMask != 0) ||
+                          st.stencilFailureOperation != MTLStencilOperationKeep ||
+                          st.depthFailureOperation != MTLStencilOperationKeep ||
+                          st.depthStencilPassOperation != MTLStencilOperationKeep);
+        };
+        auto stencilUsesDepth = [](MTLStencilDescriptor *st) -> BOOL {
+            return st && (st.depthFailureOperation != MTLStencilOperationKeep ||
+                          st.depthStencilPassOperation != MTLStencilOperationKeep);
+        };
+        MTLStencilDescriptor *fs = desc.frontFaceStencil;
+        MTLStencilDescriptor *bs = desc.backFaceStencil;
+        obj->_writesDepth = desc.isDepthWriteEnabled;
+        obj->_readsDepth = (desc.depthCompareFunction != MTLCompareFunctionAlways) ||
+                           desc.isDepthWriteEnabled || stencilUsesDepth(fs) || stencilUsesDepth(bs);
+        obj->_writesStencil = stencilWrites(fs) || stencilWrites(bs);
+        obj->_readsStencil = stencilReads(fs) || stencilReads(bs);
+    }
+    return obj;
 }
 static id xcmDev_newEvent(id self, SEL) {
     if (!gXm2vDevice) return nil;

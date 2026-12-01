@@ -26,7 +26,18 @@ int xnudrmd_ranges(void *va, size_t len, struct xnudrm_range *rg, uint32_t max_b
 	return 0;
 }
 
-static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
+static void check_frame_luma(const uint8_t *shm, const struct xnudrm_nvdec_decode *d, int *nonzero_luma)
+{
+	assert(d->width == 640 && d->height == 360);
+	const uint8_t *y = shm + d->y_off;
+	uint8_t ymax = 0;
+	for (uint32_t i = 0; i < d->height; i += 4)
+		for (uint32_t j = 0; j < d->width; j += 16)
+			if (y[i * d->y_stride + j] > ymax) ymax = y[i * d->y_stride + j];
+	if (ymax > 30) *nonzero_luma = 1;
+}
+
+static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe, int sync_1to1)
 {
 	GError *err = NULL;
 	char desc[512];
@@ -57,7 +68,7 @@ static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
 	int nonzero_luma = 0;
 
 	for (;;) {
-		GstSample *samp = gst_app_sink_try_pull_sample(GST_APP_SINK(esink), 2 * GST_SECOND);
+		GstSample *samp = gst_app_sink_try_pull_sample(GST_APP_SINK(esink), 5 * GST_SECOND);
 		if (!samp) {
 			if (gst_app_sink_is_eos(GST_APP_SINK(esink)))
 				break;
@@ -71,6 +82,7 @@ static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
 
 		struct xnudrm_nvdec_decode d = {
 			.session_id = cr.session_id,
+			.flags = sync_1to1 ? XNUDRM_NVDEC_FLAG_SYNC : 0u,
 			.frame_id = next_fid,
 			.pts_ns = next_fid * 33333333ULL,
 			.bitstream_off = XNUDRM_NVDEC_BITSTREAM_OFF,
@@ -81,15 +93,12 @@ static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
 
 		rc = xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_DECODE, (uint8_t *)&d, sizeof(d));
 		assert(rc == 0);
+		if (sync_1to1) {
+			assert(d.has_frame == 1);
+		}
 		while (d.has_frame) {
-			assert(d.width == 640 && d.height == 360);
 			assert(d.out_frame_id >= 1 && d.out_frame_id <= next_fid);
-			const uint8_t *y = shm + d.y_off;
-			uint8_t ymax = 0;
-			for (uint32_t i = 0; i < d.height; i += 4)
-				for (uint32_t j = 0; j < d.width; j += 16)
-					if (y[i * d.y_stride + j] > ymax) ymax = y[i * d.y_stride + j];
-			if (ymax > 30) nonzero_luma = 1;
+			check_frame_luma(shm, &d, &nonzero_luma);
 			out_frames++;
 			if (!d.more_frames) break;
 			struct xnudrm_nvdec_decode p = { .session_id = cr.session_id };
@@ -103,13 +112,7 @@ static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
 	assert(xnudrmd_nvdec_ioctl(1, XNUDRM_NVDEC_IOCTL_FLUSH, (uint8_t *)&fl, sizeof(fl)) == 0);
 	for (int iter = 0; iter < 50 && (fl.has_frame || fl.more_frames); iter++) {
 		if (fl.has_frame) {
-			assert(fl.width == 640 && fl.height == 360);
-			const uint8_t *y = shm + fl.y_off;
-			uint8_t ymax = 0;
-			for (uint32_t i = 0; i < fl.height; i += 4)
-				for (uint32_t j = 0; j < fl.width; j += 16)
-					if (y[i * fl.y_stride + j] > ymax) ymax = y[i * fl.y_stride + j];
-			if (ymax > 30) nonzero_luma = 1;
+			check_frame_luma(shm, &fl, &nonzero_luma);
 			out_frames++;
 		}
 		if (!fl.more_frames) break;
@@ -128,6 +131,8 @@ static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe)
 	printf("nvdec_unit %s: in=%llu out=%d nonzero_luma=%d\n",
 	    name, (unsigned long long)(next_fid - 1), out_frames, nonzero_luma);
 	assert(out_frames >= 6 && nonzero_luma == 1);
+	if (sync_1to1)
+		assert(out_frames == (int)(next_fid - 1));
 }
 
 int main(void)
@@ -140,17 +145,25 @@ int main(void)
 	assert(caps.codecs & XNUDRM_NVDEC_CAP_H264);
 
 	if (gst_element_factory_find("nvv4l2h264enc")) {
-		test_codec("h264", XNUDRM_NVDEC_CODEC_H264,
-		    "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h264enc ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au");
+		test_codec("h264-sync", XNUDRM_NVDEC_CODEC_H264,
+		    "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h264enc ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au", 1);
 	} else {
-		test_codec("h264", XNUDRM_NVDEC_CODEC_H264,
-		    "videoconvert ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au");
+		test_codec("h264-sync", XNUDRM_NVDEC_CODEC_H264,
+		    "videoconvert ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au", 1);
+	}
+	if (gst_element_factory_find("x264enc")) {
+		test_codec("h264-bframes3-sync", XNUDRM_NVDEC_CODEC_H264,
+		    "videoconvert ! video/x-raw,format=I420 ! x264enc bframes=3 speed-preset=ultrafast ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au", 1);
 	}
 	if (caps.codecs & XNUDRM_NVDEC_CAP_HEVC) {
 		if (gst_element_factory_find("nvv4l2h265enc")) {
-			test_codec("hevc", XNUDRM_NVDEC_CODEC_HEVC,
-			    "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h265enc ! h265parse ! video/x-h265,stream-format=byte-stream,alignment=au");
+			test_codec("hevc-sync", XNUDRM_NVDEC_CODEC_HEVC,
+			    "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h265enc ! h265parse ! video/x-h265,stream-format=byte-stream,alignment=au", 1);
 		}
+	}
+	if ((caps.codecs & XNUDRM_NVDEC_CAP_AV1) && gst_element_factory_find("av1enc") && gst_element_factory_find("av1parse")) {
+		test_codec("av1-sync", XNUDRM_NVDEC_CODEC_AV1,
+		    "videoconvert ! video/x-raw,format=I420 ! av1enc ! av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu", 1);
 	}
 	printf("NVDEC_UNIT_PASS\n");
 	return 0;

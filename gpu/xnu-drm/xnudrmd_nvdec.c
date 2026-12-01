@@ -135,23 +135,28 @@ static void teardown_pipeline_locked(struct nvdec_session *s)
 static int build_pipeline_locked(struct nvdec_session *s)
 {
 	const char *parser_desc = NULL;
-	const char *caps_str = NULL;
+	const char *src_caps_str = NULL;
+	const char *dec_caps_str = NULL;
 	switch (s->codec_fourcc) {
 	case XNUDRM_NVDEC_CODEC_H264:
 		parser_desc = "h264parse";
-		caps_str = "video/x-h264,stream-format=byte-stream,alignment=au";
+		src_caps_str = "video/x-h264,stream-format=byte-stream,alignment=au";
+		dec_caps_str = "video/x-h264,stream-format=byte-stream,alignment=au";
 		break;
 	case XNUDRM_NVDEC_CODEC_HEVC:
 		parser_desc = "h265parse";
-		caps_str = "video/x-h265,stream-format=byte-stream,alignment=au";
+		src_caps_str = "video/x-h265,stream-format=byte-stream,alignment=au";
+		dec_caps_str = "video/x-h265,stream-format=byte-stream,alignment=au";
 		break;
 	case XNUDRM_NVDEC_CODEC_VP9:
 		parser_desc = "vp9parse";
-		caps_str = "video/x-vp9";
+		src_caps_str = "video/x-vp9";
+		dec_caps_str = "video/x-vp9";
 		break;
 	case XNUDRM_NVDEC_CODEC_AV1:
 		parser_desc = "av1parse";
-		caps_str = "video/x-av1,stream-format=obu-stream,alignment=frame";
+		src_caps_str = "video/x-av1,stream-format=obu-stream,alignment=tu";
+		dec_caps_str = "video/x-av1,stream-format=obu-stream,alignment=frame";
 		break;
 	default:
 		return -EINVAL;
@@ -160,9 +165,9 @@ static int build_pipeline_locked(struct nvdec_session *s)
 	char desc[512];
 	snprintf(desc, sizeof(desc),
 	    "appsrc name=src is-live=false format=time block=false ! "
-	    "%s ! %s ! nvv4l2decoder ! nvvidconv ! video/x-raw,format=NV12 ! "
+	    "%s ! %s ! nvv4l2decoder disable-dpb=true ! nvvidconv ! video/x-raw,format=NV12 ! "
 	    "appsink name=sink sync=false max-buffers=8 drop=false",
-	    parser_desc, caps_str);
+	    parser_desc, dec_caps_str);
 
 	GError *err = NULL;
 	GstElement *pipe = gst_parse_launch(desc, &err);
@@ -183,7 +188,7 @@ static int build_pipeline_locked(struct nvdec_session *s)
 		return -EIO;
 	}
 
-	GstCaps *src_caps = gst_caps_from_string(caps_str);
+	GstCaps *src_caps = gst_caps_from_string(src_caps_str);
 	if (src_caps) {
 		gst_app_src_set_caps(GST_APP_SRC(src), src_caps);
 		gst_caps_unref(src_caps);
@@ -457,12 +462,27 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 
 		int pushed_ok = 1;
 		if (d->bitstream_len > 0) {
-			GstBuffer *buf = gst_buffer_new_allocate(NULL, d->bitstream_len, NULL);
+			/* Append trailing AUD NAL unit so h264parse/h265parse flushes each AU immediately. */
+			static const uint8_t h264_aud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
+			static const uint8_t hevc_aud[7] = { 0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50 };
+			const uint8_t *aud = NULL;
+			size_t aud_len = 0;
+			if (s->codec_fourcc == XNUDRM_NVDEC_CODEC_H264) {
+				aud = h264_aud;
+				aud_len = sizeof(h264_aud);
+			} else if (s->codec_fourcc == XNUDRM_NVDEC_CODEC_HEVC) {
+				aud = hevc_aud;
+				aud_len = sizeof(hevc_aud);
+			}
+
+			GstBuffer *buf = gst_buffer_new_allocate(NULL, d->bitstream_len + aud_len, NULL);
 			if (!buf) {
 				pthread_mutex_unlock(&s->mu);
 				return -ENOMEM;
 			}
 			gst_buffer_fill(buf, 0, s->shm_va + d->bitstream_off, d->bitstream_len);
+			if (aud_len > 0)
+				gst_buffer_fill(buf, d->bitstream_len, aud, aud_len);
 			GST_BUFFER_PTS(buf) = (GstClockTime)(d->frame_id * NVDEC_PTS_UNIT_NS);
 			GST_BUFFER_DTS(buf) = GST_CLOCK_TIME_NONE;
 			GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(s->appsrc), buf);
@@ -477,7 +497,14 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 			return -EIO;
 		}
 
-		pull_next_to_reply(s, d, 15ULL * GST_MSECOND);
+		GstClockTime wait_ns;
+		if (s->frames_out == 0)
+			wait_ns = 200ULL * GST_MSECOND;
+		else if (d->flags & XNUDRM_NVDEC_FLAG_SYNC)
+			wait_ns = 100ULL * GST_MSECOND;
+		else
+			wait_ns = 15ULL * GST_MSECOND;
+		pull_next_to_reply(s, d, wait_ns);
 		pthread_mutex_unlock(&s->mu);
 		return 0;
 	}
@@ -489,7 +516,7 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 		struct nvdec_session *s = lookup_session(client, d->session_id, 1);
 		if (!s)
 			return -ENOENT;
-		GstClockTime wait_ns = s->draining ? (15ULL * GST_MSECOND) : 0ULL;
+		GstClockTime wait_ns = (s->draining || (d->flags & XNUDRM_NVDEC_FLAG_WAIT)) ? (25ULL * GST_MSECOND) : 0ULL;
 		pull_next_to_reply(s, d, wait_ns);
 		if (s->draining && s->appsink && (s->peeked || !gst_app_sink_is_eos(GST_APP_SINK(s->appsink))))
 			d->more_frames = 1;
