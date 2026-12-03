@@ -1606,18 +1606,20 @@ static int c_sparse_populate_release_and_cleanup(void)
 	CK(sp_pool_count == 0, "pool should drain back to 0 once urgent waiter clears");
 	sparse_pool_chunks = 4;
 
-	/* Async free ring: release enqueues to sp_free_ring when memd_thread is active, drained by xnu-memd */
+	/* Async free ring: release enqueues to sp_free_ring when memd_thread is active, recycled into sp_pool by xnu-memd */
 	host_mem_avail = 16ULL << 30;
 	memd_thread = &held;
 	int held_async = host_chunk_held;
+	unsigned long recycles_async = mem_pool_recycles;
 	err = -1;
 	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa2, (unsigned long)&err) == 0 && err == 0,
 	   "async MEM_RELEASE failed err=%lld", err);
 	CK(sp_free_count == 1 && host_chunk_held == held_async,
 	   "async release should enqueue handle without freeing on XNU CPU");
 	xnu_memd_tick(0);
-	CK(sp_free_count == 0 && host_chunk_held == held_async - 1 + sp_pool_count,
-	   "xnu-memd tick did not drain async free ring");
+	CK(sp_free_count == 0 && mem_pool_recycles == recycles_async + 1 &&
+	   host_chunk_held == held_async - 1 + sp_pool_count,
+	   "xnu-memd tick did not recycle/drain async free ring");
 	memd_thread = 0;
 
 	host_mem_avail = 16ULL << 30; /* > mem_reserve_mb + 512 */
@@ -1626,12 +1628,49 @@ static int c_sparse_populate_release_and_cleanup(void)
 	xnu_memd_tick(1);
 	CK(sparse_hdr->balloon_target_chunks < prev_target, "balloon_target_chunks should deflate on surplus");
 
+	/* Emergency floor + urgent waiter: recycles balloon-released chunk without Linux buddy alloc */
+	sparse_pool_chunks = 0;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 0, "pool did not drain to 0 before emergency floor recycle test");
+	host_mem_avail = 512ULL << 20;
+	memd_thread = &held;
+	sp_urgent_waiters = 1;
+	unsigned long recycles_floor = mem_pool_recycles;
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa3, (unsigned long)&err) == 0 && err == 0,
+	   "floor recycle MEM_RELEASE failed err=%lld", err);
+	int held_floor = host_chunk_held;
+	xnu_memd_tick(0);
+	CK(sp_free_count == 0 && sp_pool_count == 1 && host_chunk_held == held_floor &&
+	   mem_pool_recycles == recycles_floor + 1,
+	   "emergency floor urgent waiter should recycle chunk into sp_pool without Linux buddy alloc");
+	sp_urgent_waiters = 0;
+	memd_thread = 0;
+
+	/* Alloc failure + urgent waiter: bumps balloon target when buddy alloc fails */
+	host_mem_avail = 16ULL << 30;
+	sparse_pool_chunks = 0;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 0, "pool did not drain to 0 before alloc-fail balloon bump test");
+	host_chunk_fail_sleep = 1;
+	sp_urgent_waiters = 1;
+	sp_alloc_backoff_until = 0;
+	prev_target = sparse_hdr->balloon_target_chunks;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 0 && sparse_hdr->balloon_target_chunks > prev_target,
+	   "alloc failure with urgent waiter should bump balloon_target_chunks");
+	host_chunk_fail_sleep = 0;
+	sp_urgent_waiters = 0;
+	sp_alloc_backoff_until = 0;
+	sparse_pool_chunks = 4;
+
 	/* 8. xnu_cleanup frees every head, demand-populated, and pool chunk (zero leaks!) */
 	window_l1 = 0;
 	xnu_cleanup();
 	free(buf);
 	CK(host_chunk_held == 0, "xnu_cleanup leaked %d 2 MiB chunks!", host_chunk_held);
-	CK(mem_populated_mb == 0 && sp_pool_count == 0, "sparse telemetry/pool not reset on cleanup");
+	CK(mem_populated_mb == 0 && sp_pool_count == 0 && mem_pool_recycles == 0,
+	   "sparse telemetry/pool not reset on cleanup");
 	return bad;
 }
 

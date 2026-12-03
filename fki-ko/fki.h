@@ -96,8 +96,9 @@ void fki_contig_free(struct fki_region *r);
 /*
  * 2 MiB sparse physical memory primitives (Scheme B, native EL1 arm64):
  * - fki_ram_bounds: System RAM [min_pa, max_pa] bounds from iomem.
- * - fki_chunk2m_alloc/free: individual order-9 (2 MiB) zeroed compound pages; atomic=1 uses GFP_NOWAIT,
- *   atomic=0 uses GFP_KERNEL (via fki_linux_runs when called inside fki_enter()).
+ * - fki_chunk2m_alloc/free: individual MIGRATE_MOVABLE order-9 (2 MiB) zeroed compound pages
+ *   (never split to order-0); atomic=1 uses a non-blocking freelist/PCP pop, atomic=0 uses
+ *   GFP_KERNEL | __GFP_MOVABLE (with an alloc_contig_pages fallback in sleeping host context).
  * - fki_phys_to_virt: linear-map virtual address for a valid physical RAM address.
  * - fki_tlbi_va_all: SMP inner-shareable all-ASID TLB invalidation for va.
  * - fki_mem_info: total and available host RAM in bytes (si_mem_available).
