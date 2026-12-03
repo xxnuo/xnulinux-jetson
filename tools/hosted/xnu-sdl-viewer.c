@@ -697,12 +697,12 @@ struct dirty_band {
 	int y0, y1; /* inclusive row range */
 };
 
-static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width, int height,
-			    uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
+static int scan_dirty_bands_range(const uint8_t *src, const uint8_t *shadow, int width, int y_start, int y_end,
+				  uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
 {
 	const size_t row_bytes = (size_t)width * 4u;
 	int nbands = 0;
-	for (int y = 0; y < height; y++) {
+	for (int y = y_start; y < y_end; y++) {
 		size_t off = (size_t)y * (size_t)stride;
 		if (memcmp(src + off, shadow + off, row_bytes) == 0)
 			continue;
@@ -716,6 +716,12 @@ static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width
 		}
 	}
 	return nbands;
+}
+
+static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width, int height,
+			    uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
+{
+	return scan_dirty_bands_range(src, shadow, width, 0, height, stride, bands);
 }
 
 static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width, int height,
@@ -745,6 +751,7 @@ static void usage(const char *argv0)
 	       "  --height N         Framebuffer height in pixels (default: auto or 800)\n"
 	       "  --fps N            Target refresh rate in Hz (default: 60)\n"
 	       "  --fullscreen       Open in desktop fullscreen mode\n"
+	       "  --vsync            Block RenderPresent on display vblank (or $XNU_SDL_VSYNC=1)\n"
 	       "  --swap-alt-cmd     Swap Alt and Super/Command keys for macOS ergonomics (or $XNU_SWAP_ALT_CMD=1)\n"
 	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
 	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"
@@ -762,6 +769,7 @@ int main(int argc, char **argv)
 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
 	int width = 1280, height = 800, fps = 60, fullscreen = 0;
+	int vsync = env_truthy("XNU_SDL_VSYNC");
 	int user_fb = 0, user_width = 0, user_height = 0;
 	int swap_alt_cmd = env_truthy("XNU_SWAP_ALT_CMD");
 	int natural_scroll = env_truthy("XNU_NATURAL_SCROLL");
@@ -778,6 +786,8 @@ int main(int argc, char **argv)
 			return 0;
 		} else if (!strcmp(argv[i], "--fullscreen")) {
 			fullscreen = 1;
+		} else if (!strcmp(argv[i], "--vsync")) {
+			vsync = 1;
 		} else if (!strcmp(argv[i], "--swap-alt-cmd")) {
 			swap_alt_cmd = 1;
 		} else if (!strcmp(argv[i], "--natural-scroll")) {
@@ -905,7 +915,8 @@ int main(int argc, char **argv)
 			sdl.SetWindowSize(win, dm.w, dm.h);
 	}
 
-	void *ren = sdl.CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+	uint32_t ren_flags = SDL_RENDERER_ACCELERATED | (vsync ? SDL_RENDERER_PRESENTVSYNC : 0u);
+	void *ren = sdl.CreateRenderer(win, -1, ren_flags);
 	if (!ren)
 		ren = sdl.CreateRenderer(win, -1, 0);
 	if (!ren) {
@@ -1086,10 +1097,21 @@ int main(int argc, char **argv)
 						for (int attempt = 0; attempt < 2; attempt++) {
 							uint64_t s1 = __atomic_load_n(&fb_ctrl->seq, __ATOMIC_ACQUIRE);
 							uint32_t act = s1 ? (__atomic_load_n(&fb_ctrl->active_buf, __ATOMIC_ACQUIRE) & 1u) : 0u;
+							uint32_t dy0 = __atomic_load_n(&fb_ctrl->dirty_y0, __ATOMIC_RELAXED);
+							uint32_t dy1 = __atomic_load_n(&fb_ctrl->dirty_y1, __ATOMIC_RELAXED);
 							src = (const uint8_t *)fb_map + (size_t)act * fb_buf_stride;
+							const int seq_step = (!force_full && shadow && attempt == 0 && s1 == last_ctrl_seq + 1);
 							if (force_full || !shadow) {
 								bands[0] = (struct dirty_band){ 0, height - 1 };
 								nbands = 1;
+							} else if (seq_step) {
+								if (dy0 >= dy1) {
+									nbands = 0;
+								} else {
+									int y0 = (dy0 < (uint32_t)height) ? (int)dy0 : 0;
+									int y1 = (dy1 <= (uint32_t)height) ? (int)dy1 : height;
+									nbands = scan_dirty_bands_range(src, shadow, width, y0, y1, fb_stride, bands);
+								}
 							} else {
 								nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
 							}
@@ -1112,6 +1134,10 @@ int main(int argc, char **argv)
 							}
 							uint64_t s2 = __atomic_load_n(&fb_ctrl->seq, __ATOMIC_ACQUIRE);
 							committed_seq = s1;
+							if (seq_step && s2 != s1) {
+								force_full = 1;
+								continue;
+							}
 							if (s2 - s1 < 2)
 								break;
 							force_full = 1;

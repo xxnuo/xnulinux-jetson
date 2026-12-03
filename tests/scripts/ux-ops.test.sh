@@ -411,11 +411,27 @@ SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
   DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run.sh" HOSTCPUS="0,1" \
   /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin.out" 2>&1; s=$?
 check 'xnu-selkies.sh selects CPU/CRF backend automatically on Orin (tegra234) with Restart=on-failure' \
-  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=true$" "$T/selkies-run/run.sh" && grep -q "^RESOLVED_BACKEND=cpu$" "$T/selkies-run/run.sh" && grep -q "^RATE_CONTROL_MODE=crf$" "$T/selkies-run/run.sh" && grep -q -- "-p Restart=on-failure" "$T/systemd-run.args" && ! grep -q "V4L2_PROBE_SHOULD_NOT_RUN" "$T/selkies-orin.out"'
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=true$" "$T/selkies-run/run.sh" && grep -q "^RESOLVED_BACKEND=cpu$" "$T/selkies-run/run.sh" && grep -q "^RATE_CONTROL_MODE=crf$" "$T/selkies-run/run.sh" && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run.sh" && grep -q -- "-p Restart=on-failure" "$T/systemd-run.args" && ! grep -q "V4L2_PROBE_SHOULD_NOT_RUN" "$T/selkies-orin.out"'
 SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false USE_CPU=false \
   DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-hw.sh" HOSTCPUS="0,1" \
   /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin-hw.out" 2>&1; s=$?
 check 'xnu-selkies.sh respects explicit USE_CPU=false override on Orin (tegra234)' \
   eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=false$" "$T/selkies-run/run-hw.sh" && grep -q "^RESOLVED_BACKEND=hw$" "$T/selkies-run/run-hw.sh"'
+
+stub xrandr <<'EOF'
+echo "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767"
+echo "HDMI-0 connected primary 3840x2160+0+0"
+EOF
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-4k.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-4k.out" 2>&1; s=$?
+check 'xnu-selkies.sh selects hardware-decodable 4:2:0 and CRF 20,16-40 automatically at 4K' \
+  eval '[ "$s" = 0 ] && grep -q "^VIDEO_FULLCOLOR=false$" "$T/selkies-run/run-4k.sh" && grep -qE "^VIDEO_CRF=20\\\\?,16-40$" "$T/selkies-run/run-4k.sh"'
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
+  VIDEO_FULLCOLOR=true VIDEO_CRF="14,5-40" \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-4k-override.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-4k-override.out" 2>&1; s=$?
+check 'xnu-selkies.sh respects explicit VIDEO_FULLCOLOR and VIDEO_CRF overrides at 4K' \
+  eval '[ "$s" = 0 ] && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run-4k-override.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run-4k-override.sh"'
 
 finish

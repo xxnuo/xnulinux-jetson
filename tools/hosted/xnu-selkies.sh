@@ -30,11 +30,11 @@ RENDER_DRI="${RENDER_DRI:-auto}"
 AUTO_GPU="${AUTO_GPU:-auto}"
 FPS="${FPS:-60}"
 BITRATE="${BITRATE:-35000,2000-100000}"
-VIDEO_CRF="${VIDEO_CRF:-14,5-40}"
+VIDEO_CRF="${VIDEO_CRF:-auto}"
 RATE_CONTROL_MODE="${RATE_CONTROL_MODE:-auto}"
 VIDEO_MIN_QP="${VIDEO_MIN_QP:-8}"
 VIDEO_MAX_QP="${VIDEO_MAX_QP:-20}"
-VIDEO_FULLCOLOR="${VIDEO_FULLCOLOR:-true}"
+VIDEO_FULLCOLOR="${VIDEO_FULLCOLOR:-auto}"
 USE_PAINT_OVER="${USE_PAINT_OVER:-true}"
 PAINT_OVER_JPEG_QUALITY="${PAINT_OVER_JPEG_QUALITY:-95}"
 VIDEO_PAINTOVER_CRF="${VIDEO_PAINTOVER_CRF:-10}"
@@ -177,6 +177,36 @@ is_tegra234() {
 	[ -r "$DT_COMPAT_FILE" ] && tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qx 'nvidia,tegra234'
 }
 
+resolve_quality_profile() {
+	local cur_w="$HEADLESS_WIDTH" cur_h="$HEADLESS_HEIGHT" xrandr_out pixels
+	xrandr_out=$(DISPLAY="$DISPLAY_NUM" xrandr --query 2>/dev/null || true)
+	if [[ "$xrandr_out" =~ current[[:space:]]+([0-9]+)[[:space:]]*x[[:space:]]*([0-9]+) ]]; then
+		cur_w="${BASH_REMATCH[1]}"
+		cur_h="${BASH_REMATCH[2]}"
+	fi
+	pixels=$((cur_w * cur_h))
+
+	if [ "$VIDEO_FULLCOLOR" = "auto" ]; then
+		if [ "$pixels" -gt 3686400 ]; then
+			RESOLVED_FULLCOLOR="false"
+		else
+			RESOLVED_FULLCOLOR="true"
+		fi
+	else
+		RESOLVED_FULLCOLOR="$VIDEO_FULLCOLOR"
+	fi
+
+	if [ "$VIDEO_CRF" = "auto" ]; then
+		if [ "$pixels" -gt 3686400 ]; then
+			RESOLVED_VIDEO_CRF="20,16-40"
+		else
+			RESOLVED_VIDEO_CRF="14,5-40"
+		fi
+	else
+		RESOLVED_VIDEO_CRF="$VIDEO_CRF"
+	fi
+}
+
 # Resolves hardware vs CPU backend and sets:
 #   RESOLVED_USE_CPU, RESOLVED_BACKEND, RESOLVED_PRELOAD,
 #   RESOLVED_ENCODE_DRI, RESOLVED_RENDER_DRI, RESOLVED_AUTO_GPU,
@@ -216,7 +246,7 @@ resolve_encoder_backend() {
 			if [ -f "$NVENC_SHIM" ]; then
 				local try_dri="$pcie_nv_node"
 				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
-				if probe_pixelflux_hw "$codec" "$NVENC_SHIM" "$try_dri" "nvidia" "$VIDEO_FULLCOLOR"; then
+				if probe_pixelflux_hw "$codec" "$NVENC_SHIM" "$try_dri" "nvidia" "${RESOLVED_FULLCOLOR:-$VIDEO_FULLCOLOR}"; then
 					RESOLVED_USE_CPU="false"
 					RESOLVED_BACKEND="nvenc"
 					RESOLVED_PRELOAD="$NVENC_SHIM"
@@ -242,7 +272,7 @@ resolve_encoder_backend() {
 				local try_dri="" try_auto="true"
 				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
 				[ "$AUTO_GPU" != "auto" ] && try_auto="$AUTO_GPU"
-				if probe_pixelflux_hw "$codec" "" "$try_dri" "$try_auto" "$VIDEO_FULLCOLOR"; then
+				if probe_pixelflux_hw "$codec" "" "$try_dri" "$try_auto" "${RESOLVED_FULLCOLOR:-$VIDEO_FULLCOLOR}"; then
 					RESOLVED_USE_CPU="false"
 					RESOLVED_BACKEND="tegra"
 					[ "$ENCODE_DRI" != "auto" ] && RESOLVED_ENCODE_DRI="$ENCODE_DRI"
@@ -345,6 +375,7 @@ cmd_start() {
 	sudo systemctl reset-failed xnu-selkies 2>/dev/null || true
 
 	ensure_headless_display
+	resolve_quality_profile
 	ensure_https_cert
 	resolve_encoder_backend
 
@@ -373,11 +404,11 @@ RESOLVED_RENDER_DRI=$(printf '%q' "$RESOLVED_RENDER_DRI")
 RESOLVED_AUTO_GPU=$(printf '%q' "$RESOLVED_AUTO_GPU")
 FPS=$(printf '%q' "$FPS")
 BITRATE=$(printf '%q' "$BITRATE")
-VIDEO_CRF=$(printf '%q' "$VIDEO_CRF")
+VIDEO_CRF=$(printf '%q' "$RESOLVED_VIDEO_CRF")
 RATE_CONTROL_MODE=$(printf '%q' "$RESOLVED_RC_MODE")
 VIDEO_MIN_QP=$(printf '%q' "$VIDEO_MIN_QP")
 VIDEO_MAX_QP=$(printf '%q' "$VIDEO_MAX_QP")
-VIDEO_FULLCOLOR=$(printf '%q' "$VIDEO_FULLCOLOR")
+VIDEO_FULLCOLOR=$(printf '%q' "$RESOLVED_FULLCOLOR")
 USE_PAINT_OVER=$(printf '%q' "$USE_PAINT_OVER")
 PAINT_OVER_JPEG_QUALITY=$(printf '%q' "$PAINT_OVER_JPEG_QUALITY")
 VIDEO_PAINTOVER_CRF=$(printf '%q' "$VIDEO_PAINTOVER_CRF")
