@@ -1875,6 +1875,67 @@ static int c_edisk_lifecycle(void)
 	return bad;
 }
 
+static int c_fb_double_buf(void)
+{
+	const u64_t image_off = KV & 0x1fffffULL, image_size = 3 * PG;
+	struct boot_args_v2 *ba;
+	unsigned char *buf;
+	char err[256] = { 0 };
+
+	bad = 0;
+	CK(sizeof(struct xnu_fb_ctrl) == 64, "xnu_fb_ctrl is %zu bytes, not 64", sizeof(struct xnu_fb_ctrl));
+	mode = 3; sparse_mem = 1; ram_mb = 256; fb_width = 1280; fb_height = 800; fb_double = 1;
+	CK(xnu_fb_is_double() == 1, "xnu_fb_is_double should be enabled in mode=3");
+	CK(FB_REGION_SIZE == 2ULL * FB_BUF_STRIDE + 0x4000ULL, "FB_REGION_SIZE mismatch");
+	if (sparse_compute_layout(image_off, image_size, 0x80000000ULL, 0x1025c6ffffULL) != 0)
+		return 1;
+	sp_boot_head_hpas = sparse_alloc_array((unsigned long)sp_head_chunks * sizeof(fki_u64));
+	for (u32_t c = 0; c < sp_head_chunks; c++)
+		sp_boot_head_hpas[c] = 0x100000000ULL + ((u64_t)c << LINUX64_SPARSE_SHIFT);
+	buf = calloc(1, (size_t)sp_head_size);
+	if (!buf) return 2;
+	ba = build_boot(buf, sp_xpa_base, sp_total_size, image_off, image_size);
+	CK(ba != 0, "build_boot returned NULL");
+	if (ba) {
+		const struct xnu_fb_ctrl *c = (const struct xnu_fb_ctrl *)(buf + fb_off + 2ULL * FB_BUF_STRIDE);
+		const unsigned int *px0 = (const unsigned int *)(buf + fb_off);
+		const unsigned int *px1 = (const unsigned int *)(buf + fb_off + FB_BUF_STRIDE);
+		CK(c->magic == XNU_FB_CTRL_MAGIC && c->version == XNU_FB_CTRL_VERSION && c->buf_stride == FB_BUF_STRIDE,
+		   "xnu_fb_ctrl header invalid");
+		CK(px0[0] == 0xff000000u && px1[0] == 0xff000000u, "double framebuffers not initialized opaque black");
+		dt_root = xr_dt_parse((const unsigned char *)ba->deviceTreeP, ba->deviceTreeLength, err, sizeof(err));
+		CK(dt_root != 0, "xr_dt_parse failed: %s", err);
+		if (dt_root) {
+			u32(at("/arm-io/gpu"), "/arm-io/gpu", "xnu-fb-double", 1);
+			xr_dt_free((struct xr_node *)dt_root);
+			dt_root = 0;
+		}
+		CK(ba->topOfKernelData >= sp_xpa_base + fb_off + FB_REGION_SIZE + sp_tables_size,
+		   "topOfKernelData does not cover double-buffered framebuffer + sparse tables");
+	}
+	/* Verify active_buf/seq switching via xnu_fb_get_ctrl / xnu_fb_active_off */
+	sparse_mem = 0;
+	img.region.va = buf;
+	{
+		struct xnu_fb_ctrl *ctrl = xnu_fb_get_ctrl();
+		CK(ctrl != 0, "xnu_fb_get_ctrl returned NULL");
+		if (ctrl) {
+			CK(xnu_fb_active_off() == 0, "initial active off != 0");
+			ctrl->active_buf = 1;
+			ctrl->seq = 1;
+			CK(xnu_fb_active_off() == FB_BUF_STRIDE, "flipped active off != FB_BUF_STRIDE");
+			ctrl->active_buf = 0;
+			ctrl->seq = 2;
+			CK(xnu_fb_active_off() == 0, "flipped back active off != 0");
+		}
+	}
+	img.region.va = 0;
+	sparse_mem = 1;
+	xnu_cleanup();
+	free(buf);
+	return bad;
+}
+
 static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 2 with the defaults: a bare kernel loads, its threaded fixups applied", c_defaults },
 	{ "mode 2, ram_mb=4: the framebuffer is inside the region", c_ram4 },
@@ -1943,6 +2004,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "sparse_mem=1: MEM_POPULATE/RELEASE, physmap L2 + TLBI, disk_rw_sg demand populate, xnu-memd closed-loop and zero-leak cleanup", c_sparse_populate_release_and_cleanup },
 	{ "sparse_mem=1 rejects non-mode-3 and EL0 hosts cleanly", c_sparse_mode_reject },
 	{ "hotplug extra disks: attach/poll/rw/sg/discard/sync/ro/stale-gen/eject/detach/extra_disks and cleanup", c_edisk_lifecycle },
+	{ "fb_double=1: double-buffered framebuffer + XFB2 control page + active buffer flip", c_fb_double_buf },
 };
 
 int main(void)

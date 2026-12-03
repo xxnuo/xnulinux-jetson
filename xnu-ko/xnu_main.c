@@ -193,6 +193,8 @@ static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
 static int fb_width = 1280, fb_height = 800;
 module_param(fb_width, int, 0444);
 module_param(fb_height, int, 0444);
+static int fb_double = 1;
+module_param(fb_double, int, 0444);
 static char *fb_dump;
 module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
@@ -201,7 +203,30 @@ static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its L
 #define FB_MAX_WIDTH 3840
 #define FB_MAX_HEIGHT 2160
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * (u64_t)fb_height * 4ULL : 0ULL)
-#define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
+#define FB_BUF_STRIDE ((FB_SIZE + 0x3fffULL) & ~0x3fffULL)
+#define XNU_FB_FLAG_EL0        (1U << 0)
+#define XNU_FB_FLAG_DOUBLE_BUF (1U << 1)
+#define XNU_FB_CTRL_MAGIC      0x58464232U /* 'XFB2' */
+#define XNU_FB_CTRL_VERSION    1U
+
+struct xnu_fb_ctrl {
+	u32_t magic;
+	u32_t version;
+	u64_t buf_stride;
+	u64_t seq;
+	u32_t active_buf;
+	u32_t dirty_y0;
+	u32_t dirty_y1;
+	u32_t reserved[7];
+};
+
+static inline int xnu_fb_is_double(void)
+{
+	return fb_double && mode == 3 && !el0_mode && FB_SIZE > 0 && ram_mb >= 64;
+}
+
+#define FB_REGION_SIZE (FB_SIZE ? (xnu_fb_is_double() ? (2ULL * FB_BUF_STRIDE + 0x4000ULL) : FB_SIZE) : 0ULL)
+#define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_REGION_SIZE + 0x3fff) & ~0x3fffULL))
 
 #ifdef __KERNEL__
 struct xnu_fb_info {
@@ -1173,7 +1198,7 @@ static int sparse_compute_layout(u64_t image_off, u64_t image_size, fki_u64 ram_
 		u64_t off_rd = (off_dt + 0x40000ULL + 0x3fffULL) & ~0x3fffULL;
 		u64_t off_tc = (off_rd + rd_size + 0x3fffULL) & ~0x3fffULL;
 		u64_t off_fb = (off_tc + TC_SEG_SIZE + 0x3fffULL) & ~0x3fffULL;
-		u64_t off_sp = (off_fb + FB_SIZE + 0x3fffULL) & ~0x3fffULL;
+		u64_t off_sp = (off_fb + FB_REGION_SIZE + 0x3fffULL) & ~0x3fffULL;
 		u64_t sp_end = (off_sp + tables_sz + 0x3fffULL) & ~0x3fffULL;
 
 		head_size = (sp_end + (64ULL << 20) + LINUX64_SPARSE_CHUNK_MASK) & ~LINUX64_SPARSE_CHUNK_MASK;
@@ -3690,9 +3715,11 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		 * no driver claims: /arm-io's device_type keeps Apple's ARM IO driver off). Without the node WindowServer counted
 		 * no framebuffer and ran headless.
 		 */
-		adt_node(&a, 2, 0);
+		adt_node(&a, xnu_fb_is_double() ? 3 : 2, 0);
 		adt_prop_str(&a, "name", "gpu");
 		adt_prop_str(&a, "compatible", "paravirtualizedgraphics,gpu");
+		if (xnu_fb_is_double())
+			adt_prop_u32(&a, "xnu-fb-double", 1);
 	}
 	if (a.err) { logs("xnu: ADT overflow"); return 0; }
 	u64_t dt_len = adt_size(&a);
@@ -3716,25 +3743,39 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		logkv("xnu: static trust cache bytes", tc_size);
 	}
 	if (FB_SIZE) {
-		if (off_fb > size || FB_SIZE > size - off_fb) {
+		u64_t fb_span = FB_REGION_SIZE;
+		if (off_fb > size || fb_span > size - off_fb) {
 			logs("xnu: framebuffer does not fit in DRAM region");
 			return 0;
 		}
 		unsigned int *px = (unsigned int *)(base_va + off_fb);
 		for (u64_t i = 0; i < FB_SIZE / 4; i++)
 			px[i] = 0xff000000;	/* opaque black until the first frame */
+		if (xnu_fb_is_double()) {
+			unsigned int *px1 = (unsigned int *)(base_va + off_fb + FB_BUF_STRIDE);
+			struct xnu_fb_ctrl *ctrl = (struct xnu_fb_ctrl *)(base_va + off_fb + 2ULL * FB_BUF_STRIDE);
+			for (u64_t i = 0; i < FB_SIZE / 4; i++)
+				px1[i] = 0xff000000;
+			for (unsigned int b = 0; b < sizeof(*ctrl); b++)
+				((unsigned char *)ctrl)[b] = 0;
+			ctrl->magic = XNU_FB_CTRL_MAGIC;
+			ctrl->version = XNU_FB_CTRL_VERSION;
+			ctrl->buf_stride = FB_BUF_STRIDE;
+			ctrl->seq = 0;
+			ctrl->active_buf = 0;
+		}
 		ba->Video.v_baseAddr = phys + off_fb;
 		ba->Video.v_display = 0;	/* no boot console drawn into it (the console is the serial line) */
 		ba->Video.v_rowBytes = (u64_t)fb_width * 4;
 		ba->Video.v_width = (u64_t)fb_width;
 		ba->Video.v_height = (u64_t)fb_height;
 		ba->Video.v_depth = 32;
-		ba->topOfKernelData = phys + ((off_fb + FB_SIZE + 0x3fff) & ~0x3fffULL);
+		ba->topOfKernelData = phys + ((off_fb + fb_span + 0x3fff) & ~0x3fffULL);
 		fb_off = off_fb;
-		logkv("xnu: framebuffer bytes", FB_SIZE);
+		logkv("xnu: framebuffer bytes", fb_span);
 	}
 	if (sparse_mem && sp_tables_size) {
-		u64_t off_sp = (off_fb + FB_SIZE + 0x3fffULL) & ~0x3fffULL;
+		u64_t off_sp = (off_fb + FB_REGION_SIZE + 0x3fffULL) & ~0x3fffULL;
 		if (sparse_setup_tables(base_va, off_sp, size) != 0)
 			return 0;
 		ba->topOfKernelData = phys + ((off_sp + sp_tables_size + 0x3fffULL) & ~0x3fffULL);
@@ -3942,14 +3983,15 @@ static inline int xnu_fb_ready(void)
 
 static void *xnu_fb_chunk_va(u64_t off, u64_t *avail_out)
 {
+	u64_t fb_span = FB_REGION_SIZE;
 	if (!sparse_mem) {
-		if (!img.region.va || off >= FB_SIZE)
+		if (!img.region.va || off >= fb_span)
 			return 0;
 		if (avail_out)
-			*avail_out = FB_SIZE - off;
+			*avail_out = fb_span - off;
 		return (char *)img.region.va + fb_off + off;
 	}
-	if (!sparse_active || !sparse_x2h || off >= FB_SIZE)
+	if (!sparse_active || !sparse_x2h || off >= fb_span)
 		return 0;
 	u64_t total_off = fb_off + off;
 	u32_t idx = (u32_t)(total_off >> LINUX64_SPARSE_SHIFT);
@@ -3960,6 +4002,32 @@ static void *xnu_fb_chunk_va(u64_t off, u64_t *avail_out)
 	if (avail_out)
 		*avail_out = LINUX64_SPARSE_CHUNK_SIZE - coff;
 	return fki_phys_to_virt(hpa + coff);
+}
+
+static struct xnu_fb_ctrl *xnu_fb_get_ctrl(void)
+{
+	struct xnu_fb_ctrl *ctrl;
+	u64_t avail = 0;
+
+	if (!xnu_fb_is_double() || !xnu_fb_ready())
+		return 0;
+	ctrl = (struct xnu_fb_ctrl *)xnu_fb_chunk_va(2ULL * FB_BUF_STRIDE, &avail);
+	if (!ctrl || avail < sizeof(*ctrl))
+		return 0;
+	if (READ_ONCE(ctrl->magic) != XNU_FB_CTRL_MAGIC ||
+	    READ_ONCE(ctrl->buf_stride) != FB_BUF_STRIDE)
+		return 0;
+	return ctrl;
+}
+
+static u64_t xnu_fb_active_off(void)
+{
+	struct xnu_fb_ctrl *ctrl = xnu_fb_get_ctrl();
+	if (!ctrl)
+		return 0;
+	if (__atomic_load_n(&ctrl->seq, __ATOMIC_ACQUIRE) == 0)
+		return 0;
+	return (__atomic_load_n(&ctrl->active_buf, __ATOMIC_ACQUIRE) & 1U) ? FB_BUF_STRIDE : 0ULL;
 }
 
 #ifdef __KERNEL__
@@ -4004,11 +4072,23 @@ static u64 xnu_fb_calc_sample(void)
 
 static void xnu_fb_check_seq(void)
 {
-	u64 h = xnu_fb_calc_sample();
-	if (h != (u64)atomic64_read(&fb_sample_hash) &&
-	    (u64)atomic64_xchg(&fb_sample_hash, (s64)h) != h) {
-		atomic64_inc(&fb_seq);
-		wake_up_interruptible(&fb_wait);
+	struct xnu_fb_ctrl *ctrl = xnu_fb_get_ctrl();
+	if (ctrl) {
+		u64 gseq = __atomic_load_n(&ctrl->seq, __ATOMIC_ACQUIRE);
+		if (gseq > 0) {
+			u64 prev = (u64)atomic64_read(&fb_seq);
+			if (gseq != prev && (u64)atomic64_xchg(&fb_seq, (s64)gseq) != gseq)
+				wake_up_interruptible(&fb_wait);
+			return;
+		}
+	}
+	{
+		u64 h = xnu_fb_calc_sample();
+		if (h != (u64)atomic64_read(&fb_sample_hash) &&
+		    (u64)atomic64_xchg(&fb_sample_hash, (s64)h) != h) {
+			atomic64_inc(&fb_seq);
+			wake_up_interruptible(&fb_wait);
+		}
 	}
 }
 #endif
@@ -4023,6 +4103,7 @@ static int fb_fn(void *arg)
 		int ms = READ_ONCE(fb_dump_ms);
 		fki_msleep(ms > 0 ? ms : 200);
 		if (READ_ONCE(fb_dump_ms) > 0 && !fki_thread_should_stop()) {
+			u64_t src_off = xnu_fb_active_off();
 			seq++;
 			fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
 			__sync_synchronize();
@@ -4030,7 +4111,7 @@ static int fb_fn(void *arg)
 				u64_t pos = 0;
 				while (pos < FB_SIZE) {
 					u64_t avail = 0;
-					void *p = xnu_fb_chunk_va(pos, &avail);
+					void *p = xnu_fb_chunk_va(src_off + pos, &avail);
 					u64_t n = FB_SIZE - pos;
 					if (!p || !avail)
 						break;
@@ -4040,7 +4121,7 @@ static int fb_fn(void *arg)
 					pos += n;
 				}
 			} else {
-				fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+				fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off + src_off, FB_SIZE, 0);
 			}
 			__sync_synchronize();
 			seq++;
@@ -4116,7 +4197,7 @@ static int xnu_fb_mmap(struct file *filp, struct vm_area_struct *vma)
 		goto out_unlock;
 	}
 	len = vma->vm_end - vma->vm_start;
-	fb_aligned = PAGE_ALIGN((unsigned long)FB_SIZE);
+	fb_aligned = PAGE_ALIGN((unsigned long)FB_REGION_SIZE);
 	if (vma->vm_pgoff != 0 || len > fb_aligned) {
 		err = -EINVAL;
 		goto out_unlock;
@@ -4182,7 +4263,7 @@ static long xnu_fb_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	info.width = (__u32)fb_width;
 	info.height = (__u32)fb_height;
 	info.stride = (__u32)fb_width * 4U;
-	info.flags = el0_mode ? 1U : 0U;
+	info.flags = (el0_mode ? XNU_FB_FLAG_EL0 : 0U) | (xnu_fb_is_double() ? XNU_FB_FLAG_DOUBLE_BUF : 0U);
 	info.size = (__u64)FB_SIZE;
 	info.seq = (__u64)atomic64_read(&fb_seq);
 	filp->private_data = (void *)(unsigned long)info.seq;

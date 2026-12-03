@@ -60,8 +60,21 @@ struct xnu_fb_info {
 };
 _Static_assert(sizeof(struct xnu_fb_info) == 32, "xnu_fb_info must be 32 bytes");
 
-#define XNU_FB_DEV_DEFAULT "/dev/xnu-fb"
-#define XNU_FB_GET_INFO    _IOR('F', 1, struct xnu_fb_info)
+#define XNU_FB_DEV_DEFAULT     "/dev/xnu-fb"
+#define XNU_FB_GET_INFO        _IOR('F', 1, struct xnu_fb_info)
+#define XNU_FB_FLAG_DOUBLE_BUF (1u << 1)
+#define XNU_FB_CTRL_MAGIC      0x58464232u
+
+struct xnu_fb_ctrl {
+	uint32_t magic;
+	uint32_t version;
+	uint64_t buf_stride;
+	uint64_t seq;
+	uint32_t active_buf;
+	uint32_t dirty_y0;
+	uint32_t dirty_y1;
+	uint32_t reserved[7];
+};
 
 #define EV_SYN     0u
 #define EV_KEY     1u
@@ -544,7 +557,10 @@ struct fb_source {
 	int fd;
 	int is_dev;
 	const uint8_t *map;
+	const struct xnu_fb_ctrl *ctrl;
 	size_t map_size;
+	size_t single_size;
+	size_t buf_stride;
 	uint32_t width;
 	uint32_t height;
 	uint32_t stride;
@@ -556,12 +572,27 @@ struct fb_source {
 	char active_path[256];
 };
 
+static const uint8_t *fb_active_ptr(const struct fb_source *fb)
+{
+	if (!fb->map)
+		return NULL;
+	if (!fb->ctrl)
+		return fb->map;
+	if (__atomic_load_n(&fb->ctrl->seq, __ATOMIC_ACQUIRE) == 0)
+		return fb->map;
+	uint32_t act = __atomic_load_n(&fb->ctrl->active_buf, __ATOMIC_ACQUIRE) & 1u;
+	return fb->map + (size_t)act * fb->buf_stride;
+}
+
 static void fb_unmap(struct fb_source *fb)
 {
 	if (fb->map) {
 		munmap((void *)(uintptr_t)fb->map, fb->map_size);
 		fb->map = NULL;
+		fb->ctrl = NULL;
 		fb->map_size = 0;
+		fb->single_size = 0;
+		fb->buf_stride = 0;
 	}
 	if (fb->fd >= 0) {
 		close(fb->fd);
@@ -583,7 +614,33 @@ static int fb_try_open_one(struct fb_source *fb, const char *path)
 	if (ioctl(fd, XNU_FB_GET_INFO, &info) == 0 && info.width > 0 && info.height > 0) {
 		uint32_t stride = info.stride ? info.stride : info.width * 4u;
 		size_t sz = info.size ? (size_t)info.size : (size_t)stride * (size_t)info.height;
-		void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+		size_t map_sz = sz;
+		size_t buf_stride = 0;
+		const struct xnu_fb_ctrl *ctrl = NULL;
+		void *m = MAP_FAILED;
+		if (info.flags & XNU_FB_FLAG_DOUBLE_BUF) {
+			size_t bstride = (sz + 0x3ffful) & ~(size_t)0x3ffful;
+			long pgsz = sysconf(_SC_PAGESIZE);
+			size_t ctrl_page = (pgsz > 0) ? (size_t)pgsz : 4096u;
+			size_t span = 2u * bstride + ctrl_page;
+			void *dm = mmap(NULL, span, PROT_READ, MAP_SHARED, fd, 0);
+			if (dm != MAP_FAILED) {
+				const struct xnu_fb_ctrl *c = (const struct xnu_fb_ctrl *)((const uint8_t *)dm + 2u * bstride);
+				if (__atomic_load_n(&c->magic, __ATOMIC_RELAXED) == XNU_FB_CTRL_MAGIC &&
+				    c->buf_stride == bstride) {
+					m = dm;
+					map_sz = span;
+					buf_stride = bstride;
+					ctrl = c;
+				} else {
+					munmap(dm, span);
+				}
+			}
+		}
+		if (m == MAP_FAILED) {
+			m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+			map_sz = sz;
+		}
 		if (m == MAP_FAILED) {
 			close(fd);
 			return -1;
@@ -592,7 +649,10 @@ static int fb_try_open_one(struct fb_source *fb, const char *path)
 		fb->is_dev = 1;
 		fb->using_dev = 1;
 		fb->map = (const uint8_t *)m;
-		fb->map_size = sz;
+		fb->ctrl = ctrl;
+		fb->map_size = map_sz;
+		fb->single_size = sz;
+		fb->buf_stride = buf_stride;
 		fb->width = info.width;
 		fb->height = info.height;
 		fb->stride = stride;
@@ -623,7 +683,10 @@ static int fb_try_open_one(struct fb_source *fb, const char *path)
 	fb->is_dev = 0;
 	fb->using_dev = 0;
 	fb->map = (const uint8_t *)m;
+	fb->ctrl = NULL;
 	fb->map_size = need;
+	fb->single_size = need;
+	fb->buf_stride = 0;
 	fb->width = w;
 	fb->height = h;
 	fb->stride = stride;
@@ -667,7 +730,7 @@ static int fb_refresh(struct fb_source *fb, int *resized_out, int *idle_seq_out)
 		size_t sz = info.size ? (size_t)info.size : (size_t)stride * (size_t)info.height;
 		if (info.width > 0 && info.height > 0 &&
 		    (info.width != fb->width || info.height != fb->height ||
-		     stride != fb->stride || sz != fb->map_size)) {
+		     stride != fb->stride || sz != fb->single_size)) {
 			const char *p = fb->explicit_path ? fb->explicit_path : XNU_FB_DEV_DEFAULT;
 			fb_unmap(fb);
 			if (fb_try_open_one(fb, p) == 0) {
@@ -676,9 +739,15 @@ static int fb_refresh(struct fb_source *fb, int *resized_out, int *idle_seq_out)
 			}
 			return 0;
 		}
-		if (info.seq != 0 && fb->last_seq != 0 && info.seq == fb->last_seq)
+		uint64_t cseq = info.seq;
+		if (fb->ctrl) {
+			uint64_t gs = __atomic_load_n(&fb->ctrl->seq, __ATOMIC_ACQUIRE);
+			if (gs > 0)
+				cseq = gs;
+		}
+		if (cseq != 0 && fb->last_seq != 0 && cseq == fb->last_seq)
 			*idle_seq_out = 1;
-		fb->last_seq = info.seq;
+		fb->last_seq = cseq;
 	} else {
 		struct stat st;
 		if (fstat(fb->fd, &st) < 0 || (size_t)st.st_size < fb->map_size) {
@@ -2011,10 +2080,11 @@ static void *capture_worker(void *arg)
 
 				if (!(idle_seq && !any_needs_keyframe)) {
 					int changed = 0;
-					size_t nrects = detect_dirty_rects(&enc, srv->fb.map,
+					const uint8_t *src = fb_active_ptr(&srv->fb);
+					size_t nrects = src ? detect_dirty_rects(&enc, src,
 									   srv->fb.width, srv->fb.height,
 									   srv->fb.stride, srv->tile,
-									   any_needs_keyframe, &changed);
+									   any_needs_keyframe, &changed) : 0;
 					if (nrects > 0) {
 						uint32_t seq;
 						pthread_mutex_lock(&srv->stats_lock);
@@ -2023,7 +2093,7 @@ static void *capture_worker(void *arg)
 						pthread_mutex_unlock(&srv->stats_lock);
 
 						size_t plen = encode_rects_packet(&enc, &srv->caps,
-										  srv->fb.map, srv->fb.width,
+										  src, srv->fb.width,
 										  srv->fb.height, srv->fb.stride,
 										  enc.rects, nrects,
 										  srv->quality, seq);
