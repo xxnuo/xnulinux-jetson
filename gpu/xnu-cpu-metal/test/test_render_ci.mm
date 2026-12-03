@@ -572,6 +572,65 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         #undef SHOWN
         printf("  swizzles and texture pairs at a computed index: read\n");
     }
+    // 12. getBytes of a multisampled texture: each pixel's samples one after another, rows at the caller's pitch
+    if ([dev supportsTextureSampleCount:4]) {
+        auto multisampled = [&](MTLPixelFormat f, MTLStorageMode sm) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:8 height:4 mipmapped:NO];
+            d.textureType = MTLTextureType2DMultisample; d.sampleCount = 4; d.storageMode = sm; d.usage = kTarget;
+            return [dev newTextureWithDescriptor:d];
+        };
+        auto cleared = [&](id<MTLTexture> color, id<MTLTexture> depth, bool stencil) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            if (color) {
+                rp.colorAttachments[0].texture = color; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0x11 / 255.0, 0x22 / 255.0, 0x33 / 255.0, 0x44 / 255.0);
+            }
+            if (depth) {
+                rp.depthAttachment.texture = depth; rp.depthAttachment.loadAction = MTLLoadActionClear;
+                rp.depthAttachment.storeAction = MTLStoreActionStore; rp.depthAttachment.clearDepth = 0.5;
+            }
+            if (stencil) {
+                rp.stencilAttachment.texture = depth; rp.stencilAttachment.loadAction = MTLLoadActionClear;
+                rp.stencilAttachment.storeAction = MTLStoreActionStore; rp.stencilAttachment.clearStencil = 0x5a;
+            }
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        };
+        // the samples of n texels, then what the call left alone
+        auto samples = [](const float *got, int n, float want) { for (int i = 0; i < n * 4; i++) if (got[i] != want) return false; return got[n * 4] == -7; };
+        float got[40];
+        auto untouched = [&] { for (float &f : got) f = -7; };
+
+        id<MTLTexture> depth = multisampled(MTLPixelFormatDepth32Float, MTLStorageModeShared);
+        cleared(nil, depth, false);
+        untouched(); [depth getBytes:got bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(7, 3, 1, 1) mipmapLevel:0];
+        CHECK(samples(got, 1, 0.5f), "a texel of a 4-sample depth texture cleared to 0.5 reads %g %g %g %g, then %g", got[0], got[1], got[2], got[3], got[4]);
+        // two texels a row (32 bytes), a row every 36 bytes
+        untouched(); [depth getBytes:got bytesPerRow:36 fromRegion:MTLRegionMake2D(6, 1, 2, 3) mipmapLevel:0];
+        CHECK(samples(got, 2, 0.5f) && samples(got + 9, 2, 0.5f) && samples(got + 18, 2, 0.5f) && got[27] == -7,
+              "rows of a 4-sample depth texture 36 bytes apart: the first starts %g and ends before %g, the second starts %g", got[0], got[8], got[9]);
+        // a row every 0 bytes: each over the one before
+        untouched(); [depth getBytes:got bytesPerRow:0 fromRegion:MTLRegionMake2D(6, 1, 2, 3) mipmapLevel:0];
+        CHECK(samples(got, 2, 0.5f), "rows of a 4-sample depth texture 0 bytes apart leave %g after the first row", got[8]);
+
+        id<MTLTexture> priv = multisampled(MTLPixelFormatDepth32Float, MTLStorageModePrivate);
+        cleared(nil, priv, false);
+        untouched(); [priv getBytes:got bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(7, 3, 1, 1) mipmapLevel:0];
+        CHECK(samples(got, 1, 0.5f), "a texel of a private 4-sample depth texture reads %g %g %g %g, then %g", got[0], got[1], got[2], got[3], got[4]);
+
+        // depth with stencil: the depth alone, four bytes a sample
+        id<MTLTexture> ds = multisampled(MTLPixelFormatDepth32Float_Stencil8, MTLStorageModeShared);
+        cleared(nil, ds, true);
+        untouched(); [ds getBytes:got bytesPerRow:8 * 32 fromRegion:MTLRegionMake2D(7, 3, 1, 1) mipmapLevel:0];
+        CHECK(samples(got, 1, 0.5f), "a texel of a 4-sample depth and stencil texture reads %g %g %g %g, then %g", got[0], got[1], got[2], got[3], got[4]);
+
+        id<MTLTexture> color = multisampled(MTLPixelFormatRGBA8Unorm, MTLStorageModeShared);
+        cleared(color, nil, false);
+        uint32_t px[5] = { 0xeeeeeeee, 0xeeeeeeee, 0xeeeeeeee, 0xeeeeeeee, 0xeeeeeeee };
+        [color getBytes:px bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(7, 3, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 0x44332211 && px[1] == px[0] && px[2] == px[0] && px[3] == px[0] && px[4] == 0xeeeeeeee,
+              "a texel of a 4-sample RGBA8Unorm texture reads %08x %08x %08x %08x, then %08x", px[0], px[1], px[2], px[3], px[4]);
+    }
     #undef CHECK
     printf("Browser passes verdict: %s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;

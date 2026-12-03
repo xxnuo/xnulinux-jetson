@@ -853,6 +853,67 @@ pub extern "C" fn xm2v_texture_replace_region(
     })
 }
 
+/// `getBytes` of a multisampled texture: each pixel's samples one after another, a row every `bytes_per_row` (with 0,
+/// each row over the one before), a combined depth/stencil format its depth alone, whatever the storage mode
+/// (measured on an M4 Max, macOS 27.2). The runtime moves samples out of an image by a blit alone.
+fn get_samples(
+    tex: &Texture,
+    out: *mut u8,
+    bytes_per_row: u64,
+    [x, y, w, h]: [u64; 4],
+    level: u64,
+    slice: u64,
+) -> Result<(), String> {
+    static QUEUE: OnceLock<CommandQueue> = OnceLock::new();
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let dev = tex.device();
+    let (texel, option) = match tex.pixel_format() {
+        PixelFormat::Depth32FloatStencil8 => (4, BlitOption::DepthFromDepthStencil),
+        format => {
+            let format = u64::from(u32::from(format));
+            (dev.texture_level_info(&TextureLevelQuery::plane_2d(format, 1, 1)).bytes_per_block, BlitOption::None)
+        }
+    };
+    let row = w * tex.sample_count() * texel;
+    let buf = dev.new_buffer(row * h, raw_opts(0)?).map_err(|e| format!("get_bytes: new_buffer: {e:?}"))?;
+    let queue = match QUEUE.get() {
+        Some(q) => q,
+        None => {
+            let q = dev.new_command_queue().map_err(|e| format!("get_bytes: new_command_queue: {e:?}"))?;
+            QUEUE.get_or_init(|| q)
+        }
+    };
+    let cb = queue.command_buffer().map_err(|e| format!("get_bytes: command_buffer: {e:?}"))?;
+    let mut enc = cb.blit_command_encoder().map_err(|e| format!("get_bytes: blit_command_encoder: {e:?}"))?;
+    enc.copy_from_texture_to_buffer(
+        tex,
+        slice,
+        level,
+        Origin::new(x, y, 0),
+        Size::new(w, h, 1),
+        &buf,
+        0,
+        row,
+        row * h,
+        option,
+    )
+    .map_err(|e| format!("get_bytes: copy_from_texture_to_buffer: {e:?}"))?;
+    enc.end_encoding().map_err(|e| format!("get_bytes: end_encoding: {e:?}"))?;
+    cb.commit().map_err(|e| format!("get_bytes: commit: {e:?}"))?;
+    let _ = cb.wait_until_completed();
+    if cb.status() != CommandBufferStatus::Completed {
+        return Err(format!("get_bytes: the copy of the samples ended {:?}", cb.status()));
+    }
+    let src = buf.contents().ok_or("get_bytes: the samples' buffer has no contents")?.as_ptr().cast::<u8>();
+    for r in 0..h {
+        // SAFETY: the buffer holds `h` rows of `row` bytes; the caller's bytes hold each row at `bytes_per_row`.
+        unsafe { std::ptr::copy(src.add((r * row) as usize), out.add((r * bytes_per_row) as usize), row as usize) };
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_texture_get_bytes(
     tex: *const Texture,
@@ -872,6 +933,10 @@ pub extern "C" fn xm2v_texture_get_bytes(
         let tex = get(tex)?;
         if out_bytes.is_null() {
             return Err("null out_bytes".to_string());
+        }
+        if tex.sample_count() > 1 {
+            return get_samples(tex, out_bytes.cast::<u8>(), bytes_per_row, [x, y, w, h], mip_level, slice)
+                .map(|()| true);
         }
         let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
         let dst = unsafe { std::slice::from_raw_parts_mut(out_bytes.cast::<u8>(), total as usize) };
