@@ -110,7 +110,7 @@ static int hc_ioctl(int fd, unsigned long req, void *arg)
 		uint64_t n = x->len >> 12, *out = (uint64_t *)(uintptr_t)x->out;
 		n_xlate++; last_x = *x;
 		if ((x->va | x->len) & 4095) return refused(EINVAL);
-		if (n > x->max) return refused(E2BIG);
+		if (n > (x->max & ~(1ULL << 63))) return refused(E2BIG);
 		if (msync((void *)(uintptr_t)x->va, x->len, MS_ASYNC)) return refused(EFAULT);	/* not all of it is mapped */
 		for (i = 0; i < n; i++) out[i] = fake_pa(x->va + ((uint64_t)i << 12));
 		return 0;

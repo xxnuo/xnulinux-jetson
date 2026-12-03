@@ -1513,7 +1513,11 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     publishFlip = (fFbCtrl != nullptr);
     }
     if (publishFlip && fFbCtrl) {
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+#if defined(__aarch64__)
+        __asm__ volatile("dsb ish" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
         __atomic_store_n(&fFbCtrl->dirty_y0, dirtyY0, __ATOMIC_RELAXED);
         __atomic_store_n(&fFbCtrl->dirty_y1, dirtyY1, __ATOMIC_RELAXED);
         __atomic_store_n(&fFbCtrl->active_buf, back, __ATOMIC_RELEASE);

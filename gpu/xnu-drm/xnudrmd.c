@@ -29,6 +29,7 @@
 
 struct xnu_hostcall_xlate { uint64_t va, len, out, max; };
 #define XNU_HOSTCALL_XLATE _IOWR('X', 1, struct xnu_hostcall_xlate)
+#define XNU_HOSTCALL_XLATE_ATTR (1ULL << 63)
 struct xnu_hostcall_range { uint64_t va, len; };
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
@@ -262,7 +263,7 @@ int xnudrmd_ranges(void *va, size_t len, struct xnudrm_range *rg, uint32_t max_b
 		pa = malloc(n * 8);
 		if (!pa) return -ENOMEM;
 	}
-	struct xnu_hostcall_xlate x = { (uintptr_t)va, len, (uintptr_t)pa, n };
+	struct xnu_hostcall_xlate x = { (uintptr_t)va, len, (uintptr_t)pa, n | XNU_HOSTCALL_XLATE_ATTR };
 	if (ioctl(hc, XNU_HOSTCALL_XLATE, &x)) {
 		int e = -errno;
 		if (pinned && e == -EFAULT) {

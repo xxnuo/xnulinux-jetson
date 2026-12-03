@@ -912,6 +912,22 @@ static bool xcmParallelCopyDisabled(void) {
     return off;
 }
 
+static inline void xcmStoreBarrierAfterMemcpy(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
+static inline void xcmFullInnerShareableSync(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb ish" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
 static void xcmCopy2D(void *dstBase, size_t dstBpr, const void *srcBase, size_t srcBpr,
                       size_t rowBytes, size_t height) {
     if (!dstBase || !srcBase || rowBytes == 0 || height == 0) return;
@@ -932,6 +948,7 @@ static void xcmCopy2D(void *dstBase, size_t dstBpr, const void *srcBase, size_t 
                 size_t rows = y1 - y0;
                 size_t bytes = (y1 == height) ? ((rows - 1) * dstBpr + rowBytes) : (rows * dstBpr);
                 memcpy(d + y0 * dstBpr, s + y0 * srcBpr, bytes);
+                xcmStoreBarrierAfterMemcpy();
             });
             return;
         }
@@ -943,18 +960,21 @@ static void xcmCopy2D(void *dstBase, size_t dstBpr, const void *srcBase, size_t 
             for (size_t y = y0; y < y1; y++) {
                 memcpy(d + y * dstBpr, s + y * srcBpr, rowBytes);
             }
+            xcmStoreBarrierAfterMemcpy();
         });
         return;
     }
     if (dstBpr == srcBpr) {
         size_t bytes = (height - 1) * dstBpr + rowBytes;
         memcpy(dstBase, srcBase, bytes);
+        xcmStoreBarrierAfterMemcpy();
     } else {
         uint8_t *d = (uint8_t *)dstBase;
         const uint8_t *s = (const uint8_t *)srcBase;
         for (size_t y = 0; y < height; y++) {
             memcpy(d + y * dstBpr, s + y * srcBpr, rowBytes);
         }
+        xcmStoreBarrierAfterMemcpy();
     }
 }
 
@@ -1294,6 +1314,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     if (it == gDisplayPending.end()) return;
     if (--it->second > 0) return;
     gDisplayPending.erase(it);
+    xcmFullInnerShareableSync();
     IOSurfaceSetValue(_iosurface, CFSTR("XnuDisplayPending"), kCFBooleanFalse);
 }
 - (id<MTLDevice>)device { return _device; }

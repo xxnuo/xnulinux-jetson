@@ -47,6 +47,9 @@ struct xnu_hostcall_xlate {
 	__u64 max;			/* entries at out */
 };
 #define XNU_HOSTCALL_XLATE _IOWR('X', 1, struct xnu_hostcall_xlate)
+#define XNU_HOSTCALL_XLATE_ATTR (1ULL << 63)	/* in max: encode VMA memory type in pa[1:0] */
+#define XNU_HOSTCALL_PA_WC      (1ULL << 0)	/* Normal Non-Cacheable / Write-Combine (MT_NORMAL_NC) */
+#define XNU_HOSTCALL_PA_DEV     (2ULL << 0)	/* Device memory (MT_DEVICE_*) */
 struct xnu_hostcall_range {
 	__u64 va, len;			/* 4 KiB aligned; UNPIN: the va of a PIN (len unused) */
 };
@@ -529,6 +532,8 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 	unsigned long i, k, n;
 	u64 pa[128];
 	struct page *pages[64];
+	bool want_attr;
+	u64 max_pages;
 	long err = 0;
 
 	if (copy_from_user(&a, ua, sizeof(a)))
@@ -536,7 +541,9 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 	if ((a.va | a.len) & (PAGE_SIZE - 1))
 		return -EINVAL;
 	n = a.len >> PAGE_SHIFT;
-	if (n > a.max)
+	want_attr = (a.max & XNU_HOSTCALL_XLATE_ATTR) != 0;
+	max_pages = a.max & ~XNU_HOSTCALL_XLATE_ATTR;
+	if (n > max_pages)
 		return -E2BIG;
 	/*
 	 * The answers leave with mmap_lock released: writing one may fault (an output array not in memory yet), the fault
@@ -549,11 +556,24 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 			unsigned long cur = a.va + ((i + k) << PAGE_SHIFT);
 			struct vm_area_struct *vma = vma_lookup(mm, cur);
 			unsigned long vma_pages, want;
+			u64 pa_attr = 0;
 
 			if (!vma) {
 				err = -EFAULT;
 				break;
 			}
+#ifdef CONFIG_ARM64
+			if (want_attr) {
+				pteval_t attr = pgprot_val(vma->vm_page_prot) & PTE_ATTRINDX_MASK;
+
+				if (attr == PTE_ATTRINDX(MT_NORMAL_NC))
+					pa_attr = XNU_HOSTCALL_PA_WC;
+				else if (attr != PTE_ATTRINDX(MT_NORMAL) && attr != PTE_ATTRINDX(MT_NORMAL_TAGGED))
+					pa_attr = XNU_HOSTCALL_PA_DEV;
+			}
+#else
+			(void)want_attr;
+#endif
 			vma_pages = (vma->vm_end - cur) >> PAGE_SHIFT;
 			want = min_t(unsigned long, min(ARRAY_SIZE(pa) - k, n - (i + k)), vma_pages);
 			if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
@@ -565,7 +585,7 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 					err = hc_device_pfn(vma, cur + (j << PAGE_SHIFT), &pfn);
 					if (err)
 						break;
-					pa[k++] = (u64)pfn << PAGE_SHIFT;
+					pa[k++] = ((u64)pfn << PAGE_SHIFT) | pa_attr;
 				}
 			} else {
 				unsigned long batch = min_t(unsigned long, want, ARRAY_SIZE(pages));
@@ -577,7 +597,7 @@ static long hc_xlate(struct xnu_hostcall_xlate __user *ua)
 					break;
 				}
 				for (j = 0; j < got; j++) {
-					pa[k++] = page_to_phys(pages[j]);
+					pa[k++] = page_to_phys(pages[j]) | pa_attr;
 					put_page(pages[j]);	/* the mapping's owner (a GEM object) keeps the page */
 				}
 				if ((unsigned long)got < batch) {

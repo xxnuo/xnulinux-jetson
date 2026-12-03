@@ -323,45 +323,46 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 	void *drm4k = nullptr;
 	uint64_t userAddr = 0;
 
-	// Linux's pages, outside of XNU's own memory: normal cacheable memory, as Linux maps them (the host keeps blob memory
-	// coherent with the GPU). Under vm16k=1 (PAGE_SIZE > 4096), map each 4 KB Linux page into its own 4 KB L3 PTE directly.
-	if (PAGE_SIZE > 4096) {
-		linux64_drm_range *ranges = (linux64_drm_range *)IOMallocData(nr * sizeof(linux64_drm_range));
-		if (!ranges) {
-			releaseSlot(large, slotIdx);
-			xnudrm_hdr ur;
-			simple(XNUDRM_UNMAP, id, 0, &ur);
-			return kIOReturnNoMemory;
-		}
-		const xnudrm_range *rg = (const xnudrm_range *)(buf + sizeof(xnudrm_hdr));
-		for (uint32_t i = 0; i < nr; i++) ranges[i] = (linux64_drm_range){ rg[i].pa, rg[i].len };
-		releaseSlot(large, slotIdx);
+	// Linux's pages, outside of XNU's own memory: map with the same cacheability and Inner-Shareable domain
+	// Linux uses (MT_NORMAL_NC / MT_NORMAL with SH_INNER_MEMORY). Always prefer linux64_drm_map_4k under hosted
+	// EL1 and fall back to IOMemoryDescriptor only on linux64_el0 (KERN_NOT_SUPPORTED with 4K pages).
+	const xnudrm_range *rg = (const xnudrm_range *)(buf + sizeof(xnudrm_hdr));
+	uint64_t maxCache = 0;
+	for (uint32_t i = 0; i < nr; i++) {
+		uint64_t c = rg[i].pa & 3ULL;
+		if (c > maxCache) maxCache = c;
+	}
 
-		kern_return_t kr = linux64_drm_map_4k(fTask, ranges, nr, &userAddr, &drm4k);
+	linux64_drm_range *ranges = (linux64_drm_range *)IOMallocData(nr * sizeof(linux64_drm_range));
+	if (!ranges) {
+		releaseSlot(large, slotIdx);
+		xnudrm_hdr ur;
+		simple(XNUDRM_UNMAP, id, 0, &ur);
+		return kIOReturnNoMemory;
+	}
+	for (uint32_t i = 0; i < nr; i++) ranges[i] = (linux64_drm_range){ rg[i].pa, rg[i].len };
+	releaseSlot(large, slotIdx);
+
+	kern_return_t kr = linux64_drm_map_4k(fTask, ranges, nr, &userAddr, &drm4k);
+	if (kr == KERN_NOT_SUPPORTED && PAGE_SIZE == 4096) {
+		IOAddressRange *ioRanges = (IOAddressRange *)IOMallocData(nr * sizeof(IOAddressRange));
+		if (ioRanges) {
+			for (uint32_t i = 0; i < nr; i++) ioRanges[i] = (IOAddressRange){ ranges[i].pa & ~3ULL, ranges[i].len };
+		}
 		IOFreeData(ranges, nr * sizeof(linux64_drm_range));
-		if (kr != KERN_SUCCESS) {
-			xnudrm_hdr ur;
-			simple(XNUDRM_UNMAP, id, 0, &ur);
-			return kr == KERN_RESOURCE_SHORTAGE ? kIOReturnNoMemory : kIOReturnVMError;
-		}
-	} else {
-		IOAddressRange *ranges = (IOAddressRange *)IOMallocData(nr * sizeof(IOAddressRange));
-		if (!ranges) {
-			releaseSlot(large, slotIdx);
+		if (!ioRanges) {
 			xnudrm_hdr ur;
 			simple(XNUDRM_UNMAP, id, 0, &ur);
 			return kIOReturnNoMemory;
 		}
-		const xnudrm_range *rg = (const xnudrm_range *)(buf + sizeof(xnudrm_hdr));
-		for (uint32_t i = 0; i < nr; i++) ranges[i] = (IOAddressRange){ rg[i].pa, rg[i].len };
-		releaseSlot(large, slotIdx);
-
 		IOOptionBits opts = kIODirectionInOut;
 		opts |= kIOMemoryTypePhysical64;
 		opts |= kIOMemoryMapperNone;
-		md = IOMemoryDescriptor::withAddressRanges(ranges, nr, opts, nullptr);
-		IOFreeData(ranges, nr * sizeof(IOAddressRange));
-		map = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapCopybackCache) : nullptr;
+		IOOptionBits cacheOpt = (maxCache >= 2) ? kIOMapInhibitCache :
+		                        (maxCache == 1) ? kIOMapWriteCombineCache : kIOMapCopybackCache;
+		md = IOMemoryDescriptor::withAddressRanges(ioRanges, nr, opts, nullptr);
+		IOFreeData(ioRanges, nr * sizeof(IOAddressRange));
+		map = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | cacheOpt) : nullptr;
 		if (!map) {
 			if (md) md->release();
 			xnudrm_hdr ur;
@@ -369,6 +370,13 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 			return kIOReturnNoMemory;
 		}
 		userAddr = map->getAddress();
+	} else {
+		IOFreeData(ranges, nr * sizeof(linux64_drm_range));
+		if (kr != KERN_SUCCESS) {
+			xnudrm_hdr ur;
+			simple(XNUDRM_UNMAP, id, 0, &ur);
+			return kr == KERN_RESOURCE_SHORTAGE ? kIOReturnNoMemory : kIOReturnVMError;
+		}
 	}
 
 	if (!fSlotLock) fSlotLock = IOLockAlloc();

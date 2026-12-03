@@ -5,7 +5,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 index 381d56e..2fb18d3 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -16424,3 +16424,146 @@ native_pmap_user_mappings(ppnum_t ppnum, void **first_pmap, uint64_t *first_va,
+@@ -16424,3 +16424,159 @@ native_pmap_user_mappings(ppnum_t ppnum, void **first_pmap, uint64_t *first_va,
  	pvh_unlock(pai);
  	return count;
  }
@@ -34,10 +34,11 @@ index 381d56e..2fb18d3 100644
 +
 +	uint64_t total_bytes = 0;
 +	for (uint32_t i = 0; i < nranges; i++) {
-+		uint64_t rpa = ranges[i].pa;
++		uint64_t rpa = ranges[i].pa & ~LINUX64_DRM_PA_CACHE_MASK;
++		uint64_t rcache = ranges[i].pa & LINUX64_DRM_PA_CACHE_MASK;
 +		uint64_t rlen = ranges[i].len;
 +		uint64_t rend;
-+		if (rlen == 0 || ((rpa | rlen) & ARM_PGMASK) != 0) {
++		if (rlen == 0 || rcache > LINUX64_DRM_PA_DEV || ((rpa | rlen) & ARM_PGMASK) != 0) {
 +			return KERN_INVALID_ARGUMENT;
 +		}
 +		if (os_add_overflow(rpa, rlen, &rend) || os_add_overflow(total_bytes, rlen, &total_bytes)) {
@@ -112,10 +113,22 @@ index 381d56e..2fb18d3 100644
 +				ri++;
 +				roff = 0;
 +			}
-+			pmap_paddr_t cur_pa = (pmap_paddr_t)(ranges[ri].pa + roff);
++			uint64_t rcache = ranges[ri].pa & LINUX64_DRM_PA_CACHE_MASK;
++			pmap_paddr_t cur_pa = (pmap_paddr_t)((ranges[ri].pa & ~LINUX64_DRM_PA_CACHE_MASK) + roff);
++			pt_entry_t cache_bits;
++			if (rcache == LINUX64_DRM_PA_WC) {
++				/* Hosted EL1 XNU runs under Linux's MAIR_EL1 where AttrIndx 2 is MT_NORMAL_NC (0x44). */
++				cache_bits = ARM_PTE_ATTRINDX(2ULL) | ARM_PTE_SH(SH_INNER_MEMORY);
++			} else if (rcache == LINUX64_DRM_PA_DEV) {
++				/* Linux MAIR_EL1 AttrIndx 3 is MT_DEVICE_nGnRnE (0x00). */
++				cache_bits = ARM_PTE_ATTRINDX(3ULL) | ARM_PTE_NX | ARM_PTE_PNX;
++			} else {
++				/* Match Linux ARM64 PAGE_SHARED (MT_NORMAL AttrIndx 0 + Inner Shareable) for coherent DMA/CPU aliases. */
++				cache_bits = wimg_to_pte(VM_WIMG_INNERWBACK, cur_pa);
++			}
 +			roff += hw_page_size;
 +			remaining -= hw_page_size;
-+			pte_p[k] = pa_to_pte(cur_pa) | base_bits | wimg_to_pte(VM_WIMG_COPYBACK, cur_pa);
++			pte_p[k] = pa_to_pte(cur_pa) | base_bits | cache_bits;
 +		}
 +
 +		ptd_info_t *ptd_info = ptep_get_info(pte_p);
@@ -156,10 +169,15 @@ diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
 index 2671903..7a75e12 100644
 --- a/osfmk/vm/pmap.h
 +++ b/osfmk/vm/pmap.h
-@@ -1150,6 +1150,17 @@ pmap_txm_allocate_page(void);
+@@ -1150,6 +1150,22 @@ pmap_txm_allocate_page(void);
  
  #endif /* CONFIG_SPTM */
  
++#define LINUX64_DRM_PA_CACHE_MASK 0x3ULL
++#define LINUX64_DRM_PA_WB         0x0ULL
++#define LINUX64_DRM_PA_WC         0x1ULL
++#define LINUX64_DRM_PA_DEV        0x2ULL
++
 +struct linux64_drm_range {
 +	uint64_t pa;
 +	uint64_t len;
@@ -178,7 +196,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 index 8edd104..d27b35a 100644
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
-@@ -25880,3 +25880,133 @@ vm_map_maybe_serial_id(vm_map_t maybe_vm_map)
+@@ -25880,3 +25880,135 @@ vm_map_maybe_serial_id(vm_map_t maybe_vm_map)
  {
  	return maybe_vm_map != NULL ? maybe_vm_map->serial_id : VM_MAP_SERIAL_NONE;
  }
@@ -217,7 +235,9 @@ index 8edd104..d27b35a 100644
 +
 +	uint64_t total_bytes = 0;
 +	for (uint32_t i = 0; i < nranges; i++) {
-+		if (ranges[i].len == 0 || ((ranges[i].pa | ranges[i].len) & ARM_PGMASK) != 0) {
++		uint64_t rpa = ranges[i].pa & ~LINUX64_DRM_PA_CACHE_MASK;
++		uint64_t rcache = ranges[i].pa & LINUX64_DRM_PA_CACHE_MASK;
++		if (ranges[i].len == 0 || rcache > LINUX64_DRM_PA_DEV || ((rpa | ranges[i].len) & ARM_PGMASK) != 0) {
 +			return KERN_INVALID_ARGUMENT;
 +		}
 +		if (os_add_overflow(total_bytes, ranges[i].len, &total_bytes)) {
