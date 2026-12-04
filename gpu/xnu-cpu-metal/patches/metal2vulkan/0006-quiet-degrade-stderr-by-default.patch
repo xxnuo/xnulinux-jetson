@@ -1,0 +1,68 @@
+diff --git a/crates/metal2vulkan-runtime/src/degradation.rs b/crates/metal2vulkan-runtime/src/degradation.rs
+index 15a667f47..ccc9885e1 100644
+--- a/crates/metal2vulkan-runtime/src/degradation.rs
++++ b/crates/metal2vulkan-runtime/src/degradation.rs
+@@ -3734,6 +3734,20 @@ impl super::encoder::EncoderCore {
+     }
+ }
+ 
++/// Returns whether degrade/notice messages should be written to stderr when no sink is set.
++pub(crate) fn log_degrades_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        ["XNU_CPU_METAL_DEGRADE_LOG", "METAL2VULKAN_LOG_DEGRADES"]
++            .into_iter()
++            .any(|name| {
++                std::env::var(name)
++                    .ok()
++                    .is_some_and(|v| !v.is_empty() && v != "0")
++            })
++    })
++}
++
+ impl Device {
+     /// Say the message `message` makes, of kind `told`, unless the device said one of that kind
+     /// before: through the device's message sink, else on stderr, on the calling thread. A later
+@@ -3747,7 +3761,11 @@ impl Device {
+         let message = message();
+         match shared.instance.sink() {
+             Some(sink) => sink.deliver(&message),
+-            None => eprintln!("{}", message.text),
++            None => {
++                if log_degrades_enabled() {
++                    eprintln!("{}", message.text);
++                }
++            }
+         }
+     }
+ 
+@@ -4094,7 +4112,11 @@ impl Device {
+         DELIVERED.with(|delivered| delivered.set(delivered.get() + 1));
+         match self.shared().instance.sink() {
+             Some(sink) => sink.deliver(message),
+-            None => eprintln!("{}", message.text),
++            None => {
++                if log_degrades_enabled() {
++                    eprintln!("{}", message.text);
++                }
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/store.rs b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+index 1e93c114b..086d6ec65 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -441,7 +441,11 @@ impl Store {
+         };
+         match &self.warnings.sink {
+             Some(sink) => sink.deliver(&message),
+-            None => eprintln!("{}", message.text),
++            None => {
++                if message.degradation.is_none() || crate::degradation::log_degrades_enabled() {
++                    eprintln!("{}", message.text);
++                }
++            }
+         }
+     }
+ 
