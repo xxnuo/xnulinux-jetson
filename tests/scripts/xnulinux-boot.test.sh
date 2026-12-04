@@ -242,8 +242,16 @@ mkdir -p "$R/sys/class/drm/card2-DP-1"
 echo connected > "$R/sys/class/drm/card2-DP-1/status"
 printf '3840x2160\n1920x1080\n' > "$R/sys/class/drm/card2-DP-1/modes"
 boot; s=$?
-check 'preserves native 3840x2160 DRM output without halving' \
-  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160' "$T/calls")" = 1 ]
+check 'preserves native 3840x2160 DRM output without halving and caps 4K FB_HZ=60' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160.*droidvm-display-hz=60' "$T/calls")" = 1 ]
+boot stop
+host
+mkdir -p "$R/sys/class/drm/card2-DP-1"
+echo connected > "$R/sys/class/drm/card2-DP-1/status"
+printf '3840x2160\n' > "$R/sys/class/drm/card2-DP-1/modes"
+FB_HZ=120 boot; s=$?
+check 'explicit FB_HZ=120 overrides 4K/xrandr auto-detection' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160.*droidvm-display-hz=120' "$T/calls")" = 1 ]
 boot stop
 host
 mkdir -p "$R/sys/class/drm/card2-DP-1"
@@ -258,8 +266,8 @@ HDMI-0 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis
 OUT
 EOF
 boot; s=$?
-check 'preserves native 3840x2160 xrandr output (Thor 4K) when DRM sysfs is disconnected' \
-  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160' "$T/calls")" = 1 ]
+check 'preserves native 3840x2160 and active 60Hz xrandr output (Thor 4K) when DRM sysfs is disconnected' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=3840 fb_height=2160.*droidvm-display-hz=60' "$T/calls")" = 1 ]
 boot stop
 host
 mkdir -p "$R/sys/class/drm/card2-DP-1"
@@ -274,8 +282,8 @@ HDMI-0 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis
 OUT
 EOF
 boot; s=$?
-check 'falls back to xrandr active connected output (Thor PCIe GPU) when DRM sysfs is disconnected' \
-  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1920 fb_height=1080' "$T/calls")" = 1 ]
+check 'falls back to xrandr active connected output and 60Hz (Thor PCIe GPU) when DRM sysfs is disconnected' \
+  [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*fb_width=1920 fb_height=1080.*droidvm-display-hz=60' "$T/calls")" = 1 ]
 boot stop
 stub xrandr < /dev/null
 

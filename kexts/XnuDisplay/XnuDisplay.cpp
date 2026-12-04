@@ -346,6 +346,8 @@ private:
     // committed and clears it after the write, and the copy thread shows a surface once it is clear.
     uint32_t fSeedFence;
     uint64_t fSeedWaits, fSeedWaitNs, fSeedWaitMaxNs, fSeedLate;
+    uint32_t fAwaitAborts;
+    uint64_t fLastCopyDone;
     volatile bool fLastFrameLate, fSeenPending;
     bool framePending(IOSurface *);
     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
@@ -386,6 +388,8 @@ bool XnuDisplay::start(IOService *provider)
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     fSeedFence = 1;
     PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
+    fAwaitAborts = 0;
+    fLastCopyDone = 0;
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 120;
     if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
@@ -1034,8 +1038,10 @@ void XnuDisplay::copyLoop()
             if (!drawn)
                 fGpuLate++;
         }
-        if ((refresh ? !framePending(surface) : awaitFrame(surface)) && !scanOut(surface))
+        if ((refresh ? !framePending(surface) : awaitFrame(surface)) && !scanOut(surface)) {
             copySurface(surface, refresh);
+            fLastCopyDone = mach_absolute_time();
+        }
         IOLockLock(fCopyLock);
         fCopyingSurface = nullptr;
         fCopyingRefresh = false;
@@ -1071,15 +1077,23 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
     }
     if (!framePending(surface)) {
         fLastFrameLate = false;
+        fAwaitAborts = 0;
         return true;
     }
     fSeenPending = true;
     const uint64_t begin = mach_absolute_time();
+    uint64_t sinceCopyNs = 0;
+    if (fLastCopyDone)
+        absolutetime_to_nanoseconds(begin - fLastCopyDone, &sinceCopyNs);
+    const bool mustFinish = (fAwaitAborts > 0) ||
+        (fLastCopyDone != 0 && sinceCopyNs >= (1000000000ULL / fRefreshHz));
     uint64_t ns = 0;
     bool pending = true, newer = false;
     unsigned polls = 0;
     IOLockLock(fCopyLock);
-    while (!fCopyStop && (pending = framePending(surface)) && !(newer = fCopyNext && !fCopyRefresh) && ns < 100000000) {
+    while (!fCopyStop && (pending = framePending(surface)) &&
+           (mustFinish || !(newer = fCopyNext && !fCopyRefresh)) &&
+           ns < 100000000) {
         AbsoluteTime deadline;
         clock_interval_to_deadline(polls < 4 ? 100 : 250, kMicrosecondScale, &deadline);
         polls++;
@@ -1095,7 +1109,9 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
     fLastFrameLate = pending;
     if (pending)
         fSeedLate++;
-    return !(pending && newer);
+    const bool dropped = pending && newer;
+    fAwaitAborts = dropped ? (fAwaitAborts + 1) : 0;
+    return !dropped;
 }
 
 // The kernel address of a surface's memory, kept prepared and mapped for the next copies.

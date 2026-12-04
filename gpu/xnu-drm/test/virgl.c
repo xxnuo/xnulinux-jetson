@@ -73,6 +73,7 @@ static struct { uint64_t va, len; } pins[1024];
 static unsigned npins, n_pin, n_unpin, n_xlate, n_refused;	/* refused: what fki would not have done */
 static struct xnu_hostcall_xlate last_x;
 static struct xnu_hostcall_range last_pin;
+static uint64_t fake_pa_attr;
 
 /* Three pages in a row, then a hole: a mapping comes back as many ranges, and each address can be turned back. */
 static uint64_t fake_pa(uint64_t va) { uint64_t vpn = va >> 12; return PA0 + ((vpn + vpn / 3) << 12); }
@@ -112,7 +113,7 @@ static int hc_ioctl(int fd, unsigned long req, void *arg)
 		if ((x->va | x->len) & 4095) return refused(EINVAL);
 		if (n > (x->max & ~(1ULL << 63))) return refused(E2BIG);
 		if (msync((void *)(uintptr_t)x->va, x->len, MS_ASYNC)) return refused(EFAULT);	/* not all of it is mapped */
-		for (i = 0; i < n; i++) out[i] = fake_pa(x->va + ((uint64_t)i << 12));
+		for (i = 0; i < n; i++) out[i] = fake_pa(x->va + ((uint64_t)i << 12)) | fake_pa_attr;
 		return 0;
 	}
 	if (req == XNU_HOSTCALL_PIN) {
@@ -1122,12 +1123,83 @@ static void t_concurrent(void)
 	EQ(n_refused, 0);
 }
 
+static void check_uma_case(const char *compat_bytes, size_t compat_len, const char *env_override, int expect_promote_wc)
+{
+	int st = 0;
+	pid_t pid = fork();
+	MUST(pid >= 0);
+	if (pid == 0) {
+		char dt_path[] = ".xnudrmd-dt-XXXXXX";
+		int fd = mkstemp(dt_path);
+		MUST(fd >= 0);
+		if (compat_bytes && compat_len)
+			MUST(write(fd, compat_bytes, compat_len) == (ssize_t)compat_len);
+		close(fd);
+		setenv("XNUDRMD_DT_COMPAT_FILE", dt_path, 1);
+		if (env_override) setenv("XNUDRMD_COHERENT_UMA", env_override, 1);
+		else unsetenv("XNUDRMD_COHERENT_UMA");
+
+		start();
+		uint32_t c = xopen();
+		EQ(context_init(c, 4), 0);
+
+		/* WC-tagged hostcall ranges: promoted iff coherent UMA (or map_info == CACHED). */
+		uint32_t h_wc = shm(c, 8192);
+		uint32_t map_info = 0;
+		int have_mi = (virgl_renderer_resource_get_map_info(h_wc, &map_info) == 0);
+		int is_cached = (have_mi && (map_info & VIRGL_RENDERER_MAP_CACHE_MASK) == VIRGL_RENDERER_MAP_CACHE_CACHED);
+		uint64_t want_wc = (expect_promote_wc || is_cached) ? 0ULL : 1ULL;
+		fake_pa_attr = 1ULL;
+		EQ(rpc(XNUDRM_MAP, c, h_wc, 8192, NULL, 0), 0);
+		struct xnudrm_range *rg = (void *)RP;
+		uint32_t nr = R->payload_len / sizeof(*rg);
+		MUST(nr > 0);
+		for (uint32_t i = 0; i < nr; i++)
+			EQ(rg[i].pa & 3ULL, want_wc);
+		uint64_t mid_wc = R->arg0;
+
+		/* DEV-tagged hostcall ranges must NEVER be stripped. */
+		uint32_t h_dev = shm(c, 8192);
+		fake_pa_attr = 2ULL;
+		EQ(rpc(XNUDRM_MAP, c, h_dev, 8192, NULL, 0), 0);
+		rg = (void *)RP;
+		nr = R->payload_len / sizeof(*rg);
+		MUST(nr > 0);
+		for (uint32_t i = 0; i < nr; i++)
+			EQ(rg[i].pa & 3ULL, 2ULL);
+		uint64_t mid_dev = R->arg0;
+
+		fake_pa_attr = 0;
+		EQ(kunmap(c, mid_wc), 0);
+		EQ(kunmap(c, mid_dev), 0);
+		EQ(gem_close(c, h_wc), 0);
+		EQ(gem_close(c, h_dev), 0);
+		EQ(xclose(c), 0);
+		unlink(dt_path);
+		_exit(!!bad);
+	}
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+static void t_coherent_uma_map(void)
+{
+	static const char thor_compat[] = "nvidia,p4071-0000+p3834-0008\0nvidia,tegra264\0";
+	static const char orin_compat[] = "nvidia,p3737-0000+p3701-0005\0nvidia,tegra234\0";
+
+	check_uma_case(thor_compat, sizeof(thor_compat) - 1, NULL, 1);
+	check_uma_case(orin_compat, sizeof(orin_compat) - 1, NULL, 0);
+	check_uma_case(thor_compat, sizeof(thor_compat) - 1, "0", 0);
+	check_uma_case(orin_compat, sizeof(orin_compat) - 1, "1", 1);
+}
+
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*f)(void); int secs; } tests[] = {
 		{ "open and close", t_open, 60 }, { "GETPARAM", t_getparam, 60 }, { "GET_CAPS", t_caps, 60 }, { "CONTEXT_INIT", t_context, 60 },
 		{ "blobs of shared memory", t_blob, 60 }, { "MAP", t_map, 60 }, { "a ring", t_ring, 120 }, { "fences", t_fence, 120 },
 		{ "FENCE_WAIT's timeout", t_fence_wait, 120 }, { "concurrent fence and map", t_concurrent, 120 },
+		{ "coherent UMA dmabuf map", t_coherent_uma_map, 60 },
 		{ "device memory", t_device_memory, 900 },
 		{ "rounds", t_rounds, 600 }, { "a client that died", t_crashed, 900 }, { "255 clients", t_clients, 600 },
 		{ "the tables", t_tables, 600 }, { "more blobs than 1024 descriptors", t_descriptors, 300 },

@@ -15,7 +15,7 @@
 # environment:
 #   DISK (/var/tmp/mac.img)  EXTRA_DISKS  DISK_DISCARD_MIN_KB  DISK_MIN_FREE_GB (10)  RAM_MB (7900)  BOOTARGS
 #   CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
-#   FB_DUMP (/var/tmp/xnu-fb.raw; xnu.ko also exposes zero-copy /dev/xnu-fb)  FB_WIDTH (1280)  FB_HEIGHT (800)  FB_HZ (120)  FB_HIDPI (auto|0|1)
+#   FB_DUMP (/var/tmp/xnu-fb.raw; xnu.ko also exposes zero-copy /dev/xnu-fb)  FB_WIDTH (1280)  FB_HEIGHT (800)  FB_HZ (auto)  FB_HIDPI (auto|0|1)
 #   KEYSTORE (/var/tmp/xnu-keystore.bin)  PERSIST_KEYSTORE (1: keep valid 1M keystore across boots)  KEYSTORE_RESET (0|1)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IDENTITY_FILE (/var/tmp/xnu-identity.conf)  IDENTITY_RESET (0|1)  XNU_MODEL  XNU_PRODUCT_NAME  SOC_NAME  XNU_ECID  XNU_SERIAL  XNU_MLB  XNU_MAC  XNU_MODEL_NUMBER  XNU_REGION_INFO
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port|unix:/path: gpu/xnu-m2v-remote)  NET (auto|off)  CPUS (1: the hosted system's CPUs, 32 at most)
@@ -201,9 +201,24 @@ DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/console-in}; INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
-[ -n "${FB_HZ:-}" ] && BOOTARGS="$BOOTARGS droidvm-display-hz=$FB_HZ"
 [ -n "${FB_HIDPI:-}" ] && BOOTARGS="$BOOTARGS xnu-hidpi=$FB_HIDPI"
 DRM_SYSFS_DIR=${DRM_SYSFS_DIR:-/sys/class/drm}
+DETECTED_FB_HZ=
+parse_xrandr_active_hz() {
+  local line=$1 hz_int hz_frac
+  if [[ "$line" =~ ([0-9]+)(\.([0-9]+))?\* ]]; then
+    hz_int=${BASH_REMATCH[1]}
+    hz_frac=${BASH_REMATCH[3]:-0}
+    if [ "${hz_frac:0:1}" -ge 5 ] 2>/dev/null; then
+      hz_int=$((hz_int + 1))
+    fi
+    if [ "$hz_int" -ge 30 ] && [ "$hz_int" -le 240 ] 2>/dev/null; then
+      printf '%s\n' "$hz_int"
+      return 0
+    fi
+  fi
+  return 1
+}
 apply_detected_fb_mode() {
   local w=$1 h=$2 src=$3
   if [ "$w" -ge 640 ] && [ "$w" -le 3840 ] && [ "$h" -ge 480 ] && [ "$h" -le 2160 ] 2>/dev/null; then
@@ -264,29 +279,57 @@ detect_fb_mode() {
     fi
   done
   if command -v xrandr >/dev/null 2>&1; then
-    local xr line in_conn=0 pref_w="" pref_h=""
+    local xr line in_conn=0 got_mode=0 pref_w="" pref_h="" hz
     xr=$(query_xrandr_modes || true)
     while IFS= read -r line; do
+      if [ "$got_mode" = 1 ] && [[ "$line" =~ ^[^[:space:]] ]]; then
+        return 0
+      fi
       if [[ "$line" =~ [[:space:]]connected[[:space:]]+(primary[[:space:]]+)?([0-9]+)x([0-9]+)\+ ]]; then
-        if apply_detected_fb_mode "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "xrandr"; then
-          return 0
+        in_conn=1
+        if [ "$got_mode" = 0 ] && apply_detected_fb_mode "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "xrandr"; then
+          got_mode=1
         fi
+        continue
       fi
       if [[ "$line" =~ ^[^[:space:]].*[[:space:]]connected([[:space:]]|$) ]]; then
         in_conn=1
       elif [[ "$line" =~ ^[^[:space:]] ]]; then
         in_conn=0
-      elif [ "$in_conn" = 1 ] && [ -z "$pref_w" ] && [[ "$line" =~ ^[[:space:]]+([0-9]+)x([0-9]+).*(\*|\+) ]]; then
-        pref_w=${BASH_REMATCH[1]}
-        pref_h=${BASH_REMATCH[2]}
+      elif [ "$in_conn" = 1 ]; then
+        if [ -z "$DETECTED_FB_HZ" ]; then
+          hz=$(parse_xrandr_active_hz "$line" || true)
+          [ -n "$hz" ] && DETECTED_FB_HZ=$hz
+        fi
+        if [ "$got_mode" = 0 ] && [ -z "$pref_w" ] && [[ "$line" =~ ^[[:space:]]+([0-9]+)x([0-9]+).*(\*|\+) ]]; then
+          pref_w=${BASH_REMATCH[1]}
+          pref_h=${BASH_REMATCH[2]}
+        fi
+        if [ "$got_mode" = 1 ] && [ -n "$DETECTED_FB_HZ" ]; then
+          return 0
+        fi
       fi
     done <<< "$xr"
+    [ "$got_mode" = 1 ] && return 0
     if [ -n "$pref_w" ] && [ -n "$pref_h" ]; then
       apply_detected_fb_mode "$pref_w" "$pref_h" "xrandr" || true
     fi
   fi
 }
+resolve_fb_hz() {
+  if [ -n "${FB_HZ:-}" ] && [ "${FB_HZ:-}" != auto ]; then
+    return 0
+  fi
+  FB_HZ=
+  if [ -n "${DETECTED_FB_HZ:-}" ] && [ "$DETECTED_FB_HZ" -ge 30 ] && [ "$DETECTED_FB_HZ" -le 240 ] 2>/dev/null; then
+    FB_HZ=$DETECTED_FB_HZ
+  elif [ -n "${FB_WIDTH:-}" ] && [ -n "${FB_HEIGHT:-}" ] && [ "$((FB_WIDTH * FB_HEIGHT))" -gt 3686400 ] 2>/dev/null; then
+    FB_HZ=60
+  fi
+}
 detect_fb_mode
+resolve_fb_hz
+[ -n "${FB_HZ:-}" ] && BOOTARGS="$BOOTARGS droidvm-display-hz=$FB_HZ"
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 

@@ -26,6 +26,9 @@
 #define VG_CLIENTS 256
 #define VG_RES 65536
 #define VG_FENCES 65536
+#define XNUDRM_PA_ATTR_MASK 3ULL
+#define XNUDRM_PA_ATTR_WC 1ULL
+#define XNUDRM_PA_ATTR_DEV 2ULL
 
 /*
  * libvirglrenderer is not internally thread-safe: vg_mu serializes all virgl_renderer_* calls as well as
@@ -37,6 +40,7 @@ static pthread_cond_t vg_cond;
 static int vg_cond_monotonic;
 static int probe_dmabuf;
 static uint32_t probe_dmabuf_count;
+static int coherent_uma_dmabuf;
 static uint8_t *venus_capset_v0;
 static uint32_t venus_capset_v0_size;
 static uint64_t vg_slow_ms = 500;
@@ -187,6 +191,39 @@ static uint64_t parse_u64_env(const char *name, uint64_t fallback)
 	return (uint64_t)n;
 }
 
+static int detect_coherent_uma_dmabuf(void)
+{
+	const char *env = getenv("XNUDRMD_COHERENT_UMA");
+	const char *compat_path;
+	FILE *f;
+	char buf[1024];
+	size_t n, pos = 0;
+
+	if (env && *env && strcmp(env, "auto") != 0) {
+		if (strcmp(env, "0") == 0)
+			return 0;
+		if (strcmp(env, "1") == 0)
+			return 1;
+	}
+	compat_path = getenv("XNUDRMD_DT_COMPAT_FILE");
+	if (!compat_path || !*compat_path)
+		compat_path = "/proc/device-tree/compatible";
+	f = fopen(compat_path, "rb");
+	if (!f)
+		return 0;
+	n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	while (pos < n) {
+		const char *entry = buf + pos;
+		size_t elen = strlen(entry);
+		if (strcmp(entry, "nvidia,tegra264") == 0)
+			return 1;
+		pos += elen + 1;
+	}
+	return 0;
+}
+
 int vg_init(void)
 {
 	const rlim_t want = VG_RES + 3 * VG_CLIENTS + 64;
@@ -205,6 +242,9 @@ int vg_init(void)
 
 	probe_dmabuf = (pd && pd[0] && strcmp(pd, "0") != 0);
 	probe_dmabuf_count = 0;
+	coherent_uma_dmabuf = detect_coherent_uma_dmabuf();
+	if (coherent_uma_dmabuf)
+		fprintf(stderr, "xnudrmd: coherent UMA dmabuf WC->WB promotion enabled\n");
 	vg_slow_ms = parse_u64_env("XNUDRMD_SLOW_MS", 500);
 	/*
 	 * Every resource is a descriptor here (its memory's) and every client three (with THREAD_SYNC's poll fd),
@@ -517,6 +557,9 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t rcap,
 			return -EINVAL;
 	}
 	if (len > ((rs->maplen + 4095) & ~(uint64_t)4095)) return -EINVAL;
+	uint32_t map_info = 0;
+	int have_map_info = (virgl_renderer_resource_get_map_info(id, &map_info) == 0);
+	uint32_t cache_type = map_info & VIRGL_RENDERER_MAP_CACHE_MASK;
 	void *va = rs->va;
 	int is_pinned = rs->pinned;
 	rs->map_refs++;
@@ -528,6 +571,18 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t rcap,
 		pthread_cond_broadcast(&vg_cond);
 	if (rs->closing || rs->client != c) return -EINVAL;
 	if (r) return r;
+	int promote_wc_to_wb = 0;
+	if (have_map_info && cache_type == VIRGL_RENDERER_MAP_CACHE_CACHED)
+		promote_wc_to_wb = 1;
+	else if (coherent_uma_dmabuf && (!have_map_info || cache_type == VIRGL_RENDERER_MAP_CACHE_WC || cache_type == VIRGL_RENDERER_MAP_CACHE_NONE))
+		promote_wc_to_wb = 1;
+	if (promote_wc_to_wb) {
+		struct xnudrm_range *rg = (struct xnudrm_range *)out;
+		for (uint32_t i = 0; i < nr; i++) {
+			if ((rg[i].pa & XNUDRM_PA_ATTR_MASK) == XNUDRM_PA_ATTR_WC)
+				rg[i].pa &= ~XNUDRM_PA_ATTR_MASK;
+		}
+	}
 	h->arg0 = id;	/* the map's id */
 	*outlen = nr * sizeof(struct xnudrm_range);
 	if (verbose) fprintf(stderr, "map: resource %u, %zu bytes, %u ranges, first pa %#llx\n", id, len, nr, (unsigned long long)((struct xnudrm_range *)out)->pa);
