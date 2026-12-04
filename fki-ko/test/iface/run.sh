@@ -26,11 +26,12 @@ if [ -d /sys/module/fki ]; then		# as it was loaded: put back at the end
 fi
 
 W=$(mktemp -d) || exit 2
-loop=; peer=
+loop=; peer=; fwdir=
 cleanup() {
   [ -z "$peer" ] || $S kill "$peer" 2>/dev/null
   [ -z "$loop" ] || $S losetup -d "$loop" 2>/dev/null
   $S rm -f /lib/firmware/fki-ifacetest.bin
+  [ -z "$fwdir" ] || $S rmdir /lib/firmware 2>/dev/null
   $S rmmod fki 2>/dev/null
   [ "$was" = no ] || $S insmod "$P/fki-ko/fki.ko" $was
   rm -rf "$W"
@@ -92,9 +93,12 @@ for t in $all; do
     [ -z "$loop" ] || $S losetup -d "$loop"; loop=;;
   blob)
     load
+    if $S mkdir /lib/firmware 2>/dev/null; then fwdir=1
+    elif [ ! -d /lib/firmware ]; then echo "/lib/firmware could not be created" >&2; exit 2; fi
     head -c 300001 /dev/urandom | $S tee /lib/firmware/fki-ifacetest.bin > /dev/null
     mod blob blob=fki-ifacetest.bin n=300001
-    $S rm -f /lib/firmware/fki-ifacetest.bin;;
+    $S rm -f /lib/firmware/fki-ifacetest.bin
+    [ -z "$fwdir" ] || { $S rmdir /lib/firmware 2>/dev/null; fwdir=; };;
   net)		# 8 frames from Linux's raw socket to the foreign side, 12 back
     cur=none; load; up
     $S "$W/netpeer" xnu0 send 8 | sed 's/^/  Linux: /'
