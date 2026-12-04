@@ -66,7 +66,7 @@ GPU=${GPU:-auto}	# auto: the host GPU when the VM has a render node; off: CPU re
 #DISPLAY_ENABLE=1		# xnu-stack.sh: launch xnu-display.sh fullscreen viewer
 #SELKIES_ENABLE=1		# xnu-stack.sh: launch xnu-selkies.sh HTTPS + audio bridge
 #TUNE_HOST=1			# xnu-stack.sh: run xnu-tune-host.sh --daemon
-#CLIP_SYNC=0			# xnu-stack.sh: run xnu-clip-sync.py --host
+#CLIP_SYNC=1			# xnu-stack.sh: run xnu-clip-sync.py --host
 #SHARE_DIR=			# xnu-stack.sh: host directory exported over WebDAV (http://192.168.77.1:8088)
 #XNU_ARGS="model=VirtualMac2,1"
 #BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"

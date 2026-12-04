@@ -434,4 +434,178 @@ SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
 check 'xnu-selkies.sh respects explicit VIDEO_FULLCOLOR and VIDEO_CRF overrides at 4K' \
   eval '[ "$s" = 0 ] && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run-4k-override.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run-4k-override.sh"'
 
+check 'xnu-selkies.sh wires clipboard bridge defaults and --enable-binary-clipboard into run script' \
+  eval 'grep -q "^CLIP_BRIDGE=1$" "$T/selkies-run/run.sh" && grep -q "^CLIP_PORT=5989$" "$T/selkies-run/run.sh" && grep -q "^CLIPBOARD_ENABLED=true$" "$T/selkies-run/run.sh" && grep -q "^BINARY_CLIPBOARD=true$" "$T/selkies-run/run.sh" && grep -q -- "--enable-binary-clipboard=" "$T/selkies-run/run.sh"'
+
+# ---- 8. xnu-clip-guest.pl + install-clip-guest.sh + clip_bin protocol
+check 'install-clip-guest.sh passes bash -n' bash -n "$T/repo/tools/hosted/install-clip-guest.sh"
+check 'xnu-clip-guest.pl passes perl -c' perl -c "$T/repo/tools/hosted/xnu-clip-guest.pl" >/dev/null 2>&1
+check 'xnu-clip-sync.py exposes --backend x11' \
+  eval 'python3 "$T/repo/tools/hosted/xnu-clip-sync.py" --help | grep -q "x11"'
+
+cat > "$T/mock-clip-helper.py" <<'PY'
+#!/usr/bin/env python3
+import base64, os, sys
+
+state_dir = os.environ['MOCK_CLIP_DIR']
+out_path = os.path.join(state_dir, 'helper_out.txt')
+in_path = os.path.join(state_dir, 'helper_in.txt')
+last_seen = None
+
+for line in sys.stdin:
+    line = line.rstrip('\r\n')
+    if line == 'QUIT':
+        break
+    if line == 'POLL':
+        if os.path.exists(in_path):
+            val = open(in_path, 'r', encoding='utf-8').read().strip()
+            if val and val != last_seen:
+                last_seen = val
+                sys.stdout.write(val + '\n')
+                sys.stdout.flush()
+                continue
+        sys.stdout.write('U\n')
+        sys.stdout.flush()
+    elif line.startswith('SET_TEXT '):
+        raw = base64.b64decode(line[9:]).decode('utf-8')
+        open(out_path, 'w', encoding='utf-8').write('T:' + raw)
+        sys.stdout.write('OK\n')
+        sys.stdout.flush()
+    elif line.startswith('SET_BIN '):
+        _, mime, b64 = line.split(' ', 2)
+        open(out_path, 'w', encoding='utf-8').write(f'B:{mime}:{b64}')
+        sys.stdout.write('OK\n')
+        sys.stdout.flush()
+    else:
+        sys.stdout.write('ERR\n')
+        sys.stdout.flush()
+PY
+chmod +x "$T/mock-clip-helper.py"
+
+python3 - "$T/repo/tools/hosted/xnu-clip-sync.py" "$T/repo/tools/hosted/xnu-clip-guest.pl" "$T" <<'PY'
+import base64, json, os, socket, struct, subprocess, sys, time
+
+host_py, guest_pl, tdir = sys.argv[1], sys.argv[2], sys.argv[3]
+cdir = os.path.join(tdir, 'clip-e2e')
+os.makedirs(cdir, exist_ok=True)
+clip_file = os.path.join(cdir, 'host_clip.txt')
+open(clip_file, 'w', encoding='utf-8').write('host-init-你好')
+
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(('127.0.0.1', 0))
+port = probe.getsockname()[1]
+probe.close()
+
+srv = subprocess.Popen(
+    [sys.executable, host_py, '--host', '--bind', '127.0.0.1', '--port', str(port),
+     '--backend', 'none', '--clip-file', clip_file, '--token', 'tok123',
+     '--interval', '0.05', '--idle-interval', '0.1'],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+env = dict(os.environ)
+env['MOCK_CLIP_DIR'] = cdir
+env['XNU_CLIP_HELPER'] = os.path.join(tdir, 'mock-clip-helper.py')
+gst = subprocess.Popen(
+    ['perl', guest_pl, '--connect', '127.0.0.1', '--port', str(port),
+     '--token', 'tok123', '--interval', '0.05', '--idle-interval', '0.1'],
+    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+
+out_path = os.path.join(cdir, 'helper_out.txt')
+in_path = os.path.join(cdir, 'helper_in.txt')
+
+try:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if os.path.exists(out_path) and open(out_path, encoding='utf-8').read() == 'T:host-init-你好':
+            break
+        time.sleep(0.05)
+    assert open(out_path, encoding='utf-8').read() == 'T:host-init-你好'
+
+    open(in_path, 'w', encoding='utf-8').write(
+        'T ' + base64.b64encode('guest-reply-双向'.encode('utf-8')).decode('ascii')
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if open(clip_file, encoding='utf-8').read() == 'guest-reply-双向':
+            break
+        time.sleep(0.05)
+    assert open(clip_file, encoding='utf-8').read() == 'guest-reply-双向'
+finally:
+    gst.terminate()
+    srv.terminate()
+    gst.wait(timeout=3)
+    srv.wait(timeout=3)
+
+# Verify clip_bin (image/png) bidirectional flow on xnu-clip-guest.pl
+png_bytes = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4'
+png_b64 = base64.b64encode(png_bytes).decode('ascii')
+
+def send_msg(sock, obj):
+    raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+    sock.sendall(struct.pack('>I', len(raw)) + raw)
+
+def recv_msg(sock):
+    hdr = b''
+    while len(hdr) < 4:
+        c = sock.recv(4 - len(hdr))
+        assert c
+        hdr += c
+    (n,) = struct.unpack('>I', hdr)
+    body = b''
+    while len(body) < n:
+        c = sock.recv(n - len(body))
+        assert c
+        body += c
+    return json.loads(body.decode('utf-8'))
+
+cdir2 = os.path.join(tdir, 'clip-bin-e2e')
+os.makedirs(cdir2, exist_ok=True)
+env2 = dict(os.environ)
+env2['MOCK_CLIP_DIR'] = cdir2
+env2['XNU_CLIP_HELPER'] = os.path.join(tdir, 'mock-clip-helper.py')
+
+lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+lsock.bind(('127.0.0.1', 0))
+lsock.listen(1)
+bport = lsock.getsockname()[1]
+
+gst2 = subprocess.Popen(
+    ['perl', guest_pl, '--connect', '127.0.0.1', '--port', str(bport),
+     '--interval', '0.05', '--idle-interval', '0.1'],
+    env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+try:
+    lsock.settimeout(5.0)
+    conn, _ = lsock.accept()
+    conn.settimeout(5.0)
+    auth = recv_msg(conn)
+    assert auth['type'] == 'auth'
+    send_msg(conn, {'type': 'ok'})
+    send_msg(conn, {'type': 'clip_bin', 'mime': 'image/png', 'data_b64': png_b64})
+
+    out2 = os.path.join(cdir2, 'helper_out.txt')
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if os.path.exists(out2) and open(out2, encoding='utf-8').read() == f'B:image/png:{png_b64}':
+            break
+        time.sleep(0.05)
+    assert open(out2, encoding='utf-8').read() == f'B:image/png:{png_b64}'
+
+    png_bytes2 = png_bytes + b'\x00\x00\x00\x00IEND\xaeB`\x82'
+    png_b64_2 = base64.b64encode(png_bytes2).decode('ascii')
+    open(os.path.join(cdir2, 'helper_in.txt'), 'w', encoding='utf-8').write(f'B image/png {png_b64_2}')
+    got = recv_msg(conn)
+    while got.get('type') == 'ping':
+        send_msg(conn, {'type': 'pong'})
+        got = recv_msg(conn)
+    assert got == {'type': 'clip_bin', 'mime': 'image/png', 'data_b64': png_b64_2}, got
+    conn.close()
+finally:
+    gst2.terminate()
+    gst2.wait(timeout=3)
+    lsock.close()
+PY
+check 'xnu-clip-sync.py and xnu-clip-guest.pl sync UTF-8 text and PNG binary bidirectionally' [ $? = 0 ]
+
 finish
