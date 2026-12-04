@@ -290,13 +290,13 @@ index 0000000..aeec366
 +long
 +linux64_input_read(void *buffer, unsigned long size)
 +{
-+	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = -19 };
 +
 +	if (linux64_hook == 0) {
-+		return 0;
++		return -19; /* Linux ENODEV */
 +	}
 +	linux64_call(LINUX64_CALL_INPUT_READ, &q);
-+	return q.result > 0 ? q.result : 0;
++	return q.result;
 +}
 +
 +static long

@@ -17,6 +17,7 @@
  * What the module hands XNU (the boot arguments, the device tree, the memory after the image) is read back with
  * reader.c, which is written from XNU's readers and includes nothing of the module: boot_data() below.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1390,6 +1391,17 @@ static int c_quiet_and_fastpaths(void)
 	in_file = &host_files; in_off = 0; host_has_data = 0; host_rw_calls = 0;
 	if (xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&bq, 0) != 0) return 2;
 	if (bq.result != 0 || host_rw_calls != 0) return 3;
+
+	in_file = NULL;
+	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&bq, 0);
+	if (bq.result != -ENODEV || host_rw_calls) return 3;
+	in_file = &host_files; host_has_data = 1; host_rw_echo = 0;
+	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&bq, 0);
+	if (bq.result != -9 || in_off != 0) return 3;
+	host_rw_echo = 1;
+	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&bq, 0);
+	if (bq.result != sizeof(ev) || in_off != sizeof(ev)) return 3;
+	host_rw_echo = 0; host_has_data = 0;
 
 	/* DISK_DISCARD honors disk_discard_min_kb (default 4 KiB) and updates discard telemetry */
 	dk_file = &host_files; dk_size = 1ULL << 30;

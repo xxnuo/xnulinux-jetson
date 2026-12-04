@@ -2886,10 +2886,11 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = 0;
+		q->result = in_file ? 0 : -ENODEV;
 		if (in_file && q->len >= 8 && fki_file_has_data(in_file, in_off + 7)) {
 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
-			if (n > 0) { n &= ~7L; in_off += n; q->result = n; }
+			if (n > 0) { n &= ~7L; in_off += n; }
+			q->result = n;
 		}
 		return 0;
 	}

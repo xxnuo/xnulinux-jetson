@@ -352,6 +352,8 @@ void XnuInput::pollThread(void *self, wait_result_t)
   unsigned idlePolls = pollIdleThreshold;
   for (;;) {
     long bytes = linux64_input_read(input->fEvents, sizeof(input->fEvents));
+    if (bytes == -19) // Linux ENODEV: no input source was configured at boot.
+      break;
     if (bytes > 0) {
       long count = bytes / 8;
       for (long i = 0; i < count; i++)
@@ -367,6 +369,7 @@ void XnuInput::pollThread(void *self, wait_result_t)
     if (bytes < static_cast<long>(sizeof(input->fEvents)))
       IOSleep(idlePolls < pollIdleThreshold ? pollFastMs : pollIdleMs);
   }
+  thread_terminate(current_thread());
 }
 
 // Module start/stop for the collection's kext entry; the driver starts through IOKit matching.
