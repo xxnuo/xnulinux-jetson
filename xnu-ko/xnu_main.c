@@ -1693,12 +1693,19 @@ static int cpu_fn(void *arg)
  * Where the time goes: host-counter ticks spent in each kind of call into the host (the rest of a CPU's time is XNU
  * running, user or kernel). The monitor prints the share of each over its last interval (perf=1).
  */
-#define ACCT_N 64
+#define ACCT_PRIVATE 63 /* public calls 800..862 retain their existing buckets */
+#define ACCT_N (ACCT_PRIVATE + LINUX64_CALL_EDISK_EJECTED - LINUX64_CALL_NET_RECV_BATCH + 2)
 static unsigned long acct_ticks_cpu[XNU_MAX_CPUS][ACCT_N], acct_calls_cpu[XNU_MAX_CPUS][ACCT_N], acct_disk_cpu[XNU_MAX_CPUS];
 static int perf;
 module_param(perf, int, 0644);
 static volatile const unsigned long *xnu_el0_stat;	/* XNU's linux64_el0_stat[cpu][count, ticks][class] */
-static inline unsigned acct_bucket(unsigned long call) { return call >= 800 && call < 800 + ACCT_N - 1 ? call - 800 : ACCT_N - 1; }
+static inline unsigned acct_bucket(unsigned long call)
+{
+	if (call >= 800 && call < 800 + ACCT_PRIVATE) return call - 800;
+	if (call >= LINUX64_CALL_NET_RECV_BATCH && call <= LINUX64_CALL_EDISK_EJECTED)
+		return ACCT_PRIVATE + call - LINUX64_CALL_NET_RECV_BATCH;
+	return ACCT_N - 1;
+}
 static inline void acct_add(unsigned long call, u64_t ticks)
 {
 	int c = linux_cpu_of_slot[this_slot()];	/* per CPU: no atomics (and none of the compiler's out-of-line ones) */
@@ -3866,7 +3873,7 @@ static void acct_report(void)
 		last_ticks[b] = t; last_calls[b] = c;
 		if (!n) continue;
 		total += d;
-		put_str(&p, b == ACCT_N - 1 ? " other" : " c"); if (b != ACCT_N - 1) p = put_dec(p, 800 + b);
+		put_str(&p, b == ACCT_N - 1 ? " other" : " c"); if (b != ACCT_N - 1) p = put_dec(p, b < ACCT_PRIVATE ? 800 + b : LINUX64_CALL_NET_RECV_BATCH + b - ACCT_PRIVATE);
 		put_str(&p, "="); p = put_dec(p, d * 1000 / dt);
 		put_str(&p, "%o/"); p = put_dec(p, n);
 	}

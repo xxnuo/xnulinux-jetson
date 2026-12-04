@@ -1027,11 +1027,15 @@ static int c_no_hook(void)
 		if (!strcmp(n, "_linux64_hook")) n[1] = 'L';
 	return insmod(-2, 0);
 }
-static int c_abi(void)
+static int reject_abi(u32_t version)
 {
-	small(); *(u32_t *)(file + PG + 0x100) = LINUX64_ABI_VERSION + 1;
+	small(); *(u32_t *)(file + PG + 0x100) = version;
 	return insmod(-22, 0) || strncmp(last_log, "xnu: LINUX64_ABI_VERSION expected by host", 41) != 0;
 }
+
+static int c_abi(void) { return reject_abi(LINUX64_ABI_VERSION + 1); }
+static int c_legacy_abi(void) { return reject_abi(7); }
+static int c_upstream_abi(void) { return reject_abi(8); }
 
 /* the framebuffer; the VM page size; the counter's rate; the user's boot-args */
 static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0, handed); }
@@ -1384,6 +1388,11 @@ static int c_quiet_and_fastpaths(void)
 		if (!quiet_line(spam[i], (unsigned)strlen(spam[i]))) return 1;
 	for (unsigned i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
 		if (quiet_line(keep[i], (unsigned)strlen(keep[i]))) return 1;
+
+	_Static_assert(LINUX64_CALL_DISK_SYNC == 823, "upstream disk flush number");
+	_Static_assert(LINUX64_CALL_NET_RECV_BATCH >= 0x4000, "private call range");
+	if (acct_bucket(824) == acct_bucket(LINUX64_CALL_DISK_DISCARD) ||
+	    acct_bucket(LINUX64_CALL_EDISK_EJECTED) >= ACCT_N - 1) return 1;
 
 	/* INPUT_READ skips fki_file_rw when fki_file_has_data() is 0 */
 	unsigned char ev[16] = { 0 };
@@ -1969,6 +1978,8 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "no image: refused, the RAM disk and the trust cache given back", c_no_image },
 	{ "a kernel without linux64_hook is refused", c_no_hook },
 	{ "a kernel built for another linux64_abi.h is refused, and said", c_abi },
+	{ "the old Jetson ABI with network receive at 823 is refused", c_legacy_abi },
+	{ "the upstream ABI without the private calls is refused", c_upstream_abi },
 	{ "cpus=4 ecpus=0xa: four CPU nodes, the second and the fourth efficiency cores", c_cpus4 },
 	{ "cpus=0: one CPU", c_cpus0 },
 	{ "cpus=-3 ecpus=1: one CPU, an efficiency core", c_cpus_neg },

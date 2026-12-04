@@ -23,7 +23,8 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 7
+/* Separate handshake namespace: older Jetson and upstream KCs use different call layouts. */
+#define LINUX64_ABI_VERSION 0x4a000001U
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -54,20 +55,9 @@ enum linux64_call {
 	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req on the system disk */
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: the system disk's size in bytes, 0 when there is none */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
-	LINUX64_CALL_NET_RECV_BATCH = 823,	/* a1 = struct linux64_buf_req: packed [u32 len][frame][pad4] RX batch */
-	LINUX64_CALL_DISK_DISCARD   = 824,	/* a1 = struct linux64_rw_req (off, len): discard/TRIM blocks on system disk */
-	LINUX64_CALL_DISK_RW_SG     = 825,	/* a1 = struct linux64_disk_sg_req: zero-copy physical scatter-gather disk I/O */
-	LINUX64_CALL_DISK_SYNC      = 826,	/* a1 = i64 *: what was written to the system disk goes to stable storage: 0 or a
+	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk goes to stable storage: 0 or a
 						 * negative errno into *a1 (a host from before the call leaves it as it is) */
-	LINUX64_CALL_MEM_POPULATE   = 827,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
-	LINUX64_CALL_MEM_RELEASE    = 828,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
-	LINUX64_CALL_EDISK_POLL     = 831,	/* a1 = struct linux64_edisk_info: poll hotplug extra disk slot 1..8 */
-	LINUX64_CALL_EDISK_RW       = 832,	/* a1 = struct linux64_edisk_rw_req: read/write on extra disk slot */
-	LINUX64_CALL_EDISK_RW_SG    = 833,	/* a1 = struct linux64_edisk_sg_req: zero-copy physical SG I/O on extra disk */
-	LINUX64_CALL_EDISK_DISCARD  = 834,	/* a1 = struct linux64_edisk_rw_req (off, len): discard/TRIM on extra disk */
-	LINUX64_CALL_EDISK_SYNC     = 835,	/* a1 = struct linux64_edisk_sync_req: flush extra disk to stable storage */
-	LINUX64_CALL_EDISK_EJECTED  = 836,	/* a1 = struct linux64_edisk_sync_req: guest acknowledges extra disk eject */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
@@ -79,6 +69,19 @@ enum linux64_call {
 	LINUX64_CALL_KPRINTF        = 998,	/* a1 = a NUL-terminated line of kprintf/printf output */
 	LINUX64_CALL_PANIC          = 999,	/* a1 = the panic message, a2 = the caller; the run ends */
 	LINUX64_CALL_USER_ENTER     = 9100,	/* a1 = user pc: the first entry into user space */
+
+	/* Jetson-only calls grow from 0x4000. Keep upstream call numbers unchanged. */
+	LINUX64_CALL_NET_RECV_BATCH = 0x4000,	/* a1 = struct linux64_buf_req: packed [u32 len][frame][pad4] RX batch */
+	LINUX64_CALL_DISK_DISCARD   = 0x4001,	/* a1 = struct linux64_rw_req (off, len): discard/TRIM blocks on system disk */
+	LINUX64_CALL_DISK_RW_SG     = 0x4002,	/* a1 = struct linux64_disk_sg_req: zero-copy physical scatter-gather disk I/O */
+	LINUX64_CALL_MEM_POPULATE   = 0x4003,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
+	LINUX64_CALL_MEM_RELEASE    = 0x4004,	/* a1 = xpa_2m_aligned, a2 = (unsigned long)&int64_err; 0 on success */
+	LINUX64_CALL_EDISK_POLL     = 0x4005,	/* a1 = struct linux64_edisk_info: poll hotplug extra disk slot 1..8 */
+	LINUX64_CALL_EDISK_RW       = 0x4006,	/* a1 = struct linux64_edisk_rw_req: read/write on extra disk slot */
+	LINUX64_CALL_EDISK_RW_SG    = 0x4007,	/* a1 = struct linux64_edisk_sg_req: zero-copy physical SG I/O on extra disk */
+	LINUX64_CALL_EDISK_DISCARD  = 0x4008,	/* a1 = struct linux64_edisk_rw_req (off, len): discard/TRIM on extra disk */
+	LINUX64_CALL_EDISK_SYNC     = 0x4009,	/* a1 = struct linux64_edisk_sync_req: flush extra disk to stable storage */
+	LINUX64_CALL_EDISK_EJECTED  = 0x400a,	/* a1 = struct linux64_edisk_sync_req: guest acknowledges extra disk eject */
 };
 
 #define LINUX64_CALL_MEM_POPULATE LINUX64_CALL_MEM_POPULATE
