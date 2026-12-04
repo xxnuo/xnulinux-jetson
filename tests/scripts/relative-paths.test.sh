@@ -34,6 +34,7 @@ EOF
 printf 'ROOT_UUID=1111\nBOOT_UUID=2222\n' > pd.conf; : > pd.img
 sed "s|/lib/modules|$T/lib/modules|g" "$REPO/scripts/xnulinux-boot.sh" > "$R/scripts/xnulinux-boot.sh"
 mkdir -p "$T/lib/modules/$(uname -r)/build"; : > "$T/lib/modules/$(uname -r)/build/Module.symvers"
+: > "$T/lib/modules/$(uname -r)/build/Makefile"
 if [ -e /etc/xnulinux.conf ] || [ -d /sys/module/xnu ]; then
   echo 'skip  xnulinux-boot.sh: this host has a hosted system of its own (/etc/xnulinux.conf would be read)'
 else
