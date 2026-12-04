@@ -9,6 +9,9 @@ if [ -z "${HOSTCPUS:-}" ]; then
 	HOSTCPUS=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
 	HOSTCPUS=${HOSTCPUS:-0,1}
 fi
+SELKIES_CPUS="${SELKIES_CPUS:-$HOSTCPUS}"
+SELKIES_NICE="${SELKIES_NICE:--2}"
+SELKIES_CPU_WEIGHT="${SELKIES_CPU_WEIGHT:-150}"
 SELKIES_USER="${SELKIES_USER:-nvidia}"
 SELKIES_VENV="${SELKIES_VENV:-/home/$SELKIES_USER/venvs/selkies}"
 SELKIES_BIN="${SELKIES_BIN:-$SELKIES_VENV/bin/selkies}"
@@ -66,7 +69,8 @@ Usage: $(basename "$0") <start|stop|restart|status>
   status    Show xnu-selkies, URL, display, CPU affinity, and xnu-display/xnudrmd status
 
 Environment overrides:
-  HOSTCPUS=$HOSTCPUS  PORT=$PORT  ENABLE_HTTPS=$ENABLE_HTTPS  MODE=$MODE  ENCODER=$ENCODER  USE_CPU=$USE_CPU
+  HOSTCPUS=$HOSTCPUS  SELKIES_CPUS=$SELKIES_CPUS  SELKIES_NICE=$SELKIES_NICE  SELKIES_CPU_WEIGHT=$SELKIES_CPU_WEIGHT
+  PORT=$PORT  ENABLE_HTTPS=$ENABLE_HTTPS  MODE=$MODE  ENCODER=$ENCODER  USE_CPU=$USE_CPU
   ENCODE_DRI=$ENCODE_DRI  RENDER_DRI=$RENDER_DRI  AUTO_GPU=$AUTO_GPU  CPU_ENCODE_THREADING=$CPU_ENCODE_THREADING
   FPS=$FPS  BITRATE=$BITRATE  VIDEO_CRF=$VIDEO_CRF  RATE_CONTROL_MODE=$RATE_CONTROL_MODE
   VIDEO_MIN_QP=$VIDEO_MIN_QP  VIDEO_MAX_QP=$VIDEO_MAX_QP  VIDEO_FULLCOLOR=$VIDEO_FULLCOLOR
@@ -516,7 +520,9 @@ EOF
 	sudo mv -f "$run_tmp" "$RUN_SCRIPT"
 
 	sudo systemd-run --unit xnu-selkies --collect \
-		-p CPUAffinity="$HOSTCPUS" \
+		-p CPUAffinity="$SELKIES_CPUS" \
+		-p Nice="$SELKIES_NICE" \
+		-p CPUWeight="$SELKIES_CPU_WEIGHT" \
 		-p User="$SELKIES_USER" \
 		-p Group="$SELKIES_USER" \
 		-p Restart=on-failure \

@@ -110,7 +110,9 @@ cmd_start() {
   fi
 
   if [ "$TUNE_HOST" = 1 ] && [ -x "$REPO_ROOT/scripts/xnu-tune-host.sh" ]; then
-    start_unit_if_needed xnu-tune-host -p CPUAffinity="$host_cpus" -p Restart=on-failure \
+    start_unit_if_needed xnu-tune-host -p CPUAffinity="$host_cpus" \
+      -p Nice="${TUNE_HOST_NICE:-10}" -p CPUWeight="${TUNE_HOST_CPU_WEIGHT:-20}" \
+      -p Restart=on-failure \
       /bin/bash "$REPO_ROOT/scripts/xnu-tune-host.sh" --daemon
   fi
 

@@ -37,6 +37,9 @@ static pthread_cond_t vg_cond;
 static int vg_cond_monotonic;
 static int probe_dmabuf;
 static uint32_t probe_dmabuf_count;
+static uint8_t *venus_capset_v0;
+static uint32_t venus_capset_v0_size;
+static uint64_t vg_slow_ms = 500;
 static struct vg_client {
 	uint8_t state;		/* 0 free, 1 open, 2 with a context (its id is the client's), 3 closing */
 	int poll_fd;		/* virgl_renderer_context_get_poll_fd(c), or -1 if unavailable */
@@ -152,6 +155,38 @@ static struct virgl_renderer_callbacks cbs = {
 	.write_context_fence = write_context_fence,
 };
 
+static int parse_nice_env(const char *name, int fallback)
+{
+	const char *v = name ? getenv(name) : NULL;
+	char *end = NULL;
+	long n;
+
+	if (!v || !*v)
+		return fallback;
+	errno = 0;
+	n = strtol(v, &end, 10);
+	if (errno || !end || *end != '\0')
+		return fallback;
+	if (n < -20) return -20;
+	if (n > 19) return 19;
+	return (int)n;
+}
+
+static uint64_t parse_u64_env(const char *name, uint64_t fallback)
+{
+	const char *v = name ? getenv(name) : NULL;
+	char *end = NULL;
+	unsigned long long n;
+
+	if (!v || !*v || *v == '-')
+		return fallback;
+	errno = 0;
+	n = strtoull(v, &end, 10);
+	if (errno || !end || *end != '\0')
+		return fallback;
+	return (uint64_t)n;
+}
+
 int vg_init(void)
 {
 	const rlim_t want = VG_RES + 3 * VG_CLIENTS + 64;
@@ -159,6 +194,7 @@ int vg_init(void)
 	const char *pd = getenv("XNUDRMD_PROBE_DMABUF");
 	uint32_t ver = 0, size = 0;
 	pthread_condattr_t cattr;
+	int restore_nice = 0, orig_nice = 0;
 	int r;
 
 	pthread_condattr_init(&cattr);
@@ -169,6 +205,7 @@ int vg_init(void)
 
 	probe_dmabuf = (pd && pd[0] && strcmp(pd, "0") != 0);
 	probe_dmabuf_count = 0;
+	vg_slow_ms = parse_u64_env("XNUDRMD_SLOW_MS", 500);
 	/*
 	 * Every resource is a descriptor here (its memory's) and every client three (with THREAD_SYNC's poll fd),
 	 * and a service starts with 1024 of them. Before the render server starts: its processes get the same, and
@@ -178,12 +215,44 @@ int vg_init(void)
 		rl.rlim_cur = rl.rlim_max < want ? rl.rlim_max : want;
 		setrlimit(RLIMIT_NOFILE, &rl);
 	}
+	/*
+	 * virgl_renderer_init() forks virgl_render_server synchronously, which in turn forks per-context
+	 * Vulkan workers. Set render-server nice before init so shader/pipeline compilation never starves
+	 * xnudrmd's hostcall dispatch or Xorg/Selkies display encoding, then boost xnudrmd itself.
+	 */
+	if (geteuid() == 0) {
+		errno = 0;
+		orig_nice = getpriority(PRIO_PROCESS, 0);
+		if (errno == 0)
+			restore_nice = 1;
+		int rs_nice = parse_nice_env("XNUDRMD_RENDER_SERVER_NICE", 0);
+		if (setpriority(PRIO_PROCESS, 0, rs_nice) != 0 && verbose)
+			fprintf(stderr, "xnudrmd: setpriority(render_server=%d): %s\n", rs_nice, strerror(errno));
+	}
 	r = virgl_renderer_init(&cbs,
 	    VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_THREAD_SYNC,
 	    &cbs);
+	if (geteuid() == 0) {
+		int drm_nice = parse_nice_env("XNUDRMD_NICE", -2);
+		if (setpriority(PRIO_PROCESS, 0, drm_nice) != 0) {
+			if (verbose)
+				fprintf(stderr, "xnudrmd: setpriority(xnudrmd=%d): %s\n", drm_nice, strerror(errno));
+			if (restore_nice)
+				(void)setpriority(PRIO_PROCESS, 0, orig_nice);
+		}
+	}
 	if (r) { fprintf(stderr, "xnudrmd: virgl_renderer_init: %d\n", r); return -1; }
 	virgl_renderer_get_cap_set(CAPSET_VENUS, &ver, &size);
 	if (!size) { fprintf(stderr, "xnudrmd: virglrenderer has no Venus capset\n"); return -1; }
+	free(venus_capset_v0);
+	venus_capset_v0 = calloc(1, size);
+	if (!venus_capset_v0) {
+		venus_capset_v0_size = 0;
+		fprintf(stderr, "xnudrmd: failed to allocate Venus capset cache (%u bytes)\n", size);
+		return -1;
+	}
+	virgl_renderer_fill_caps(CAPSET_VENUS, 0, venus_capset_v0);
+	venus_capset_v0_size = size;
 	return 0;
 }
 
@@ -288,6 +357,11 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		void *caps;
 		if (ptr_field(plen, a->addr, a->size)) return -EINVAL;
 		if (a->cap_set_id != CAPSET_VENUS) return -EINVAL;
+		if (a->cap_set_ver == 0 && venus_capset_v0 && venus_capset_v0_size) {
+			uint32_t n = a->size < venus_capset_v0_size ? a->size : venus_capset_v0_size;
+			if (n) memcpy(p + a->addr, venus_capset_v0, n);
+			return 0;
+		}
 		virgl_renderer_get_cap_set(a->cap_set_id, &ver, &size);
 		if (!size || !(caps = calloc(1, size))) return -ENOMEM;
 		virgl_renderer_fill_caps(a->cap_set_id, a->cap_set_ver, caps);
@@ -563,12 +637,23 @@ static int fence_wait(uint32_t c, uint32_t fid, uint64_t ns)
 	}
 }
 
+static uint64_t now_coarse_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_hdr *rh,
     uint8_t *rpayload, uint32_t rcap, uint32_t *rlen)
 {
 	uint32_t c = h->client;
 	int st = 0, open;
+	uint64_t t0 = 0;
+	int track_slow = (vg_slow_ms > 0 && h->op != XNUDRM_FENCE_WAIT);
 
+	if (track_slow)
+		t0 = now_coarse_ns();
 	pthread_mutex_lock(&vg_mu);
 	open = c && c < VG_CLIENTS && (clients[c].state == 1 || clients[c].state == 2);
 	switch (h->op) {
@@ -614,4 +699,10 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 	}
 	rh->status = st;
 	pthread_mutex_unlock(&vg_mu);
+	if (track_slow) {
+		uint64_t ms = (now_coarse_ns() - t0) / 1000000ULL;
+		if (ms >= vg_slow_ms)
+			fprintf(stderr, "xnudrmd: slow vg op=%u arg0=%#llx client=%u took %llu ms\n",
+			    h->op, (unsigned long long)h->arg0, h->client, (unsigned long long)ms);
+	}
 }

@@ -19,6 +19,9 @@ if [ -z "${HOSTCPUS:-}" ]; then
 	HOSTCPUS=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
 	HOSTCPUS=${HOSTCPUS:-0,1}
 fi
+DISPLAY_CPUS="${DISPLAY_CPUS:-$HOSTCPUS}"
+DISPLAY_NICE="${DISPLAY_NICE:--2}"
+DISPLAY_CPU_WEIGHT="${DISPLAY_CPU_WEIGHT:-150}"
 VIEWER_USER="${VIEWER_USER:-nvidia}"
 XINITRC="/run/xnu-display-xinitrc"
 
@@ -32,7 +35,8 @@ Usage: $(basename "$0") <start|stop|restart|status|stop-all>
   stop-all  Stop xnu-display/xnu-stream, stop hosted macOS, and restore gdm3
 
 Environment overrides:
-  FPS=$FPS  HOSTCPUS=$HOSTCPUS  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT
+  FPS=$FPS  HOSTCPUS=$HOSTCPUS  DISPLAY_CPUS=$DISPLAY_CPUS  DISPLAY_NICE=$DISPLAY_NICE  DISPLAY_CPU_WEIGHT=$DISPLAY_CPU_WEIGHT
+  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT
   SWAP_ALT_CMD=$SWAP_ALT_CMD  NATURAL_SCROLL=$NATURAL_SCROLL  SCROLL_SCALE=$SCROLL_SCALE  SCALE_QUALITY=$SCALE_QUALITY
 EOF
 }
@@ -200,7 +204,11 @@ EOF
 	sudo chmod 0755 "$xinitrc_tmp"
 	sudo mv -f "$xinitrc_tmp" "$XINITRC"
 
-	sudo systemd-run --unit xnu-display --collect -p CPUAffinity="$HOSTCPUS" -p Restart=no \
+	sudo systemd-run --unit xnu-display --collect \
+		-p CPUAffinity="$DISPLAY_CPUS" \
+		-p Nice="$DISPLAY_NICE" \
+		-p CPUWeight="$DISPLAY_CPU_WEIGHT" \
+		-p Restart=no \
 		/usr/bin/xinit "$XINITRC" -- /usr/bin/Xorg :0 vt1 -nolisten tcp -keeptty
 
 	local ok=0

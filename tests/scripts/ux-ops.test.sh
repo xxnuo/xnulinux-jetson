@@ -411,12 +411,15 @@ SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
   DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run.sh" HOSTCPUS="0,1" \
   /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin.out" 2>&1; s=$?
 check 'xnu-selkies.sh selects CPU/CRF backend automatically on Orin (tegra234) with Restart=on-failure' \
-  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=true$" "$T/selkies-run/run.sh" && grep -q "^RESOLVED_BACKEND=cpu$" "$T/selkies-run/run.sh" && grep -q "^RATE_CONTROL_MODE=crf$" "$T/selkies-run/run.sh" && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run.sh" && grep -q -- "-p Restart=on-failure" "$T/systemd-run.args" && ! grep -q "V4L2_PROBE_SHOULD_NOT_RUN" "$T/selkies-orin.out"'
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=true$" "$T/selkies-run/run.sh" && grep -q "^RESOLVED_BACKEND=cpu$" "$T/selkies-run/run.sh" && grep -q "^RATE_CONTROL_MODE=crf$" "$T/selkies-run/run.sh" && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run.sh" && grep -q -- "-p Restart=on-failure" "$T/systemd-run.args" && grep -q -- "-p Nice=-2" "$T/systemd-run.args" && grep -q -- "-p CPUWeight=150" "$T/systemd-run.args" && ! grep -q "V4L2_PROBE_SHOULD_NOT_RUN" "$T/selkies-orin.out"'
 SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false USE_CPU=false \
+  SELKIES_NICE="-12" SELKIES_CPU_WEIGHT="600" SELKIES_CPUS="0" \
   DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-hw.sh" HOSTCPUS="0,1" \
   /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin-hw.out" 2>&1; s=$?
 check 'xnu-selkies.sh respects explicit USE_CPU=false override on Orin (tegra234)' \
-  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=false$" "$T/selkies-run/run-hw.sh" && grep -q "^RESOLVED_BACKEND=hw$" "$T/selkies-run/run-hw.sh"'
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=false$" "$T/selkies-run/run-hw.sh" && grep -q "^RESOLVED_BACKEND=hw$" "$T/selkies-run/run-hw.sh" && grep -q -- "-p Nice=-12" "$T/systemd-run.args" && grep -q -- "-p CPUWeight=600" "$T/systemd-run.args" && grep -q -- "-p CPUAffinity=0" "$T/systemd-run.args"'
+check 'host display, boot, and stack scripts wire QoS Nice/CPUWeight defaults' \
+  eval 'grep -q "DISPLAY_NICE=.*-2" "$T/repo/tools/hosted/xnu-display.sh" && grep -q "DISPLAY_CPU_WEIGHT=.*150" "$T/repo/tools/hosted/xnu-display.sh" && grep -q "XNUDRMD_RENDER_SERVER_NICE=.*0" "$T/repo/scripts/xnulinux-boot.sh" && grep -q "XNUDRMD_NICE=.*-2" "$T/repo/scripts/xnulinux-boot.sh" && grep -q "TUNE_HOST_NICE:-10" "$T/repo/scripts/xnu-stack.sh"'
 
 stub xrandr <<'EOF'
 echo "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767"

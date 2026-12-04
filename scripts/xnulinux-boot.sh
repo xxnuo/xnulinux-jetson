@@ -491,6 +491,10 @@ fi
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
 sudo systemctl stop xnudrmd 2>/dev/null || true
 sudo systemctl reset-failed xnudrmd 2>/dev/null || true
+DRM_CPUS="${DRM_CPUS:-$HOSTCPUS}"
+DRM_CPU_WEIGHT="${DRM_CPU_WEIGHT:-150}"
+XNUDRMD_NICE="${XNUDRMD_NICE:--2}"
+XNUDRMD_RENDER_SERVER_NICE="${XNUDRMD_RENDER_SERVER_NICE:-0}"
 if [ "$GPU" = remote ]; then
   # The renderer is xm2v-server (another machine or same-host loopback/unix socket; gpu/xnu-m2v-remote).
   # xm2v-relay takes xnudrmd's place on /dev/xnu-hostcall and keeps VM16K at its default (vm16k=1).
@@ -501,7 +505,7 @@ if [ "$GPU" = remote ]; then
   else
     RELAY_ARGS=("${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}")
   fi
-  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-m2v-remote/xm2v-relay" "${RELAY_ARGS[@]}"
+  sudo systemd-run -q --unit xnudrmd --collect ${DRM_CPUS:+-p CPUAffinity="$DRM_CPUS"} -p CPUWeight="$DRM_CPU_WEIGHT" "$PWD/gpu/xnu-m2v-remote/xm2v-relay" "${RELAY_ARGS[@]}"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 50); do
@@ -523,7 +527,10 @@ elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   make -s -C gpu/xnu-drm >/dev/null
   sudo mkdir -p /var/cache/xnudrmd-shaders /var/cache/xnudrmd-mesa
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
-  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+  sudo systemd-run -q --unit xnudrmd --collect ${DRM_CPUS:+-p CPUAffinity="$DRM_CPUS"} \
+    -p CPUWeight="$DRM_CPU_WEIGHT" \
+    -E XNUDRMD_NICE="$XNUDRMD_NICE" \
+    -E XNUDRMD_RENDER_SERVER_NICE="$XNUDRMD_RENDER_SERVER_NICE" \
     -E __GL_SHADER_DISK_CACHE=1 \
     -E __GL_SHADER_DISK_CACHE_SIZE=2147483648 \
     -E __GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd-shaders \
