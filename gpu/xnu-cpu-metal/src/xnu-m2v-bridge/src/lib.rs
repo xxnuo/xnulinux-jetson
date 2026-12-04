@@ -817,11 +817,11 @@ fn region_bytes(tex: &Texture, [w, h, d]: [u64; 3], bytes_per_row: u64, bytes_pe
         true => (info.blocks_across.max(2), info.blocks_down.max(2)),
         false => (info.blocks_across, info.blocks_down.max(1)),
     };
-    let row = across * info.bytes_per_block;
+    let row = across.saturating_mul(info.bytes_per_block);
     let pitch = if bytes_per_row == 0 || pvrtc { row } else { bytes_per_row };
-    let image = pitch * (rows - 1) + row;
-    let step = if bytes_per_image == 0 { pitch * rows } else { bytes_per_image };
-    step * (d.max(1) - 1) + image
+    let image = pitch.saturating_mul(rows - 1).saturating_add(row);
+    let step = if bytes_per_image == 0 { pitch.saturating_mul(rows) } else { bytes_per_image };
+    step.saturating_mul(d.max(1) - 1).saturating_add(image)
 }
 
 #[no_mangle]
@@ -839,12 +839,33 @@ pub extern "C" fn xm2v_texture_replace_region(
     bytes_per_row: u64,
     bytes_per_image: u64,
 ) -> bool {
+    xm2v_texture_replace_region_bounded(tex, x, y, z, w, h, d, mip_level, slice, bytes, bytes_per_row,
+                                       bytes_per_image, isize::MAX as u64)
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_replace_region_bounded(
+    tex: *const Texture,
+    x: u64,
+    y: u64,
+    z: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    mip_level: u64,
+    slice: u64,
+    bytes: *const c_void,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    capacity: u64,
+) -> bool {
     guard(false, || {
         let tex = get(tex)?;
         if bytes.is_null() {
             return Err("null bytes".to_string());
         }
         let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
+        if total > capacity { return Err("texture rows exceed source".into()); }
         let src = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), total as usize) };
         let region = Region::new_3d(x, y, z, w, h, d);
         tex.replace_region(region, mip_level, slice, src, bytes_per_row, bytes_per_image)
@@ -859,12 +880,12 @@ pub extern "C" fn xm2v_texture_replace_region(
 fn get_samples(
     tex: &Texture,
     out: *mut u8,
+    capacity: u64,
     bytes_per_row: u64,
     [x, y, w, h]: [u64; 4],
     level: u64,
     slice: u64,
 ) -> Result<(), String> {
-    static QUEUE: OnceLock<CommandQueue> = OnceLock::new();
     if w == 0 || h == 0 {
         return Ok(());
     }
@@ -876,15 +897,12 @@ fn get_samples(
             (dev.texture_level_info(&TextureLevelQuery::plane_2d(format, 1, 1)).bytes_per_block, BlitOption::None)
         }
     };
-    let row = w * tex.sample_count() * texel;
-    let buf = dev.new_buffer(row * h, raw_opts(0)?).map_err(|e| format!("get_bytes: new_buffer: {e:?}"))?;
-    let queue = match QUEUE.get() {
-        Some(q) => q,
-        None => {
-            let q = dev.new_command_queue().map_err(|e| format!("get_bytes: new_command_queue: {e:?}"))?;
-            QUEUE.get_or_init(|| q)
-        }
-    };
+    let row = w.checked_mul(tex.sample_count()).and_then(|n| n.checked_mul(texel)).ok_or("sample row too large")?;
+    let size = row.checked_mul(h).filter(|&n| n <= isize::MAX as u64).ok_or("sample buffer too large")?;
+    let end = (h - 1).checked_mul(bytes_per_row).and_then(|n| n.checked_add(row)).ok_or("sample span too large")?;
+    if end > capacity { return Err("sample rows exceed destination".into()); }
+    let buf = dev.new_buffer(size, raw_opts(0)?).map_err(|e| format!("get_bytes: new_buffer: {e:?}"))?;
+    let queue = dev.new_command_queue().map_err(|e| format!("get_bytes: new_command_queue: {e:?}"))?;
     let cb = queue.command_buffer().map_err(|e| format!("get_bytes: command_buffer: {e:?}"))?;
     let mut enc = cb.blit_command_encoder().map_err(|e| format!("get_bytes: blit_command_encoder: {e:?}"))?;
     enc.copy_from_texture_to_buffer(
@@ -896,7 +914,7 @@ fn get_samples(
         &buf,
         0,
         row,
-        row * h,
+        size,
         option,
     )
     .map_err(|e| format!("get_bytes: copy_from_texture_to_buffer: {e:?}"))?;
@@ -929,16 +947,38 @@ pub extern "C" fn xm2v_texture_get_bytes(
     mip_level: u64,
     slice: u64,
 ) -> bool {
+    xm2v_texture_get_bytes_bounded(tex, out_bytes, isize::MAX as u64, bytes_per_row, bytes_per_image,
+                                 x, y, z, w, h, d, mip_level, slice)
+}
+
+// The remote renderer knows the size of its staging allocation.
+#[no_mangle]
+pub extern "C" fn xm2v_texture_get_bytes_bounded(
+    tex: *const Texture,
+    out_bytes: *mut c_void,
+    capacity: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    mip_level: u64,
+    slice: u64,
+) -> bool {
     guard(false, || {
         let tex = get(tex)?;
         if out_bytes.is_null() {
             return Err("null out_bytes".to_string());
         }
         if tex.sample_count() > 1 {
-            return get_samples(tex, out_bytes.cast::<u8>(), bytes_per_row, [x, y, w, h], mip_level, slice)
+            return get_samples(tex, out_bytes.cast::<u8>(), capacity, bytes_per_row, [x, y, w, h], mip_level, slice)
                 .map(|()| true);
         }
         let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
+        if total > capacity { return Err("texture rows exceed destination".into()); }
         let dst = unsafe { std::slice::from_raw_parts_mut(out_bytes.cast::<u8>(), total as usize) };
         let region = Region::new_3d(x, y, z, w, h, d);
         tex.get_bytes(dst, bytes_per_row, bytes_per_image, region, mip_level, slice)

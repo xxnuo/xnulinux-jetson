@@ -50,6 +50,7 @@ struct xh {
     struct xh *parent;	// an encoder's command buffer
     struct xh *buf;	// a texture's buffer; an argument encoder's argument buffer
     uint64_t serial;	// ids are used again: this is not
+    uint64_t samples;
     uint64_t fmt;	// a texture's pixel format, 0 when it was not said
     // a buffer
     uint8_t *mem; uint64_t len; uint64_t *hash; uint64_t opts; bool mapped;
@@ -557,9 +558,26 @@ bool xm2v_texture_replace_region(const Xm2vTexture *tex, uint64_t x, uint64_t y,
 bool xm2v_texture_get_bytes(const Xm2vTexture *tex, void *out, uint64_t bpr, uint64_t bpi, uint64_t x, uint64_t y, uint64_t z,
                             uint64_t w, uint64_t h, uint64_t d, uint64_t mip, uint64_t slice) {
     struct xr_lay L;
-    if (!tex || !out || !xr_tex_layout(tex, &L, bpr, bpi, w, h, d)) return false;
+    if (!tex || !out) return false;
+    const struct xh *t = (const struct xh *)tex;
+    if (t->samples > 1) {
+        if (!w || !h) return true;
+        unsigned bw, bh, bytes;
+        if (t->fmt == 260) bytes = 4; // Depth32Float_Stencil8 reads depth only.
+        else if (!xr_fmt_block(t->fmt, &bw, &bh, &bytes) || bw != 1 || bh != 1) return false;
+        if (w > (1u << 20) || h > (1u << 20) || t->samples > 32 || d != 1) return false;
+        uint64_t row = w * t->samples * bytes;
+        if (h > 1 && bpr < row) {
+            // Overlapping rows, including zero pitch: later rows overwrite earlier ones.
+            for (uint64_t r = bpr ? 0 : h - 1; r < h; r++)
+                if (!xm2v_texture_get_bytes(tex, (uint8_t *)out + r * bpr, row, 0, x, y + r, z,
+                                            w, 1, d, mip, slice)) return false;
+            return true;
+        }
+        if (!xr_layout(&L, h == 1 ? row : bpr, 0, h, 1, row, h)) return false;
+    } else if (!xr_tex_layout(tex, &L, bpr, bpi, w, h, d)) return false;
     bool dense = xr_lay_dense(&L);
-    uint64_t n = L.packed, a[13] = { XID(tex), bpr, bpi, x, y, z, w, h, d, mip, slice, L.rowlen, L.rows };
+    uint64_t n = L.packed, a[13] = { XID(tex), t->samples > 1 ? L.stride : bpr, t->samples > 1 ? 0 : bpi, x, y, z, w, h, d, mip, slice, L.rowlen, L.rows };
     // To compare: while the file /var/tmp/xm2v-read-whole exists, every read-back comes whole.
     static unsigned calls; static bool whole;
     if (!(calls++ & 63)) whole = access("/var/tmp/xm2v-read-whole", F_OK) == 0;

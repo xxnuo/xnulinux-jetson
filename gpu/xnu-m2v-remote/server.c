@@ -29,6 +29,13 @@
 #include "xnu_m2v.h"
 #include "proto.h"
 
+extern bool xm2v_texture_replace_region_bounded(const Xm2vTexture *, uint64_t x, uint64_t y, uint64_t z,
+    uint64_t w, uint64_t h, uint64_t d, uint64_t mip, uint64_t slice, const void *, uint64_t bpr, uint64_t bpi,
+    uint64_t capacity);
+extern bool xm2v_texture_get_bytes_bounded(const Xm2vTexture *, void *, uint64_t capacity,
+    uint64_t bpr, uint64_t bpi, uint64_t x, uint64_t y, uint64_t z, uint64_t w, uint64_t h, uint64_t d,
+    uint64_t mip, uint64_t slice);
+
 struct sbuf { Xm2vBuffer *buf; uint8_t *mem; uint64_t len, opts, *hash; int refs; bool released; };	// what the client has of a buffer
 struct sarg { uint64_t buf_id, base; };	// an argument encoder's argument buffer
 
@@ -228,13 +235,13 @@ static void serve(void) {
             uint8_t *mem = L.mem == L.packed && xr_lay_dense(&L) ? m : calloc(1, L.mem + 8);
             if (!mem) { sv_null(h.op, 0); break; }
             if (mem != m) xr_lay_unpack(&L, mem, m);
-            if (!xm2v_texture_replace_region(t, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], mem, a[9], a[10])) sv_fail(h.op);
+            if (!xm2v_texture_replace_region_bounded(t, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], mem, a[9], a[10], L.mem)) sv_fail(h.op);
             if (mem != m) free(mem);
             break; }
         case OP_xm2v_texture_get_bytes: {
             uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); uint64_t ok = 0; struct xr_lay L;
             uint8_t *px = t && xr_layout(&L, a[1], a[2], a[7], a[8], a[11], a[12]) ? malloc(L.mem + 8) : 0;
-            if (px) ok = xm2v_texture_get_bytes(t, px, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+            if (px) ok = xm2v_texture_get_bytes_bounded(t, px, L.mem, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
             if (!ok) sv_fail(h.op);
             else if (L.rowlen) xr_lay_pack(&L, px, px);
             answer2(h.req, &ok, 8, px, ok ? L.packed : 0); free(px); break; }
@@ -245,7 +252,7 @@ static void serve(void) {
             if (!t || !xr_layout(&L, a[1], a[2], a[7], a[8], a[11], a[12]) || !L.packed || sv_left(m) < (L.packed + XR_PAGE - 1) / XR_PAGE * 8) { sv_null(h.op, 0); sv_answer(h.req, &ok, 8); break; }
             uint64_t n = L.packed, np = (n + XR_PAGE - 1) / XR_PAGE;
             if (L.mem > cap) { free(px); free(out); cap = L.mem; px = malloc(cap + 8); out = malloc(cap + (cap / XR_PAGE + 1) * 24 + 64); }
-            if (px && out) ok = xm2v_texture_get_bytes(t, px, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+            if (px && out) ok = xm2v_texture_get_bytes_bounded(t, px, L.mem, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
             if (!ok) { sv_fail(h.op); sv_answer(h.req, &ok, 8); break; }
             if (L.rowlen) xr_lay_pack(&L, px, px);
             uint64_t on = 0, run = ~0ull; const uint64_t *have = (const uint64_t *)m;

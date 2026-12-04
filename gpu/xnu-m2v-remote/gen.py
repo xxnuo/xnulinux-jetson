@@ -93,11 +93,11 @@ for ret, name, params in protos:
     c.append('    xr_end(m);')
     if isnew and rbase == 'Xm2vTexture':   # its pixel format, for the size of its regions' rows
         desc = [n for k, base, n in kinds if k == 'b' and base == 'Xm2vTextureDesc']
-        if desc: c.append(f'    nh->fmt = {desc[0]}->pixel_format;')
+        if desc: c.append(f'    nh->fmt = {desc[0]}->pixel_format; nh->samples = {desc[0]}->sample_count;')
         elif any(n == 'pixel_format' for k, base, n in kinds): c.append(f'    nh->fmt = pixel_format ? pixel_format : ((struct xh *){first[2]})->fmt;')
     if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name in ('xm2v_texture_new_view', 'xm2v_texture_new_view_with_swizzle'):
         if first and first[1] == 'Xm2vBuffer': c.append(f'    nh->buf = (struct xh *){first[2]}; xr_retain(nh->buf);')
-        if first and first[1] == 'Xm2vTexture': c.append(f'    nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
+        if first and first[1] == 'Xm2vTexture': c.append(f'    nh->samples = ((struct xh *){first[2]})->samples; nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
     if release or end: c.append(f'    xr_free((struct xh *){first[2]});')
     if sync:
         c.append('    uint64_t r = xr_wait_u64(req);')   # drops the lock

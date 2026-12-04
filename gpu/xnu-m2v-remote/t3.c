@@ -30,6 +30,25 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[3], "rb"); CK(f); static unsigned char lb[1 << 20]; size_t ln = fread(lb, 1, sizeof lb, f); fclose(f);
     Xm2vLibrary *lib = xm2v_library_new_with_data(dev, lb, ln); CK(lib);
     Xm2vQueue *q = xm2v_queue_new(dev); CK(q);
+    if (xm2v_device_supports_texture_sample_count(dev, 4)) {
+        Xm2vTextureDesc td = { 4, 70, 8, 4, 1, 1, 4, 1, 0, 4, XM2V_SWIZZLE_DEFAULT };
+        Xm2vTexture *tex = xm2v_texture_new(dev, &td); CK(tex);
+        Xm2vCommandBuffer *cb = xm2v_command_buffer_new(q); CK(cb);
+        Xm2vRenderPassDesc pass = {0}; pass.color_attachment_count = 1;
+        pass.color_attachments[0].at = (Xm2vRenderPassAttachment){ .texture = tex, .load_action = 2, .store_action = 1 };
+        pass.color_attachments[0].clear_r = pass.color_attachments[0].clear_a = 1;
+        Xm2vRenderEncoder *enc = xm2v_render_encoder_new(cb, &pass); CK(enc);
+        CK(xm2v_render_encoder_end(enc)); CK(xm2v_command_buffer_commit(cb)); CK(xm2v_command_buffer_wait_until_completed(cb, 0));
+        for (unsigned pitch = 0; pitch <= 36; pitch += 36) {
+            uint32_t words[28]; memset(words, 0xab, sizeof words);
+            CK(xm2v_texture_get_bytes(tex, words, pitch, 0, 6, 1, 0, 2, 3, 1, 0, 0));
+            for (unsigned i = 0; i < 28; i++) {
+                bool sample = pitch ? i < 26 && i % 9 < 8 : i < 8;
+                CK(words[i] == (sample ? 0xff0000ff : 0xabababab));
+            }
+        }
+        xm2v_command_buffer_release(cb); xm2v_texture_release(tex);
+    }
     enum { N = 100000 };
     Xm2vFunction *kf = xm2v_library_new_function(lib, "vecadd"); CK(kf);
     Xm2vComputePipeline *cp = xm2v_compute_pipeline_new(dev, kf); CK(cp);
