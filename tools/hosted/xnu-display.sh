@@ -97,6 +97,13 @@ export DISPLAY=:0
 xset s off -dpms s noblank 2>/dev/null || true
 xsetroot -cursor_name left_ptr 2>/dev/null || true
 xrandr --auto 2>/dev/null || true
+# On NVIDIA Xorg (Orin HDMI), enable ForceCompositionPipeline for tear-free scanout & XShm capture.
+if command -v nvidia-settings >/dev/null 2>&1; then
+	OUT=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}')
+	if [ -n "$OUT" ]; then
+		nvidia-settings --assign CurrentMetaMode="${OUT}: nvidia-auto-select +0+0 {ForceCompositionPipeline=On}" >/dev/null 2>&1 || true
+	fi
+fi
 # On headless boards (e.g. Thor), configure a full-size virtual framebuffer before
 # starting xnu-sdl-viewer so Xorg does not stay stuck at 8x8.
 if ! xrandr --query 2>/dev/null | grep -q ' connected'; then

@@ -26,7 +26,20 @@ struct xnu_fb_info {
 	uint32_t width, height, stride, flags;
 	uint64_t size, seq;
 };
-#define XNU_FB_GET_INFO _IOR('F', 1, struct xnu_fb_info)
+#define XNU_FB_GET_INFO        _IOR('F', 1, struct xnu_fb_info)
+#define XNU_FB_FLAG_DOUBLE_BUF (1u << 1)
+#define XNU_FB_CTRL_MAGIC      0x58464232u
+
+struct xnu_fb_ctrl {
+	uint32_t magic;
+	uint32_t version;
+	uint64_t buf_stride;
+	uint64_t seq;
+	uint32_t active_buf;
+	uint32_t dirty_y0;
+	uint32_t dirty_y1;
+	uint32_t reserved[7];
+};
 
 /* SDL2 ABI constants (from SDL2 2.x headers, stable across 2.0..2.30). */
 #define SDL_INIT_VIDEO                0x00000020u
@@ -586,19 +599,65 @@ static int probe_dev_fb(const char *path, int *fd_out, struct xnu_fb_info *info_
 	return 0;
 }
 
-static void refresh_fb_map(const char *fb_path, int is_dev_fb, size_t *fb_map_bytes, int *fb_fd, void **fb_map)
+static void map_dev_fb(int fb_fd, const struct xnu_fb_info *info,
+		       void **fb_map, size_t *fb_map_span, size_t *fb_single_bytes,
+		       const struct xnu_fb_ctrl **fb_ctrl, size_t *fb_buf_stride)
+{
+	size_t single_sz = (size_t)info->size;
+	*fb_single_bytes = single_sz;
+	*fb_ctrl = NULL;
+	*fb_buf_stride = 0;
+	*fb_map = NULL;
+	*fb_map_span = 0;
+
+	if ((info->flags & XNU_FB_FLAG_DOUBLE_BUF) && single_sz > 0) {
+		size_t stride = (single_sz + 0x3ffful) & ~(size_t)0x3ffful;
+		long pgsz = sysconf(_SC_PAGESIZE);
+		size_t ctrl_page = (pgsz > 0) ? (size_t)pgsz : 4096u;
+		size_t span = 2u * stride + ctrl_page;
+		void *m = mmap(NULL, span, PROT_READ, MAP_SHARED, fb_fd, 0);
+		if (m != MAP_FAILED) {
+			const struct xnu_fb_ctrl *c = (const struct xnu_fb_ctrl *)((const uint8_t *)m + 2u * stride);
+			if (__atomic_load_n(&c->magic, __ATOMIC_RELAXED) == XNU_FB_CTRL_MAGIC &&
+			    c->buf_stride == stride) {
+				*fb_map = m;
+				*fb_map_span = span;
+				*fb_ctrl = c;
+				*fb_buf_stride = stride;
+				return;
+			}
+			munmap(m, span);
+		}
+	}
+
+	if (single_sz > 0) {
+		void *m = mmap(NULL, single_sz, PROT_READ, MAP_SHARED, fb_fd, 0);
+		if (m != MAP_FAILED) {
+			*fb_map = m;
+			*fb_map_span = single_sz;
+		} else {
+			fprintf(stderr, "mmap(/dev/xnu-fb): %s\n", strerror(errno));
+		}
+	}
+}
+
+static void refresh_fb_map(const char *fb_path, int is_dev_fb,
+			   size_t *fb_single_bytes, size_t *fb_map_span,
+			   int *fb_fd, void **fb_map,
+			   const struct xnu_fb_ctrl **fb_ctrl, size_t *fb_buf_stride)
 {
 	if (is_dev_fb) {
 		if (*fb_fd < 0) {
 			struct xnu_fb_info info = {0};
 			if (probe_dev_fb(fb_path, fb_fd, &info) < 0)
 				return;
-			*fb_map_bytes = (size_t)info.size;
+			map_dev_fb(*fb_fd, &info, fb_map, fb_map_span, fb_single_bytes, fb_ctrl, fb_buf_stride);
+			return;
 		}
-		if (!*fb_map && *fb_map_bytes > 0) {
-			void *m = mmap(NULL, *fb_map_bytes, PROT_READ, MAP_SHARED, *fb_fd, 0);
-			if (m != MAP_FAILED)
-				*fb_map = m;
+		if (!*fb_map && *fb_single_bytes > 0) {
+			struct xnu_fb_info info = {0};
+			if (ioctl(*fb_fd, XNU_FB_GET_INFO, &info) == 0 && info.size > 0)
+				map_dev_fb(*fb_fd, &info, fb_map, fb_map_span, fb_single_bytes, fb_ctrl, fb_buf_stride);
 		}
 		return;
 	}
@@ -611,24 +670,26 @@ static void refresh_fb_map(const char *fb_path, int is_dev_fb, size_t *fb_map_by
 	}
 	if (fstat(*fb_fd, &st) < 0) {
 		if (*fb_map) {
-			munmap(*fb_map, *fb_map_bytes);
+			munmap(*fb_map, *fb_map_span);
 			*fb_map = NULL;
 		}
 		close(*fb_fd);
 		*fb_fd = -1;
 		return;
 	}
-	if ((size_t)st.st_size < *fb_map_bytes) {
+	if ((size_t)st.st_size < *fb_single_bytes) {
 		if (*fb_map) {
-			munmap(*fb_map, *fb_map_bytes);
+			munmap(*fb_map, *fb_map_span);
 			*fb_map = NULL;
 		}
 		return;
 	}
 	if (!*fb_map) {
-		void *m = mmap(NULL, *fb_map_bytes, PROT_READ, MAP_SHARED, *fb_fd, 0);
-		if (m != MAP_FAILED)
+		void *m = mmap(NULL, *fb_single_bytes, PROT_READ, MAP_SHARED, *fb_fd, 0);
+		if (m != MAP_FAILED) {
 			*fb_map = m;
+			*fb_map_span = *fb_single_bytes;
+		}
 	}
 }
 
@@ -636,12 +697,12 @@ struct dirty_band {
 	int y0, y1; /* inclusive row range */
 };
 
-static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width, int height,
-			    uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
+static int scan_dirty_bands_range(const uint8_t *src, const uint8_t *shadow, int width, int y_start, int y_end,
+				  uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
 {
 	const size_t row_bytes = (size_t)width * 4u;
 	int nbands = 0;
-	for (int y = 0; y < height; y++) {
+	for (int y = y_start; y < y_end; y++) {
 		size_t off = (size_t)y * (size_t)stride;
 		if (memcmp(src + off, shadow + off, row_bytes) == 0)
 			continue;
@@ -655,6 +716,12 @@ static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width
 		}
 	}
 	return nbands;
+}
+
+static int scan_dirty_bands(const uint8_t *src, const uint8_t *shadow, int width, int height,
+			    uint32_t stride, struct dirty_band bands[MAX_DIRTY_BANDS])
+{
+	return scan_dirty_bands_range(src, shadow, width, 0, height, stride, bands);
 }
 
 static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width, int height,
@@ -684,6 +751,7 @@ static void usage(const char *argv0)
 	       "  --height N         Framebuffer height in pixels (default: auto or 800)\n"
 	       "  --fps N            Target refresh rate in Hz (default: 60)\n"
 	       "  --fullscreen       Open in desktop fullscreen mode\n"
+	       "  --vsync            Block RenderPresent on display vblank (or $XNU_SDL_VSYNC=1)\n"
 	       "  --swap-alt-cmd     Swap Alt and Super/Command keys for macOS ergonomics (or $XNU_SWAP_ALT_CMD=1)\n"
 	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
 	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"
@@ -701,6 +769,7 @@ int main(int argc, char **argv)
 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
 	int width = 1280, height = 800, fps = 60, fullscreen = 0;
+	int vsync = env_truthy("XNU_SDL_VSYNC");
 	int user_fb = 0, user_width = 0, user_height = 0;
 	int swap_alt_cmd = env_truthy("XNU_SWAP_ALT_CMD");
 	int natural_scroll = env_truthy("XNU_NATURAL_SCROLL");
@@ -717,6 +786,8 @@ int main(int argc, char **argv)
 			return 0;
 		} else if (!strcmp(argv[i], "--fullscreen")) {
 			fullscreen = 1;
+		} else if (!strcmp(argv[i], "--vsync")) {
+			vsync = 1;
 		} else if (!strcmp(argv[i], "--swap-alt-cmd")) {
 			swap_alt_cmd = 1;
 		} else if (!strcmp(argv[i], "--natural-scroll")) {
@@ -755,9 +826,12 @@ int main(int argc, char **argv)
 	int fb_fd = -1;
 	int is_dev_fb = 0;
 	struct xnu_fb_info fb_info = {0};
-	size_t fb_map_bytes = 0;
+	size_t fb_single_bytes = 0;
+	size_t fb_map_span = 0;
+	size_t fb_buf_stride = 0;
 	uint32_t fb_stride = 0;
 	void *fb_map = NULL;
+	const struct xnu_fb_ctrl *fb_ctrl = NULL;
 
 	if (!user_fb) {
 		if (probe_dev_fb("/dev/xnu-fb", &fb_fd, &fb_info) == 0) {
@@ -782,15 +856,11 @@ int main(int argc, char **argv)
 		if (!user_height && fb_info.height > 0)
 			height = (int)fb_info.height;
 		fb_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
-		fb_map_bytes = (size_t)fb_info.size;
-		fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
-		if (fb_map == MAP_FAILED) {
-			fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
-			fb_map = NULL;
-		}
+		map_dev_fb(fb_fd, &fb_info, &fb_map, &fb_map_span, &fb_single_bytes, &fb_ctrl, &fb_buf_stride);
 	} else {
 		fb_stride = (uint32_t)width * 4u;
-		fb_map_bytes = (size_t)width * (size_t)height * 4u;
+		fb_single_bytes = (size_t)width * (size_t)height * 4u;
+		fb_map_span = fb_single_bytes;
 	}
 
 	signal(SIGINT, on_sig);
@@ -845,7 +915,8 @@ int main(int argc, char **argv)
 			sdl.SetWindowSize(win, dm.w, dm.h);
 	}
 
-	void *ren = sdl.CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+	uint32_t ren_flags = SDL_RENDERER_ACCELERATED | (vsync ? SDL_RENDERER_PRESENTVSYNC : 0u);
+	void *ren = sdl.CreateRenderer(win, -1, ren_flags);
 	if (!ren)
 		ren = sdl.CreateRenderer(win, -1, 0);
 	if (!ren) {
@@ -886,6 +957,8 @@ int main(int argc, char **argv)
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
 	uint64_t next_frame_ns = monotonic_ns();
 	uint64_t last_seq = fb_info.seq;
+	uint64_t last_ctrl_seq = 0;
+	unsigned ioctl_div = 0;
 	uint8_t *shadow = NULL;
 	size_t shadow_bytes = 0;
 	int force_full = 1;
@@ -959,19 +1032,25 @@ int main(int argc, char **argv)
 				next_frame_ns = now + period_ns;
 
 			int seq_changed = 0;
-			if (is_dev_fb && fb_fd >= 0 && ioctl(fb_fd, XNU_FB_GET_INFO, &fb_info) == 0 && fb_info.size > 0) {
-				if (fb_info.seq != last_seq) {
+			uint64_t ctrl_seq = fb_ctrl ? __atomic_load_n(&fb_ctrl->seq, __ATOMIC_ACQUIRE) : 0;
+			int need_ioctl = is_dev_fb && fb_fd >= 0 &&
+				(!fb_ctrl || ctrl_seq == 0 || (++ioctl_div % 60u) == 0u);
+			if (need_ioctl && ioctl(fb_fd, XNU_FB_GET_INFO, &fb_info) == 0 && fb_info.size > 0) {
+				if (!fb_ctrl && fb_info.seq != last_seq) {
 					last_seq = fb_info.seq;
 					seq_changed = 1;
 					hot_frames = HOT_FRAMES_AFTER_EVENT;
 				}
 				uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
-				if ((size_t)fb_info.size != fb_map_bytes) {
+				if ((size_t)fb_info.size != fb_single_bytes) {
 					if (fb_map) {
-						munmap(fb_map, fb_map_bytes);
+						munmap(fb_map, fb_map_span);
 						fb_map = NULL;
+						fb_ctrl = NULL;
+						fb_map_span = 0;
+						fb_buf_stride = 0;
 					}
-					fb_map_bytes = (size_t)fb_info.size;
+					fb_single_bytes = (size_t)fb_info.size;
 					force_full = 1;
 				}
 				fb_stride = new_stride;
@@ -991,13 +1070,15 @@ int main(int argc, char **argv)
 				}
 			}
 
-			refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
-			if (fb_map && fb_map_bytes >= (size_t)height * (size_t)fb_stride) {
-				if (shadow_bytes != fb_map_bytes) {
-					uint8_t *ns = realloc(shadow, fb_map_bytes);
+			refresh_fb_map(fb_path, is_dev_fb, &fb_single_bytes, &fb_map_span,
+				       &fb_fd, &fb_map, &fb_ctrl, &fb_buf_stride);
+			ctrl_seq = fb_ctrl ? __atomic_load_n(&fb_ctrl->seq, __ATOMIC_ACQUIRE) : 0;
+			if (fb_map && fb_single_bytes >= (size_t)height * (size_t)fb_stride) {
+				if (shadow_bytes != fb_single_bytes) {
+					uint8_t *ns = realloc(shadow, fb_single_bytes);
 					if (ns) {
 						shadow = ns;
-						shadow_bytes = fb_map_bytes;
+						shadow_bytes = fb_single_bytes;
 					} else {
 						free(shadow);
 						shadow = NULL;
@@ -1006,58 +1087,130 @@ int main(int argc, char **argv)
 					force_full = 1;
 				}
 
-				const uint8_t *src = (const uint8_t *)fb_map;
 				struct dirty_band bands[MAX_DIRTY_BANDS];
 				int nbands = 0;
+				const uint8_t *src = (const uint8_t *)fb_map;
 
-				if (force_full || !shadow) {
-					bands[0] = (struct dirty_band){ 0, height - 1 };
-					nbands = 1;
-				} else if (hot_frames > 0 || seq_changed) {
-					nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
-					if (nbands > 0)
-						hot_frames = HOT_FRAMES_AFTER_EVENT;
-					else if (hot_frames > 0)
-						hot_frames--;
-				} else {
-					/*
-					 * Idle mode: sample 1/4 of rows per tick (interleaved) to cut idle
-					 * memory bandwidth 4x. On any single changed pixel, promote immediately
-					 * to a full dirty-band scan in the same frame and re-arm 60 Hz hot scan.
-					 */
-					if (probe_idle_slice(src, shadow, width, height, fb_stride, idle_phase)) {
-						nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
-						hot_frames = HOT_FRAMES_AFTER_EVENT;
-					}
-					idle_phase = (idle_phase + 1) & 3;
-				}
-
-				if (nbands > 0) {
-					const size_t row_bytes = (size_t)width * 4u;
-					for (int bi = 0; bi < nbands; bi++) {
-						int y0 = bands[bi].y0;
-						int y1 = bands[bi].y1;
-						size_t band_off = (size_t)y0 * (size_t)fb_stride;
-						const uint8_t *upload_src = src + band_off;
-						if (shadow) {
-							if ((size_t)fb_stride == row_bytes) {
-								memcpy(shadow + band_off, src + band_off,
-								       (size_t)(y1 - y0 + 1) * row_bytes);
+				if (fb_ctrl && ctrl_seq > 0) {
+					if (force_full || ctrl_seq != last_ctrl_seq) {
+						uint64_t committed_seq = ctrl_seq;
+						for (int attempt = 0; attempt < 2; attempt++) {
+							uint64_t s1 = __atomic_load_n(&fb_ctrl->seq, __ATOMIC_ACQUIRE);
+							uint32_t act = s1 ? (__atomic_load_n(&fb_ctrl->active_buf, __ATOMIC_ACQUIRE) & 1u) : 0u;
+							uint32_t dy0 = __atomic_load_n(&fb_ctrl->dirty_y0, __ATOMIC_RELAXED);
+							uint32_t dy1 = __atomic_load_n(&fb_ctrl->dirty_y1, __ATOMIC_RELAXED);
+							src = (const uint8_t *)fb_map + (size_t)act * fb_buf_stride;
+							const int seq_step = (!force_full && shadow && attempt == 0 && s1 == last_ctrl_seq + 1);
+							if (force_full || !shadow) {
+								bands[0] = (struct dirty_band){ 0, height - 1 };
+								nbands = 1;
+							} else if (seq_step) {
+								if (dy0 >= dy1) {
+									nbands = 0;
+								} else {
+									int y0 = (dy0 < (uint32_t)height) ? (int)dy0 : 0;
+									int y1 = (dy1 <= (uint32_t)height) ? (int)dy1 : height;
+									nbands = scan_dirty_bands_range(src, shadow, width, y0, y1, fb_stride, bands);
+								}
 							} else {
-								for (int y = y0; y <= y1; y++) {
-									size_t off = (size_t)y * (size_t)fb_stride;
-									memcpy(shadow + off, src + off, row_bytes);
+								nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
+							}
+							if (nbands > 0 && shadow) {
+								const size_t row_bytes = (size_t)width * 4u;
+								for (int bi = 0; bi < nbands; bi++) {
+									int y0 = bands[bi].y0;
+									int y1 = bands[bi].y1;
+									size_t band_off = (size_t)y0 * (size_t)fb_stride;
+									if ((size_t)fb_stride == row_bytes) {
+										memcpy(shadow + band_off, src + band_off,
+										       (size_t)(y1 - y0 + 1) * row_bytes);
+									} else {
+										for (int y = y0; y <= y1; y++) {
+											size_t off = (size_t)y * (size_t)fb_stride;
+											memcpy(shadow + off, src + off, row_bytes);
+										}
+									}
 								}
 							}
-							upload_src = shadow + band_off;
+							uint64_t s2 = __atomic_load_n(&fb_ctrl->seq, __ATOMIC_ACQUIRE);
+							committed_seq = s1;
+							if (seq_step && s2 != s1) {
+								force_full = 1;
+								continue;
+							}
+							if (s2 - s1 < 2)
+								break;
+							force_full = 1;
 						}
-						struct sdl_rect rect = { 0, y0, width, y1 - y0 + 1 };
-						sdl.UpdateTexture(tex, &rect, upload_src, (int)fb_stride);
+						last_ctrl_seq = committed_seq;
+						last_seq = committed_seq;
+						if (nbands > 0) {
+							for (int bi = 0; bi < nbands; bi++) {
+								int y0 = bands[bi].y0;
+								int y1 = bands[bi].y1;
+								size_t band_off = (size_t)y0 * (size_t)fb_stride;
+								const uint8_t *upload_src = shadow ? (shadow + band_off) : (src + band_off);
+								struct sdl_rect rect = { 0, y0, width, y1 - y0 + 1 };
+								sdl.UpdateTexture(tex, &rect, upload_src, (int)fb_stride);
+							}
+							sdl.RenderClear(ren);
+							sdl.RenderCopy(ren, tex, NULL, NULL);
+							sdl.RenderPresent(ren);
+							force_full = 0;
+						} else if (force_full) {
+							force_full = 0;
+						}
 					}
-					sdl.RenderClear(ren);
-					sdl.RenderCopy(ren, tex, NULL, NULL);
-					sdl.RenderPresent(ren);
-					force_full = 0;
+				} else {
+					if (force_full || !shadow) {
+						bands[0] = (struct dirty_band){ 0, height - 1 };
+						nbands = 1;
+					} else if (hot_frames > 0 || seq_changed) {
+						nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
+						if (nbands > 0)
+							hot_frames = HOT_FRAMES_AFTER_EVENT;
+						else if (hot_frames > 0)
+							hot_frames--;
+					} else {
+						/*
+						 * Idle mode: sample 1/4 of rows per tick (interleaved) to cut idle
+						 * memory bandwidth 4x. On any single changed pixel, promote immediately
+						 * to a full dirty-band scan in the same frame and re-arm 60 Hz hot scan.
+						 */
+						if (probe_idle_slice(src, shadow, width, height, fb_stride, idle_phase)) {
+							nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
+							hot_frames = HOT_FRAMES_AFTER_EVENT;
+						}
+						idle_phase = (idle_phase + 1) & 3;
+					}
+
+					if (nbands > 0) {
+						const size_t row_bytes = (size_t)width * 4u;
+						for (int bi = 0; bi < nbands; bi++) {
+							int y0 = bands[bi].y0;
+							int y1 = bands[bi].y1;
+							size_t band_off = (size_t)y0 * (size_t)fb_stride;
+							const uint8_t *upload_src = src + band_off;
+							if (shadow) {
+								if ((size_t)fb_stride == row_bytes) {
+									memcpy(shadow + band_off, src + band_off,
+									       (size_t)(y1 - y0 + 1) * row_bytes);
+								} else {
+									for (int y = y0; y <= y1; y++) {
+										size_t off = (size_t)y * (size_t)fb_stride;
+										memcpy(shadow + off, src + off, row_bytes);
+									}
+								}
+								upload_src = shadow + band_off;
+							}
+							struct sdl_rect rect = { 0, y0, width, y1 - y0 + 1 };
+							sdl.UpdateTexture(tex, &rect, upload_src, (int)fb_stride);
+						}
+						sdl.RenderClear(ren);
+						sdl.RenderCopy(ren, tex, NULL, NULL);
+						sdl.RenderPresent(ren);
+						force_full = 0;
+					}
 				}
 			}
 		}
@@ -1084,7 +1237,7 @@ int main(int argc, char **argv)
 	free(shadow);
 
 	if (fb_map)
-		munmap(fb_map, fb_map_bytes);
+		munmap(fb_map, fb_map_span);
 	if (fb_fd >= 0)
 		close(fb_fd);
 	if (vi.in_fd >= 0)

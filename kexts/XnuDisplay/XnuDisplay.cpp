@@ -28,6 +28,7 @@
 #include "IOMobileFramebufferABI.h"
 #include "DroidVMVirtioGpu.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -300,10 +301,24 @@ private:
     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
     uint64_t fPrepareNs, fReadNs, fConvertNs, fWriteNs;   // diagnostic: the parts of fCopyNs
     uint64_t fDirtyRowsTotal, fTotalRowsTotal;            // diagnostic: rows written vs scanned in BGRA dirty-row copy
-    uint64_t *fRowHash;                                   // per-row 64-bit hashes in cacheable DRAM (never read from WC fScanout)
-    uint64_t fRowHashCap;                                 // allocated entries in fRowHash
+    uint64_t *fRowHash[2];                                // per-row 64-bit hashes per scanout buffer in cacheable DRAM
+    uint64_t fRowHashCap;                                 // allocated entries in each fRowHash[b]
     uint64_t fScanoutWidth, fScanoutHeight;               // last copied BGRA geometry for dirty-row diffing
-    bool fScanoutSynced;                                  // true once fScanout + fRowHash hold a valid full BGRA frame
+    bool fScanoutSynced[2];                               // true once buffer [b] + fRowHash[b] hold a valid BGRA frame
+    static constexpr uint32_t kXnuFbCtrlMagic = 0x58464232U; // 'XFB2'
+    struct XnuFbCtrl {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t buf_stride;
+        uint64_t seq;
+        uint32_t active_buf;
+        uint32_t dirty_y0;
+        uint32_t dirty_y1;
+        uint32_t reserved[7];
+    };
+    static_assert(sizeof(XnuFbCtrl) == 64, "XnuFbCtrl must match struct xnu_fb_ctrl");
+    uint64_t fFbBufStride;
+    XnuFbCtrl *fFbCtrl;
     // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn); readBytes of each row of an
     // unmapped descriptor was most of the copy's time.
     struct SurfaceMap {
@@ -320,7 +335,9 @@ private:
     // through. A swap completes at once; the thread copies the newest surface asked for, the ones it had no time for are skipped.
     IOLock *fCopyLock;
     IOSurface *fCopyNext;             // retained; the next surface to copy
-    bool fCopyRefresh, fCopyStop, fCopyThreadDone;
+    IOSurface *fCopyingSurface;       // non-retaining tag of the swap surface currently in copyLoop()
+    bool fCopyRefresh, fCopyingRefresh, fCopyStop, fCopyThreadDone;
+    bool isShownSurfaceBusy();
     uint64_t fCopiesSkipped;
     // WindowServer swaps a framebuffer as soon as its frame is committed (-waitUntilScheduled); the Metal device
     // (gpu/xnu-cpu-metal) writes the pixels into the surface when the GPU is done. It need not hold WindowServer for that
@@ -389,24 +406,61 @@ bool XnuDisplay::start(IOService *provider)
         fWidthMM = 10;
     if (fHeightMM < 10)
         fHeightMM = 10;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, fVideo.v_rowBytes * fVideo.v_height,
-                                                                         kIODirectionInOut);
-    if (memory) {
-        // xnulinux: cacheable like Linux's own mapping of the same pages (the host reads the frames through it), not write-combined
-        fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
-        memory->release();
+    uint64_t fbBytes = fVideo.v_rowBytes * fVideo.v_height;
+    uint64_t fbStride = (fbBytes + 0x3fffULL) & ~0x3fffULL;
+    uint32_t wantDouble = 0;
+    if (IORegistryEntry *gpuEntry = IORegistryEntry::fromPath("/arm-io/gpu", gIODTPlane)) {
+        OSData *prop = OSDynamicCast(OSData, gpuEntry->getProperty("xnu-fb-double"));
+        if (prop && prop->getLength() >= sizeof(uint32_t)) {
+            uint32_t v = 0;
+            memcpy(&v, prop->getBytesNoCopy(), sizeof(v));
+            wantDouble = (v != 0) ? 1 : 0;
+        }
+        gpuEntry->release();
+    }
+    PE_parse_boot_argn("xnu-fb-double", &wantDouble, sizeof(wantDouble));
+    if (wantDouble) {
+        uint64_t totalSpan = 2ULL * fbStride + 0x4000ULL;
+        IOMemoryDescriptor *dmem = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, totalSpan, kIODirectionInOut);
+        if (dmem) {
+            fScanoutMap = dmem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+            dmem->release();
+            if (fScanoutMap) {
+                uint8_t *mapped = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
+                auto *ctrl = reinterpret_cast<XnuFbCtrl *>(mapped + 2ULL * fbStride);
+                if (ctrl->magic == kXnuFbCtrlMagic && ctrl->buf_stride == fbStride) {
+                    fScanout = mapped;
+                    fFbBufStride = fbStride;
+                    fFbCtrl = ctrl;
+                } else {
+                    OSSafeReleaseNULL(fScanoutMap);
+                }
+            }
+        }
     }
     if (!fScanoutMap) {
-        IOLog("XnuDisplay: cannot map the framebuffer at %#lx\n", fVideo.v_baseAddr);
-        return false;
+        IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, fbBytes, kIODirectionInOut);
+        if (memory) {
+            // xnulinux: cacheable like Linux's own mapping of the same pages (the host reads the frames through it), not write-combined
+            fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+            memory->release();
+        }
+        if (!fScanoutMap) {
+            IOLog("XnuDisplay: cannot map the framebuffer at %#lx\n", fVideo.v_baseAddr);
+            return false;
+        }
+        fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
     }
-    fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
-    IOLog("XnuDisplay: scanout %#lx %lux%lu row %lu\n", fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes);
+    IOLog("XnuDisplay: scanout %#lx %lux%lu row %lu%s\n", fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes,
+          fFbCtrl ? " (double-buffered XFB2)" : "");
     // Clear to a solid colour until the first frame: the boot console's text goes away and the screen shows that this mapping reaches it.
-    for (unsigned long y = 0; y < fVideo.v_height; y++) {
-        auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
-        for (unsigned long x = 0; x < fVideo.v_width; x++)
-            row[x] = 0xff203050;
+    for (unsigned b = 0; b < (fFbCtrl ? 2u : 1u); b++) {
+        uint8_t *bufBase = fScanout + static_cast<uint64_t>(b) * fFbBufStride;
+        for (unsigned long y = 0; y < fVideo.v_height; y++) {
+            auto *row = reinterpret_cast<volatile uint32_t *>(bufBase + y * fVideo.v_rowBytes);
+            for (unsigned long x = 0; x < fVideo.v_width; x++)
+                row[x] = 0xff203050;
+        }
     }
     unsigned useGpu = 1;   // droidvm-display-virtio-gpu=0: stage 1 (the CPU copy) even with the device
     PE_parse_boot_argn("droidvm-display-virtio-gpu", &useGpu, sizeof(useGpu));
@@ -466,9 +520,11 @@ void XnuDisplay::stop(IOService *provider)
     fHalfToByte = nullptr;
     fRow = nullptr;
     fLine = nullptr;
-    if (fShown)
-        reinterpret_cast<OSObject *>(fShown)->release();
-    fShown = nullptr;
+    if (fShown) {
+        IOSurface *prev = fShown;
+        __atomic_store_n(&fShown, static_cast<IOSurface *>(nullptr), __ATOMIC_RELEASE);
+        reinterpret_cast<OSObject *>(prev)->release();
+    }
     if (fCursorResource) {
         DroidVMVirtioGpu::cursor(0, 0, 0, 0, 0, true);
         DroidVMVirtioGpu::unref(fCursorResource);
@@ -479,11 +535,15 @@ void XnuDisplay::stop(IOService *provider)
     fCursorSurface = nullptr;
     OSSafeReleaseNULL(fScanoutMap);
     fScanout = nullptr;
-    if (fRowHash)
-        IOFree(fRowHash, fRowHashCap * sizeof(uint64_t));
-    fRowHash = nullptr;
+    fFbCtrl = nullptr;
+    fFbBufStride = 0;
+    for (int b = 0; b < 2; b++) {
+        if (fRowHash[b])
+            IOFree(fRowHash[b], fRowHashCap * sizeof(uint64_t));
+        fRowHash[b] = nullptr;
+        fScanoutSynced[b] = false;
+    }
     fRowHashCap = 0;
-    fScanoutSynced = false;
     fScanoutWidth = 0;
     fScanoutHeight = 0;
 }
@@ -628,12 +688,29 @@ IOReturn XnuDisplay::swap_begin_gated()
 // display controller is still scanning out its surface (swap_wait_gated 0x...d3dc). Here the swap's surface was copied to the
 // scanout when it was programmed, so it is free; WindowServer, told it is busy, waited for its next display update to ask again,
 // and the screen updated at about 10 frames a second however little it drew.
+bool XnuDisplay::isShownSurfaceBusy()
+{
+    IOSurface *shown = __atomic_load_n(&fShown, __ATOMIC_ACQUIRE);
+    if (!shown || !fCopyLock)
+        return false;
+    IOLockLock(fCopyLock);
+    bool busy = (fCopyNext == shown && !fCopyRefresh) ||
+                (fCopyingSurface == shown && !fCopyingRefresh);
+    IOLockUnlock(fCopyLock);
+    if (busy)
+        return true;
+    return framePending(shown);
+}
+
 IOReturn XnuDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
 {
     IOReturn result = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
     if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, 7164)) {
-        fWaitReleased++;
-        return kIOReturnSuccess;
+        if (!isShownSurfaceBusy()) {
+            fWaitReleased++;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBusy;
     }
     if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
         IOLog("XnuDisplay: swap_wait(%u, 0x%x, %u) = 0x%x (%llu failures): +7164 %u power %u/%u +7188 %u +140 0x%x current %p queue %p\n",
@@ -848,10 +925,11 @@ void XnuDisplay::program_hardware_gated()
         }
         requestCopy(surface, false, work);
         if (surface != fShown) {
+            IOSurface *prev = fShown;
             reinterpret_cast<OSObject *>(surface)->retain();
-            if (fShown)
-                reinterpret_cast<OSObject *>(fShown)->release();
-            fShown = surface;
+            __atomic_store_n(&fShown, surface, __ATOMIC_RELEASE);
+            if (prev)
+                reinterpret_cast<OSObject *>(prev)->release();
         }
         // Only schedule follow-up refresh copies when pixel fencing is disabled, not yet observed
         // from XnuCpuMetal, or the last frame timed out.
@@ -929,6 +1007,8 @@ void XnuDisplay::copyLoop()
         bool refresh = fCopyRefresh;
         const uint64_t work = fCopyWork;
         fCopyNext = nullptr;
+        fCopyingSurface = surface;
+        fCopyingRefresh = refresh;
         uint64_t waited = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
         IOLockUnlock(fCopyLock);
@@ -951,6 +1031,10 @@ void XnuDisplay::copyLoop()
         }
         if ((refresh ? !framePending(surface) : awaitFrame(surface)) && !scanOut(surface))
             copySurface(surface, refresh);
+        IOLockLock(fCopyLock);
+        fCopyingSurface = nullptr;
+        fCopyingRefresh = false;
+        IOLockUnlock(fCopyLock);
         reinterpret_cast<OSObject *>(surface)->release();
         IOLockLock(fCopyLock);
     }
@@ -1052,6 +1136,8 @@ void XnuDisplay::stopCopies()
         IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
     IOSurface *left = fCopyNext;
     fCopyNext = nullptr;
+    fCopyingSurface = nullptr;
+    fCopyingRefresh = false;
     IOLockUnlock(fCopyLock);
     if (left)
         reinterpret_cast<OSObject *>(left)->release();
@@ -1209,17 +1295,24 @@ static inline uint64_t hashRow64(const uint8_t *row, uint64_t bytes)
     uint64_t a2 = 0x94d049bb133111ebULL, a3 = 0xd6e8feb86659fd93ULL;
     uint64_t i = 0;
     for (; i + 4 <= n; i += 4) {
-        a0 = (a0 + p[i + 0]) ^ (a0 >> 7);
-        a1 = (a1 + p[i + 1]) ^ (a1 >> 11);
-        a2 = (a2 + p[i + 2]) ^ (a2 >> 13);
-        a3 = (a3 + p[i + 3]) ^ (a3 >> 17);
+        a0 = (a0 ^ p[i + 0]) * 0x9e3779b97f4a7c15ULL;
+        a0 ^= a0 >> 31;
+        a1 = (a1 ^ p[i + 1]) * 0xbf58476d1ce4e5b9ULL;
+        a1 ^= a1 >> 29;
+        a2 = (a2 ^ p[i + 2]) * 0x94d049bb133111ebULL;
+        a2 ^= a2 >> 33;
+        a3 = (a3 ^ p[i + 3]) * 0xd6e8feb86659fd93ULL;
+        a3 ^= a3 >> 27;
     }
-    for (; i < n; i++)
-        a0 = (a0 + p[i]) ^ (a0 >> 7);
+    for (; i < n; i++) {
+        a0 = (a0 ^ p[i]) * 0x9e3779b97f4a7c15ULL;
+        a0 ^= a0 >> 31;
+    }
     if (bytes & 4) {
         uint32_t tail = 0;
         memcpy(&tail, row + (n << 3), 4);
-        a1 = (a1 + tail) ^ (a1 >> 11);
+        a1 = (a1 ^ tail) * 0xbf58476d1ce4e5b9ULL;
+        a1 ^= a1 >> 29;
     }
     uint64_t h = a0 ^ (a1 * 0x9e3779b97f4a7c15ULL) ^ (a2 * 0xbf58476d1ce4e5b9ULL) ^ (a3 * 0x94d049bb133111ebULL);
     h ^= h >> 33;
@@ -1298,6 +1391,11 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     lap(fPrepareNs);
     if (!bytes)
         return;
+    const uint32_t front = fFbCtrl ? (__atomic_load_n(&fFbCtrl->active_buf, __ATOMIC_RELAXED) & 1u) : 0u;
+    const uint32_t back = fFbCtrl ? (front ^ 1u) : 0u;
+    uint8_t *dstScanout = fScanout + (fFbCtrl ? static_cast<uint64_t>(back) * fFbBufStride : 0ULL);
+    bool publishFlip = false;
+    uint32_t dirtyY0 = 0, dirtyY1 = static_cast<uint32_t>(copyHeight);
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
     if (format == kFormatBGRA) {
@@ -1305,54 +1403,76 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
         const uint8_t *srcBase = bytes + base;
         uint64_t dirtyRows = 0;
         if (copyHeight > fRowHashCap) {
-            if (fRowHash)
-                IOFree(fRowHash, fRowHashCap * sizeof(uint64_t));
-            fRowHash = static_cast<uint64_t *>(IOMalloc(copyHeight * sizeof(uint64_t)));
-            fRowHashCap = fRowHash ? copyHeight : 0;
-            fScanoutSynced = false;
+            for (int b = 0; b < 2; b++) {
+                if (fRowHash[b])
+                    IOFree(fRowHash[b], fRowHashCap * sizeof(uint64_t));
+                fRowHash[b] = nullptr;
+            }
+            fRowHashCap = copyHeight;
+            fRowHash[0] = static_cast<uint64_t *>(IOMalloc(copyHeight * sizeof(uint64_t)));
+            fRowHash[1] = fFbCtrl ? static_cast<uint64_t *>(IOMalloc(copyHeight * sizeof(uint64_t))) : nullptr;
+            if (!fRowHash[0] || (fFbCtrl && !fRowHash[1])) {
+                for (int b = 0; b < 2; b++) {
+                    if (fRowHash[b])
+                        IOFree(fRowHash[b], fRowHashCap * sizeof(uint64_t));
+                    fRowHash[b] = nullptr;
+                }
+                fRowHashCap = 0;
+            }
+            fScanoutSynced[0] = false;
+            fScanoutSynced[1] = false;
         }
-        const bool canDiff = fRowHash && fScanoutSynced && fScanoutWidth == copyWidth && fScanoutHeight == copyHeight;
-        if (!fRowHash) {
+        const bool geomMatch = (fScanoutWidth == copyWidth && fScanoutHeight == copyHeight);
+        if (!geomMatch) {
+            fScanoutSynced[0] = false;
+            fScanoutSynced[1] = false;
+        }
+        if (!fRowHash[back] || (fFbCtrl && !fRowHash[front])) {
             // Fallback: write-only direct copy if hash table allocation failed.
             if (rowBytes == copyRowBytes && fVideo.v_rowBytes == copyRowBytes) {
-                memcpy(fScanout, srcBase, copyRowBytes * copyHeight);
+                memcpy(dstScanout, srcBase, copyRowBytes * copyHeight);
             } else {
                 for (uint64_t y = 0; y < copyHeight; y++)
-                    memcpy(fScanout + y * fVideo.v_rowBytes, srcBase + y * rowBytes, copyRowBytes);
+                    memcpy(dstScanout + y * fVideo.v_rowBytes, srcBase + y * rowBytes, copyRowBytes);
             }
             dirtyRows = copyHeight;
-            fScanoutSynced = false;
-        } else if (!canDiff) {
-            // Initial frame or geometry change: hash each row while hot in L1 and write to fScanout.
-            for (uint64_t y = 0; y < copyHeight; y++) {
-                const uint8_t *srcRow = srcBase + y * rowBytes;
-                fRowHash[y] = hashRow64(srcRow, copyRowBytes);
-                memcpy(fScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
-            }
-            dirtyRows = copyHeight;
-            fScanoutWidth = copyWidth;
-            fScanoutHeight = copyHeight;
-            fScanoutSynced = true;
+            fScanoutSynced[0] = false;
+            fScanoutSynced[1] = false;
+            publishFlip = (fFbCtrl != nullptr);
+            dirtyY0 = 0;
+            dirtyY1 = static_cast<uint32_t>(copyHeight);
         } else {
-            // Steady-state dirty-row copy: hash each row in cacheable DRAM (never read WC fScanout).
-            // Only changed rows are written to fScanout immediately while srcRow is still hot in L1D.
+            const bool canDiffBack = fScanoutSynced[back] && geomMatch;
+            const bool canDiffFront = fFbCtrl && fScanoutSynced[front] && geomMatch;
+            bool frontChanged = false;
             for (uint64_t y = 0; y < copyHeight; y++) {
                 const uint8_t *srcRow = srcBase + y * rowBytes;
-                uint64_t h = hashRow64(srcRow, copyRowBytes);
-                if (h != fRowHash[y]) {
-                    fRowHash[y] = h;
-                    memcpy(fScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
+                const uint64_t h = hashRow64(srcRow, copyRowBytes);
+                if (!canDiffFront || h != fRowHash[front][y]) {
+                    if (!frontChanged)
+                        dirtyY0 = static_cast<uint32_t>(y);
+                    dirtyY1 = static_cast<uint32_t>(y + 1);
+                    frontChanged = true;
+                }
+                if (!canDiffBack || h != fRowHash[back][y]) {
+                    fRowHash[back][y] = h;
+                    memcpy(dstScanout + y * fVideo.v_rowBytes, srcRow, copyRowBytes);
                     dirtyRows++;
                 }
             }
+            fScanoutSynced[back] = true;
+            fScanoutWidth = copyWidth;
+            fScanoutHeight = copyHeight;
+            publishFlip = (fFbCtrl != nullptr) && frontChanged;
         }
         fDirtyRowsTotal += dirtyRows;
         fTotalRowsTotal += copyHeight;
         lap(fWriteNs);
     } else {
-        fScanoutSynced = false;
+        fScanoutSynced[0] = false;
+        fScanoutSynced[1] = false;
         for (uint64_t y = 0; y < copyHeight; y++) {
-        uint8_t *line = fScanout + y * fVideo.v_rowBytes;
+        uint8_t *line = dstScanout + y * fVideo.v_rowBytes;
         const uint8_t *source = bytes + base + y * rowBytes;
         if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
             memcpy(fLine, source, copyWidth * 4);
@@ -1390,6 +1510,18 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
         memcpy(line, fLine, copyWidth * 4);
         lap(fWriteNs);
     }
+    publishFlip = (fFbCtrl != nullptr);
+    }
+    if (publishFlip && fFbCtrl) {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb ish" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+        __atomic_store_n(&fFbCtrl->dirty_y0, dirtyY0, __ATOMIC_RELAXED);
+        __atomic_store_n(&fFbCtrl->dirty_y1, dirtyY1, __ATOMIC_RELAXED);
+        __atomic_store_n(&fFbCtrl->active_buf, back, __ATOMIC_RELEASE);
+        __atomic_store_n(&fFbCtrl->seq, fFbCtrl->seq + 1ULL, __ATOMIC_RELEASE);
     }
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);

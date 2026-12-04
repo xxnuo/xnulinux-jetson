@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -224,6 +225,7 @@ static constexpr int kXcmInlineCmdBufs = 8;
 @interface XcmObject (Completion)
 - (void)xcmNoteCommandBuffer:(XcmCommandBuffer *)cb;
 - (void)xcmWaitUntilCompleteForFallbackExcept:(XcmCommandBuffer *)skipCb;
+- (BOOL)xcmHasPendingOrActiveCB;
 @end
 @implementation XcmObject
 - (instancetype)init {
@@ -293,6 +295,35 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     return YES;
 }
 
+static inline void xcmHashPage128(const void *data, size_t len, uint64_t out[2]) {
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL ^ ((uint64_t)len * 0x94d049bb133111ebULL);
+    size_t n8 = len >> 3, i = 0;
+    const uint64_t *w = (const uint64_t *)bytes;
+    for (; i + 2 <= n8; i += 2) {
+        uint64_t v0, v1;
+        memcpy(&v0, &w[i], 8);
+        memcpy(&v1, &w[i + 1], 8);
+        h0 = (h0 ^ v0) * 0x9e3779b97f4a7c15ULL;
+        h0 ^= h0 >> 31;
+        h1 = (h1 ^ v1) * 0xbf58476d1ce4e5b9ULL;
+        h1 ^= h1 >> 29;
+    }
+    if (i < n8) {
+        uint64_t v0;
+        memcpy(&v0, &w[i], 8);
+        h0 = (h0 ^ v0) * 0x9e3779b97f4a7c15ULL;
+    }
+    for (size_t b = n8 << 3; b < len; b++) {
+        h1 = (h1 ^ bytes[b]) * 0x94d049bb133111ebULL;
+    }
+    h0 ^= h1 >> 33; h0 *= 0xff51afd7ed558ccdULL; h0 ^= h0 >> 33;
+    h1 ^= h0 >> 33; h1 *= 0xc4ceb9fe1a85ec53ULL; h1 ^= h1 >> 33;
+    out[0] = h0;
+    out[1] = h1;
+}
+
 @interface XcmBuffer : XcmObject {
 @public
     Xm2vBuffer *_handle;
@@ -307,9 +338,15 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     BOOL _fallbackReadOnly;
     BOOL _contentsAccessed;
     BOOL _gpuWritten;
+    os_unfair_lock _fallbackSyncLock;
+    uint64_t *_fallbackPageTags;
+    size_t _fallbackPageCount;
+    BOOL _fallbackDiverged;
 }
 - (instancetype)initWithHandle:(Xm2vBuffer *)h device:(id)dev options:(MTLResourceOptions)opts;
 - (BOOL)needsFallbackHostSync;
+- (void)snapshotFallbackBaseline;
+- (void)syncFromFallbackHostMemoryExcept:(XcmCommandBuffer *)skipCb;
 - (void)syncFromFallbackHostMemory;
 @end
 
@@ -321,6 +358,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
         _options = opts;
         _length = xm2v_buffer_length(h);
         _purgeable = MTLPurgeableStateNonVolatile;
+        _fallbackSyncLock = OS_UNFAIR_LOCK_INIT;
     }
     return self;
 }
@@ -354,6 +392,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
         }
         _fallbackAliased = NO;
     }
+    if (_fallbackPageTags) { free(_fallbackPageTags); _fallbackPageTags = nullptr; }
     if (_handle) { xm2v_buffer_release(_handle); _handle = nullptr; }
     if (_fallbackDeallocator) {
         void (^d)(void *, NSUInteger) = _fallbackDeallocator;
@@ -362,39 +401,172 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     }
 }
 - (BOOL)needsFallbackHostSync {
-    return (!_fallbackAliased && !_fallbackReadOnly && !_contentsAccessed && !_gpuWritten &&
+    return (!_fallbackAliased && !_fallbackReadOnly &&
             _fallbackPtr != nullptr && _fallbackLen > 0 && _handle != nullptr);
 }
-- (void)syncFromFallbackHostMemory {
-    // True physical-page alias, read-only, contents-accessed, and GPU-written buffers never
-    // need per-commit host copies (and copying after a GPU blit/compute write would clobber it).
-    if (![self needsFallbackHostSync]) return;
-    void *dst = xm2v_buffer_contents(_handle);
-    if (dst && dst != _fallbackPtr) {
+- (void)snapshotFallbackBaseline {
+    os_unfair_lock_lock(&_fallbackSyncLock);
+    if (_fallbackDiverged || _fallbackAliased || _fallbackReadOnly ||
+        !_fallbackPtr || _fallbackLen == 0 || !_handle) {
+        os_unfair_lock_unlock(&_fallbackSyncLock);
+        return;
+    }
+    size_t pages = ((size_t)_fallbackLen + 4095u) >> 12;
+    uint64_t *tags = (uint64_t *)calloc(pages * 2, sizeof(uint64_t));
+    if (!tags) {
+        os_unfair_lock_unlock(&_fallbackSyncLock);
+        return;
+    }
+    uint8_t chunk[16384];
+    for (size_t off = 0; off < (size_t)_fallbackLen; ) {
+        size_t chunkLen = (size_t)_fallbackLen - off;
+        if (chunkLen > sizeof(chunk)) chunkLen = sizeof(chunk);
         mach_vm_size_t outSz = 0;
         kern_return_t kr = mach_vm_read_overwrite(
             mach_task_self(),
-            (mach_vm_address_t)_fallbackPtr,
-            (mach_vm_size_t)_fallbackLen,
-            (mach_vm_address_t)dst,
+            (mach_vm_address_t)((const uint8_t *)_fallbackPtr + off),
+            (mach_vm_size_t)chunkLen,
+            (mach_vm_address_t)chunk,
             &outSz);
-        if (kr != KERN_SUCCESS || outSz != (mach_vm_size_t)_fallbackLen) {
+        if (kr != KERN_SUCCESS || outSz != (mach_vm_size_t)chunkLen) {
+            free(tags);
+            _fallbackPtr = nullptr;
+            _fallbackLen = 0;
+            os_unfair_lock_unlock(&_fallbackSyncLock);
+            return;
+        }
+        for (size_t sub = 0; sub < chunkLen; ) {
+            size_t pageIdx = (off + sub) >> 12;
+            size_t pageLen = chunkLen - sub;
+            if (pageLen > 4096u) pageLen = 4096u;
+            xcmHashPage128(chunk + sub, pageLen, &tags[pageIdx * 2]);
+            sub += pageLen;
+        }
+        off += chunkLen;
+    }
+    _fallbackPageTags = tags;
+    _fallbackPageCount = pages;
+    _fallbackDiverged = YES;
+    _gpuWritten = YES;
+    os_unfair_lock_unlock(&_fallbackSyncLock);
+}
+- (void)syncFromFallbackHostMemory {
+    [self syncFromFallbackHostMemoryExcept:nil];
+}
+- (void)syncFromFallbackHostMemoryExcept:(XcmCommandBuffer *)skipCb {
+    if (![self needsFallbackHostSync]) return;
+    os_unfair_lock_lock(&_fallbackSyncLock);
+    if (_fallbackAliased || _fallbackReadOnly || !_fallbackPtr || _fallbackLen == 0 || !_handle) {
+        os_unfair_lock_unlock(&_fallbackSyncLock);
+        return;
+    }
+    void *dst = xm2v_buffer_contents(_handle);
+    if (!dst || dst == _fallbackPtr) {
+        os_unfair_lock_unlock(&_fallbackSyncLock);
+        return;
+    }
+    bool waited = false;
+    uint64_t copiedBytes = 0;
+    size_t minDirty = (size_t)-1;
+    size_t maxDirty = 0;
+    uint8_t chunk[16384];
+    for (size_t off = 0; off < (size_t)_fallbackLen; ) {
+        size_t chunkLen = (size_t)_fallbackLen - off;
+        if (chunkLen > sizeof(chunk)) chunkLen = sizeof(chunk);
+        mach_vm_size_t outSz = 0;
+        kern_return_t kr = mach_vm_read_overwrite(
+            mach_task_self(),
+            (mach_vm_address_t)((const uint8_t *)_fallbackPtr + off),
+            (mach_vm_size_t)chunkLen,
+            (mach_vm_address_t)chunk,
+            &outSz);
+        if (kr != KERN_SUCCESS || outSz != (mach_vm_size_t)chunkLen) {
             // Caller unmapped or shrunk deallocator:nil backing memory; stop reading it to avoid SIGSEGV.
             _fallbackPtr = nullptr;
             _fallbackLen = 0;
+            os_unfair_lock_unlock(&_fallbackSyncLock);
             return;
         }
+        for (size_t sub = 0; sub < chunkLen; ) {
+            size_t pageOff = off + sub;
+            size_t pageIdx = pageOff >> 12;
+            size_t pageLen = chunkLen - sub;
+            if (pageLen > 4096u) pageLen = 4096u;
+            uint64_t tag[2] = {0, 0};
+            bool dirty = false;
+            if (!_fallbackDiverged) {
+                dirty = (memcmp((const uint8_t *)dst + pageOff, chunk + sub, pageLen) != 0);
+            } else if (_fallbackPageTags && pageIdx < _fallbackPageCount) {
+                xcmHashPage128(chunk + sub, pageLen, tag);
+                dirty = (tag[0] != _fallbackPageTags[pageIdx * 2] || tag[1] != _fallbackPageTags[pageIdx * 2 + 1]);
+            } else {
+                dirty = true;
+            }
+            if (dirty) {
+                if (!waited) {
+                    waited = true;
+                    os_unfair_lock_unlock(&_fallbackSyncLock);
+                    [self xcmWaitUntilCompleteForFallbackExcept:skipCb];
+                    os_unfair_lock_lock(&_fallbackSyncLock);
+                    if (_fallbackAliased || _fallbackReadOnly || !_fallbackPtr || _fallbackLen == 0 || !_handle) {
+                        os_unfair_lock_unlock(&_fallbackSyncLock);
+                        return;
+                    }
+                    dst = xm2v_buffer_contents(_handle);
+                    if (!dst || dst == _fallbackPtr) {
+                        os_unfair_lock_unlock(&_fallbackSyncLock);
+                        return;
+                    }
+                    kr = mach_vm_read_overwrite(
+                        mach_task_self(),
+                        (mach_vm_address_t)((const uint8_t *)_fallbackPtr + off),
+                        (mach_vm_size_t)chunkLen,
+                        (mach_vm_address_t)chunk,
+                        &outSz);
+                    if (kr != KERN_SUCCESS || outSz != (mach_vm_size_t)chunkLen) {
+                        _fallbackPtr = nullptr;
+                        _fallbackLen = 0;
+                        os_unfair_lock_unlock(&_fallbackSyncLock);
+                        return;
+                    }
+                    if (!_fallbackDiverged) {
+                        dirty = (memcmp((const uint8_t *)dst + pageOff, chunk + sub, pageLen) != 0);
+                    } else if (_fallbackPageTags && pageIdx < _fallbackPageCount) {
+                        xcmHashPage128(chunk + sub, pageLen, tag);
+                        dirty = (tag[0] != _fallbackPageTags[pageIdx * 2] || tag[1] != _fallbackPageTags[pageIdx * 2 + 1]);
+                    }
+                }
+                if (dirty) {
+                    memcpy((uint8_t *)dst + pageOff, chunk + sub, pageLen);
+                    if (_fallbackDiverged && _fallbackPageTags && pageIdx < _fallbackPageCount) {
+                        _fallbackPageTags[pageIdx * 2] = tag[0];
+                        _fallbackPageTags[pageIdx * 2 + 1] = tag[1];
+                    }
+                    copiedBytes += (uint64_t)pageLen;
+                    if (pageOff < minDirty) minDirty = pageOff;
+                    if (pageOff + pageLen > maxDirty) maxDirty = pageOff + pageLen;
+                }
+            }
+            sub += pageLen;
+        }
+        off += chunkLen;
+    }
+    if (copiedBytes > 0) {
         gNoCopyCommitSyncCopies.fetch_add(1, std::memory_order_relaxed);
-        gNoCopyCommitSyncBytes.fetch_add((uint64_t)_fallbackLen, std::memory_order_relaxed);
+        gNoCopyCommitSyncBytes.fetch_add(copiedBytes, std::memory_order_relaxed);
         xcmMaybeLogNoCopyStats();
-        if (self.storageMode == MTLStorageModeManaged) {
-            xm2v_buffer_did_modify_range(_handle, 0, _fallbackLen);
+        if (self.storageMode == MTLStorageModeManaged && minDirty < maxDirty) {
+            xm2v_buffer_did_modify_range(_handle, minDirty, maxDirty - minDirty);
         }
     }
+    os_unfair_lock_unlock(&_fallbackSyncLock);
 }
 - (id<MTLDevice>)device { return _device; }
 - (void *)contents {
     if (_fallbackAliased) return _fallbackPtr;
+    if (!_fallbackReadOnly && _fallbackPtr && _fallbackLen > 0) {
+        [self snapshotFallbackBaseline];
+    }
     _contentsAccessed = YES;
     return _handle ? xm2v_buffer_contents(_handle) : nullptr;
 }
@@ -418,8 +590,12 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
 
 /* ======================== Texture (with IOSurface bidirectional sync) ======================== */
 
+static Xm2vBuffer *xcmAllocSharedReadbackBuffer(size_t len);
+static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt);
+
 @protocol XcmSurfaceWriter   // XcmCommandBuffer, to a texture that reads a surface it wrote
 - (void)waitForSurfaces;
+- (void)forceFlushAllSurfaces;
 @end
 
 @interface XcmTexture : XcmObject {
@@ -437,6 +613,10 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     uint32_t _iosurfaceSeed;
     BOOL _iosurfaceSyncedIn;
     BOOL _iosurfaceIsYCbCrBacking;
+    BOOL _iosurfaceIsLinearBufferBacked;
+    BOOL _isGLDrawableSurface;
+    BOOL _glDrawableComposited;
+    uint64_t _glDrawableCheckedNs;
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
     XcmBuffer *_buffer;
@@ -444,10 +624,23 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     NSUInteger _bufferBytesPerRow;
     XcmTexture *_parent;   // of a view: the texture it was made from, and its first level and slice there
     NSUInteger _parentLevel, _parentSlice;
+    // Persistent 2-slot host-visible readback ring for fused single-submit syncToIOSurface.
+    XcmBuffer *_readbackBufs[2];
+    size_t _readbackBpr[2];
+    size_t _readbackLen[2];
+    BOOL _readbackInUse[2];
+    os_unfair_lock _readbackLock;
+    uint64_t _lastFlushedSerial;
 }
 - (instancetype)initWithHandle:(Xm2vTexture *)h device:(id)dev descriptor:(MTLTextureDescriptor *)desc;
 - (void)syncFromIOSurfaceIfNeeded;
+- (void)syncToIOSurfaceWithSerial:(uint64_t)serial;
 - (void)syncToIOSurface;
+- (BOOL)shouldSkipUncompositedGLDrawableFlush;
+- (BOOL)canUseStagedReadback;
+- (int)acquireReadbackBuffer:(XcmBuffer * __strong *)outBuf bytesPerRow:(size_t *)outBpr;
+- (void)releaseReadbackSlot:(int)slotIdx;
+- (BOOL)syncToIOSurfaceFromStagedBuffer:(XcmBuffer *)buf bytesPerRow:(size_t)stagedBpr serial:(uint64_t)serial;
 - (BOOL)displayFenced;
 - (void)displayWritePending;
 - (void)displayWriteDone;
@@ -469,6 +662,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
         _usage = desc.usage;
         _options = desc.resourceOptions;
         _purgeable = MTLPurgeableStateNonVolatile;
+        _readbackLock = OS_UNFAIR_LOCK_INIT;
     }
     return self;
 }
@@ -484,8 +678,15 @@ static std::unordered_map<uint32_t, __weak id> gIOSurfaceLastWrittenTexture;
 static std::unordered_map<uint32_t, std::vector<__weak id>> gIOSurfaceEarlierWriters;
 // Striped per-surface copy locks so concurrent IOSurface textures do not serialize each other.
 static std::mutex gIOSurfaceCopyLocks[16];
+static std::unordered_map<uint32_t, uint64_t> gIOSurfaceLastFlushedSerials[16];
 static std::mutex &xcmIOSurfaceCopyLock(IOSurfaceRef surf) {
     return gIOSurfaceCopyLocks[IOSurfaceGetID(surf) & 15u];
+}
+static uint64_t &xcmIOSurfaceFlushedSerialSlot(IOSurfaceRef surf) {
+    uint32_t sid = IOSurfaceGetID(surf);
+    auto &m = gIOSurfaceLastFlushedSerials[sid & 15u];
+    if (m.size() > 1024) m.clear();
+    return m[sid];
 }
 
 static void xcmRecordIOSurfaceWriter(IOSurfaceRef surf, id cmdBuf, id texture) {
@@ -520,16 +721,68 @@ static void xcmRecordIOSurfaceWriter(IOSurfaceRef surf, id cmdBuf, id texture) {
     gIOSurfaceLastWrittenTexture[sid] = texture;
 }
 
-// The command buffer that last drew into `surf` through `texture`, nil when the surface's last writer drew through another
-// texture (or none did).
+static XcmTexture *xcmRootTexture(id tex) {
+    if (!tex || ![tex isKindOfClass:[XcmTexture class]]) return nil;
+    XcmTexture *cur = (XcmTexture *)tex;
+    while (cur->_parent) cur = cur->_parent;
+    return cur;
+}
+
+// Per-IOSurfaceID write count for XcmGLDrawable surfaces (shared across views of the same surface).
+// The first 2 commits always flush to IOSurface so classic CGLSetSurface apps (where WindowServer
+// attaches on the first SLSFlushSurface) always present valid pixels; once WindowServer calls
+// newTextureWithSurface:buffer:, it sets "XcmGLDrawableComposited" = true so all subsequent frames
+// flush. Layer-backed apps (like lzc-player) blit Pair A -> Pair B in-process and WindowServer
+// never attaches to Pair A, so frames 3+ skip the wasted 16.8 MB GPU->CPU readback completely.
+static std::mutex gGLDrawableStateLock;
+static std::unordered_map<uint32_t, uint32_t> gGLDrawableWriteCounts;
+
+static bool xcmGLDrawableSkipDisabled(void) {
+    static bool off = getenv("XNU_CPU_METAL_NO_SKIP_GL_DRAWABLE") != nullptr;
+    return off;
+}
+static bool xcmStagedReadbackDisabled(void) {
+    static bool off = getenv("XNU_CPU_METAL_NO_STAGED_READBACK") != nullptr;
+    return off;
+}
+static bool xcmIOSurfCacheDisabled(void) {
+    static bool off = getenv("XNU_CPU_METAL_NO_IOSURF_CACHE") != nullptr;
+    return off;
+}
+static bool xcmLinearIOSurfDisabled(void) {
+    static bool off = getenv("XNU_CPU_METAL_NO_LINEAR_IOSURF") != nullptr;
+    return off;
+}
+
+static bool xcmCheckIOSurfaceBoolValue(IOSurfaceRef surf, CFStringRef key) {
+    if (!surf) return false;
+    CFTypeRef val = IOSurfaceCopyValue(surf, key);
+    if (!val) return false;
+    bool res = (val == kCFBooleanTrue);
+    CFRelease(val);
+    return res;
+}
+
+static void xcmInitGLDrawableFlags(XcmTexture *tex, IOSurfaceRef surf) {
+    if (!tex || !surf) return;
+    if (xcmCheckIOSurfaceBoolValue(surf, CFSTR("XcmGLDrawableSurface"))) {
+        tex->_isGLDrawableSurface = YES;
+        tex->_glDrawableComposited = xcmCheckIOSurfaceBoolValue(surf, CFSTR("XcmGLDrawableComposited")) ? YES : NO;
+        tex->_glDrawableCheckedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+}
+
+// The command buffer that last drew into `surf` through `texture` (or any view sharing the same
+// root XcmTexture / VkImage), nil when the surface's last writer drew through another VkImage.
 static id xcmIOSurfaceWriterThrough(IOSurfaceRef surf, id texture) {
     uint32_t sid = surf ? IOSurfaceGetID(surf) : 0;
     if (!sid) return nil;
+    XcmTexture *reqRoot = xcmRootTexture(texture);
     std::lock_guard<std::mutex> lk(gIOSurfaceWriterLock);
     auto t = gIOSurfaceLastWrittenTexture.find(sid);
     if (t == gIOSurfaceLastWrittenTexture.end()) return nil;
     id last = t->second;
-    if (last != texture) return nil;
+    if (last != texture && (!reqRoot || xcmRootTexture(last) != reqRoot)) return nil;
     auto w = gIOSurfaceLastWriter.find(sid);
     return w == gIOSurfaceLastWriter.end() ? nil : (id)w->second;
 }
@@ -560,7 +813,9 @@ static void xcmFlushIOSurfaceWriter(IOSurfaceRef surf) {
     for (id writer in writers) {
         // Not one that waits in its queue's line (enqueue): it runs after command buffers that are not committed yet.
         // And for what it drew only: its handlers keep their turn, which may be behind one that wants a lock the caller holds.
-        if ([writer respondsToSelector:@selector(waitForSurfaces)] && xcmCommandBufferSubmitted(writer)) {
+        if ([writer respondsToSelector:@selector(forceFlushAllSurfaces)] && xcmCommandBufferSubmitted(writer)) {
+            [(id<XcmSurfaceWriter>)writer forceFlushAllSurfaces];
+        } else if ([writer respondsToSelector:@selector(waitForSurfaces)] && xcmCommandBufferSubmitted(writer)) {
             [(id<XcmSurfaceWriter>)writer waitForSurfaces];
         }
     }
@@ -652,49 +907,334 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
     return true;
 }
 
+static bool xcmParallelCopyDisabled(void) {
+    static bool off = getenv("XNU_CPU_METAL_NO_PAR_COPY") != nullptr;
+    return off;
+}
+
+static inline void xcmStoreBarrierAfterMemcpy(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
+static inline void xcmFullInnerShareableSync(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb ish" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
+static void xcmCopy2D(void *dstBase, size_t dstBpr, const void *srcBase, size_t srcBpr,
+                      size_t rowBytes, size_t height) {
+    if (!dstBase || !srcBase || rowBytes == 0 || height == 0) return;
+    const size_t totalBytes = rowBytes * height;
+    // Engage 4-way GCD parallel memcpy for large surfaces (>= 4 MiB, >= 64 rows) so 16.8 MB Pair B
+    // and 33.2 MB 4K framebuffer transfers use idle ARM64 cores without adding overhead to tiny copies.
+    if (!xcmParallelCopyDisabled() && totalBytes >= (4ULL * 1024ULL * 1024ULL) && height >= 64) {
+        const size_t stripes = 4;
+        uint8_t *d = (uint8_t *)dstBase;
+        const uint8_t *s = (const uint8_t *)srcBase;
+        const size_t rowsPer = (height + stripes - 1) / stripes;
+        if (dstBpr == srcBpr) {
+            dispatch_apply(stripes, DISPATCH_APPLY_AUTO, ^(size_t i) {
+                size_t y0 = i * rowsPer;
+                if (y0 >= height) return;
+                size_t y1 = y0 + rowsPer;
+                if (y1 > height) y1 = height;
+                size_t rows = y1 - y0;
+                size_t bytes = (y1 == height) ? ((rows - 1) * dstBpr + rowBytes) : (rows * dstBpr);
+                memcpy(d + y0 * dstBpr, s + y0 * srcBpr, bytes);
+                xcmStoreBarrierAfterMemcpy();
+            });
+            return;
+        }
+        dispatch_apply(stripes, DISPATCH_APPLY_AUTO, ^(size_t i) {
+            size_t y0 = i * rowsPer;
+            if (y0 >= height) return;
+            size_t y1 = y0 + rowsPer;
+            if (y1 > height) y1 = height;
+            for (size_t y = y0; y < y1; y++) {
+                memcpy(d + y * dstBpr, s + y * srcBpr, rowBytes);
+            }
+            xcmStoreBarrierAfterMemcpy();
+        });
+        return;
+    }
+    if (dstBpr == srcBpr) {
+        size_t bytes = (height - 1) * dstBpr + rowBytes;
+        memcpy(dstBase, srcBase, bytes);
+        xcmStoreBarrierAfterMemcpy();
+    } else {
+        uint8_t *d = (uint8_t *)dstBase;
+        const uint8_t *s = (const uint8_t *)srcBase;
+        for (size_t y = 0; y < height; y++) {
+            memcpy(d + y * dstBpr, s + y * srcBpr, rowBytes);
+        }
+        xcmStoreBarrierAfterMemcpy();
+    }
+}
+
 - (void)syncFromIOSurfaceIfNeeded {
     if (!_iosurface || !_handle) return;
-    // The surface's last writer drew through this texture and has not written the pixels back yet: the texture is ahead of
-    // the surface, there is nothing to take from it and no reason to wait for the GPU.
-    id writer = xcmIOSurfaceWriterThrough(_iosurface, self);
+    XcmTexture *root = xcmRootTexture(self) ?: self;
+    if (!root->_iosurface || !root->_handle) return;
+    // The surface's last writer drew through this texture (or a view of the same VkImage) and
+    // has not written the pixels back yet: the texture is ahead of the surface, nothing to pull.
+    id writer = xcmIOSurfaceWriterThrough(root->_iosurface, root);
     if (writer && !xcmCommandBufferFlushedIOSurfaces(writer)) return;
-    xcmFlushIOSurfaceWriter(_iosurface);
-    @synchronized(self) {
-        if (!_iosurface || !_handle) return;
-        uint32_t seed = IOSurfaceGetSeed(_iosurface);
-        if (_iosurfaceSyncedIn && seed == _iosurfaceSeed) return;
-        if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
-            if (_iosurfaceIsYCbCrBacking && _buffer && _buffer->_handle) {
-                void *src = IOSurfaceGetBaseAddress(_iosurface);
-                size_t allocSz = IOSurfaceGetAllocSize(_iosurface);
-                void *dst = xm2v_buffer_contents(_buffer->_handle);
-                size_t copySz = allocSz < (size_t)_buffer->_length ? allocSz : (size_t)_buffer->_length;
+    xcmFlushIOSurfaceWriter(root->_iosurface);
+    uint32_t curSeed = IOSurfaceGetSeed(root->_iosurface);
+    if (!root->_iosurfaceSyncedIn || curSeed != root->_iosurfaceSeed) {
+        // Ensure no in-flight CB is still sampling this texture's VkImage or linear buffer before overwriting it.
+        [root xcmWaitUntilCompleteForFallbackExcept:nil];
+        if (root != self) [self xcmWaitUntilCompleteForFallbackExcept:nil];
+        if (root->_buffer) [root->_buffer xcmWaitUntilCompleteForFallbackExcept:nil];
+    }
+    BOOL syncedNow = NO;
+    uint32_t finalSeed = 0;
+    @synchronized(root) {
+        if (!root->_iosurface || !root->_handle) return;
+        uint32_t seed = IOSurfaceGetSeed(root->_iosurface);
+        if (root->_iosurfaceSyncedIn && seed == root->_iosurfaceSeed) {
+            finalSeed = seed;
+            syncedNow = YES;
+        } else if (IOSurfaceLock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            if (root->_iosurfaceIsYCbCrBacking && root->_buffer && root->_buffer->_handle) {
+                void *src = IOSurfaceGetBaseAddress(root->_iosurface);
+                size_t allocSz = IOSurfaceGetAllocSize(root->_iosurface);
+                void *dst = xm2v_buffer_contents(root->_buffer->_handle);
+                size_t copySz = allocSz < (size_t)root->_buffer->_length ? allocSz : (size_t)root->_buffer->_length;
                 if (src && dst && copySz > 0) memcpy(dst, src, copySz);
+            } else if (root->_iosurfaceIsLinearBufferBacked && root->_buffer && root->_buffer->_handle) {
+                void *base = nullptr;
+                size_t surfBpr = 0;
+                void *dst = xm2v_buffer_contents(root->_buffer->_handle);
+                if (xcmIOSurfacePlaneLayout(root->_iosurface, root->_iosurfacePlane, root->_width, root->_height, root->_pixelFormat, &base, &surfBpr)) {
+                    std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(root->_iosurface));
+                    size_t bpp = (size_t)xcmPixelFormatBpp(root->_pixelFormat);
+                    size_t rowBytes = (size_t)root->_width * bpp;
+                    if (dst && rowBytes <= root->_bufferBytesPerRow &&
+                        root->_bufferBytesPerRow * (size_t)root->_height <= (size_t)root->_buffer->_length) {
+                        xcmCopy2D(dst, root->_bufferBytesPerRow, base, surfBpr, rowBytes, (size_t)root->_height);
+                    } else {
+                        xm2v_texture_replace_region(root->_handle, 0, 0, 0, root->_width, root->_height, 1, 0, 0, base, surfBpr, 0);
+                    }
+                }
             } else {
                 void *base = nullptr;
                 size_t bpr = 0;
-                if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
-                    std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
-                    xm2v_texture_replace_region(_handle, 0, 0, 0, _width, _height, 1, 0, 0, base, bpr, 0);
+                if (xcmIOSurfacePlaneLayout(root->_iosurface, root->_iosurfacePlane, root->_width, root->_height, root->_pixelFormat, &base, &bpr)) {
+                    std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(root->_iosurface));
+                    xm2v_texture_replace_region(root->_handle, 0, 0, 0, root->_width, root->_height, 1, 0, 0, base, bpr, 0);
                 }
             }
-            IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, nullptr);
-            _iosurfaceSeed = seed;
+            IOSurfaceUnlock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+            root->_iosurfaceSeed = seed;
+            root->_iosurfaceSyncedIn = YES;
+            finalSeed = seed;
+            syncedNow = YES;
+        }
+    }
+    if (syncedNow && root != self) {
+        @synchronized(self) {
+            _iosurfaceSeed = finalSeed;
             _iosurfaceSyncedIn = YES;
         }
     }
 }
-- (void)syncToIOSurface {
-    @synchronized(self) {
+- (BOOL)shouldSkipUncompositedGLDrawableFlush {
+    if (!_iosurface || !_isGLDrawableSurface || xcmGLDrawableSkipDisabled()) return NO;
+    XcmTexture *root = xcmRootTexture(self) ?: self;
+    if (root->_glDrawableComposited) return NO;
+    uint32_t sid = IOSurfaceGetID(_iosurface);
+    if (!sid) return NO;
+    uint32_t writes = 0;
+    {
+        std::lock_guard<std::mutex> lk(gGLDrawableStateLock);
+        if (gGLDrawableWriteCounts.size() > 512) gGLDrawableWriteCounts.clear();
+        writes = ++gGLDrawableWriteCounts[sid];
+    }
+    // Always flush the first 2 frames so classic CGLSetSurface apps (where WindowServer opens
+    // the surface on the first SLSFlushSurface) present valid pixels and mark it composited.
+    if (writes <= 2) return NO;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!root->_glDrawableCheckedNs || now - root->_glDrawableCheckedNs >= 250000000ULL || writes == 3) {
+        root->_glDrawableCheckedNs = now;
+        if (xcmCheckIOSurfaceBoolValue(_iosurface, CFSTR("XcmGLDrawableComposited"))) {
+            root->_glDrawableComposited = YES;
+            _glDrawableComposited = YES;
+            return NO;
+        }
+    }
+    // Keep root texture seed synced with current IOSurface seed so subsequent in-process GPU
+    // sampling of this surface (e.g., Pair A -> Pair B blit) never overwrites fresh GPU pixels.
+    uint32_t curSeed = IOSurfaceGetSeed(_iosurface);
+    @synchronized(root) {
+        root->_iosurfaceSeed = curSeed;
+        root->_iosurfaceSyncedIn = YES;
+    }
+    if (root != self) {
+        @synchronized(self) {
+            _iosurfaceSeed = curSeed;
+            _iosurfaceSyncedIn = YES;
+        }
+    }
+    return YES;
+}
+- (BOOL)canUseStagedReadback {
+    if (xcmStagedReadbackDisabled()) return NO;
+    if (!_iosurface || !_handle) return NO;
+    if (_iosurfaceIsYCbCrBacking || _iosurfaceIsLinearBufferBacked) return NO;
+    if (_textureType != MTLTextureType2D || _sampleCount != 1 || _width == 0 || _height == 0) return NO;
+    return xcmIsLinearDirectCopyFormat(_pixelFormat) ? YES : NO;
+}
+- (int)acquireReadbackBuffer:(XcmBuffer * __strong *)outBuf bytesPerRow:(size_t *)outBpr {
+    if (!outBuf || !outBpr || ![self canUseStagedReadback]) return -1;
+    XcmTexture *owner = xcmRootTexture(self) ?: self;
+    size_t bpp = (size_t)xcmPixelFormatBpp(_pixelFormat);
+    size_t minRow = (size_t)_width * bpp;
+    size_t planeCount = IOSurfaceGetPlaneCount(_iosurface);
+    size_t surfBpr = (planeCount > 0 && _iosurfacePlane < planeCount)
+        ? IOSurfaceGetBytesPerRowOfPlane(_iosurface, _iosurfacePlane)
+        : IOSurfaceGetBytesPerRow(_iosurface);
+    size_t stagedBpr = (surfBpr >= minRow && (surfBpr % bpp) == 0 && (surfBpr & 15u) == 0)
+        ? surfBpr
+        : ((minRow + 63u) & ~(size_t)63u);
+    size_t needed = stagedBpr * (size_t)_height;
+    if (needed == 0) return -1;
+
+    int chosen = -1;
+    XcmBuffer *existing = nil;
+    os_unfair_lock_lock(&owner->_readbackLock);
+    for (int i = 0; i < 2; i++) {
+        if (!owner->_readbackInUse[i] && owner->_readbackBufs[i] && owner->_readbackLen[i] >= needed) {
+            owner->_readbackInUse[i] = YES;
+            owner->_readbackBpr[i] = stagedBpr;
+            existing = owner->_readbackBufs[i];
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen < 0) {
+        for (int i = 0; i < 2; i++) {
+            if (!owner->_readbackInUse[i]) {
+                owner->_readbackInUse[i] = YES;
+                chosen = i;
+                break;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&owner->_readbackLock);
+    if (chosen < 0) return -1;
+
+    if (!existing) {
+        Xm2vBuffer *bh = xcmAllocSharedReadbackBuffer(needed);
+        if (!bh) {
+            os_unfair_lock_lock(&owner->_readbackLock);
+            owner->_readbackInUse[chosen] = NO;
+            os_unfair_lock_unlock(&owner->_readbackLock);
+            return -1;
+        }
+        existing = [[XcmBuffer alloc] initWithHandle:bh device:_device options:MTLResourceStorageModeShared];
+        if (!existing) {
+            xm2v_buffer_release(bh);
+            os_unfair_lock_lock(&owner->_readbackLock);
+            owner->_readbackInUse[chosen] = NO;
+            os_unfair_lock_unlock(&owner->_readbackLock);
+            return -1;
+        }
+        os_unfair_lock_lock(&owner->_readbackLock);
+        owner->_readbackBufs[chosen] = existing;
+        owner->_readbackLen[chosen] = needed;
+        owner->_readbackBpr[chosen] = stagedBpr;
+        os_unfair_lock_unlock(&owner->_readbackLock);
+    }
+    *outBuf = existing;
+    *outBpr = stagedBpr;
+    return chosen;
+}
+- (void)releaseReadbackSlot:(int)slotIdx {
+    if (slotIdx < 0 || slotIdx >= 2) return;
+    XcmTexture *owner = xcmRootTexture(self) ?: self;
+    os_unfair_lock_lock(&owner->_readbackLock);
+    owner->_readbackInUse[slotIdx] = NO;
+    os_unfair_lock_unlock(&owner->_readbackLock);
+}
+- (BOOL)syncToIOSurfaceFromStagedBuffer:(XcmBuffer *)buf bytesPerRow:(size_t)stagedBpr serial:(uint64_t)serial {
+    if (!buf || !buf->_handle || stagedBpr == 0) return NO;
+    void *src = xm2v_buffer_contents(buf->_handle);
+    if (!src) return NO;
+    size_t bpp = (size_t)xcmPixelFormatBpp(_pixelFormat);
+    size_t rowBytes = (size_t)_width * bpp;
+    if (stagedBpr < rowBytes || stagedBpr * (size_t)_height > (size_t)buf->_length) return NO;
+    XcmTexture *root = xcmRootTexture(self) ?: self;
+    BOOL ok = NO;
+    uint32_t newSeed = 0;
+    @synchronized(root) {
+        if (!_iosurface || !_handle) return NO;
+        if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+            void *base = nullptr;
+            size_t dstBpr = 0;
+            if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &dstBpr) &&
+                dstBpr >= rowBytes) {
+                std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
+                uint64_t &surfSerial = xcmIOSurfaceFlushedSerialSlot(_iosurface);
+                if (serial == 0 || (serial >= surfSerial && serial >= root->_lastFlushedSerial)) {
+                    xcmCopy2D(base, dstBpr, src, stagedBpr, rowBytes, (size_t)_height);
+                    if (serial > root->_lastFlushedSerial) root->_lastFlushedSerial = serial;
+                    if (serial > surfSerial) surfSerial = serial;
+                }
+                ok = YES;
+                if (xcmTraceOn()) {
+                    const uint8_t *p = (const uint8_t *)base;
+                    size_t nz = 0;
+                    for (size_t i = 0; i < dstBpr * _height; i++) if (p[i]) nz++;
+                    fprintf(stderr, "XCM syncToIOSurface[staged](%p surf=%p fmt=%lu %lux%lu bpr=%zu) ok=1 nz=%zu/%zu\n",
+                            (__bridge void *)self, _iosurface, (unsigned long)_pixelFormat,
+                            (unsigned long)_width, (unsigned long)_height, dstBpr, nz, dstBpr * _height);
+                }
+            }
+            IOSurfaceUnlock(_iosurface, 0, nullptr);
+            if (ok) {
+                newSeed = IOSurfaceGetSeed(_iosurface);
+                root->_iosurfaceSeed = newSeed;
+                root->_iosurfaceSyncedIn = YES;
+            }
+        }
+    }
+    if (ok && root != self) {
+        @synchronized(self) {
+            _iosurfaceSeed = newSeed;
+            _iosurfaceSyncedIn = YES;
+        }
+    }
+    return ok;
+}
+- (void)syncToIOSurfaceWithSerial:(uint64_t)serial {
+    XcmTexture *root = xcmRootTexture(self) ?: self;
+    BOOL okSync = NO;
+    uint32_t newSeed = 0;
+    @synchronized(root) {
         if (!_iosurface || !_handle) return;
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
             void *base = nullptr;
             size_t bpr = 0;
             if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
-                bool ok;
+                bool ok = true;
                 {
                     std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
-                    ok = xm2v_texture_get_bytes(_handle, base, bpr, 0, 0, 0, 0, _width, _height, 1, 0, 0);
+                    uint64_t &surfSerial = xcmIOSurfaceFlushedSerialSlot(_iosurface);
+                    if (serial == 0 || (serial >= surfSerial && serial >= root->_lastFlushedSerial)) {
+                        ok = xm2v_texture_get_bytes(_handle, base, bpr, 0, 0, 0, 0, _width, _height, 1, 0, 0);
+                        if (ok) {
+                            if (serial > root->_lastFlushedSerial) root->_lastFlushedSerial = serial;
+                            if (serial > surfSerial) surfSerial = serial;
+                        }
+                    }
                 }
                 if (!ok) {
                     static int sSyncFailLogs = 0;
@@ -718,10 +1258,21 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
                 }
             }
             IOSurfaceUnlock(_iosurface, 0, nullptr);
-            _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+            newSeed = IOSurfaceGetSeed(_iosurface);
+            root->_iosurfaceSeed = newSeed;
+            root->_iosurfaceSyncedIn = YES;
+            okSync = YES;
+        }
+    }
+    if (okSync && root != self) {
+        @synchronized(self) {
+            _iosurfaceSeed = newSeed;
             _iosurfaceSyncedIn = YES;
         }
     }
+}
+- (void)syncToIOSurface {
+    [self syncToIOSurfaceWithSerial:0];
 }
 // XnuDisplay shows a framebuffer it is swapped only once the frame's pixels are in the surface, and says so on the
 // surfaces it has been swapped ("XnuDisplayFence"): the frame that draws one need not be waited for. It is told through
@@ -763,6 +1314,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     if (it == gDisplayPending.end()) return;
     if (--it->second > 0) return;
     gDisplayPending.erase(it);
+    xcmFullInnerShareableSync();
     IOSurfaceSetValue(_iosurface, CFSTR("XnuDisplayPending"), kCFBooleanFalse);
 }
 - (id<MTLDevice>)device { return _device; }
@@ -831,14 +1383,21 @@ static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
         bool isSurfaceBase = (_iosurface && level == 0 && slice == 0);
         bool full2D = (region.origin.x == 0 && region.origin.y == 0 && region.origin.z == 0 &&
                        region.size.width == _width && region.size.height == _height && region.size.depth == 1);
+        XcmTexture *root = isSurfaceBase ? (xcmRootTexture(self) ?: self) : self;
         // Partial writes only need existing IOSurface contents if the texture has not yet been synced in.
         if (isSurfaceBase && !full2D) [self syncFromIOSurfaceIfNeeded];
+        if (isSurfaceBase) {
+            [root xcmWaitUntilCompleteForFallbackExcept:nil];
+            if (root != self) [self xcmWaitUntilCompleteForFallbackExcept:nil];
+            if (root->_buffer) [root->_buffer xcmWaitUntilCompleteForFallbackExcept:nil];
+        }
         xm2v_texture_replace_region(_handle,
             region.origin.x, region.origin.y, region.origin.z,
             region.size.width, region.size.height, region.size.depth,
             level, slice, pixelBytes, bytesPerRow, bytesPerImage);
         if (isSurfaceBase) {
             bool copiedDirect = false;
+            uint32_t newSeed = 0;
             if (pixelBytes && !_iosurfaceIsYCbCrBacking && xcmIsLinearDirectCopyFormat(_pixelFormat) &&
                 region.size.depth == 1 && region.origin.x + region.size.width <= _width &&
                 region.origin.y + region.size.height <= _height) {
@@ -846,7 +1405,7 @@ static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
                 size_t rowBytes = (size_t)region.size.width * bpp;
                 size_t srcStride = bytesPerRow ? (size_t)bytesPerRow : rowBytes;
                 if (srcStride >= rowBytes) {
-                    @synchronized(self) {
+                    @synchronized(root) {
                         if (_iosurface && IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
                             void *base = nullptr;
                             size_t dstStride = 0;
@@ -865,11 +1424,18 @@ static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
                             }
                             IOSurfaceUnlock(_iosurface, 0, nullptr);
                             if (copiedDirect) {
-                                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
-                                _iosurfaceSyncedIn = YES;
+                                newSeed = IOSurfaceGetSeed(_iosurface);
+                                root->_iosurfaceSeed = newSeed;
+                                root->_iosurfaceSyncedIn = YES;
                             }
                         }
                     }
+                }
+            }
+            if (copiedDirect && root != self) {
+                @synchronized(self) {
+                    _iosurfaceSeed = newSeed;
+                    _iosurfaceSyncedIn = YES;
                 }
             }
             if (!copiedDirect) [self syncToIOSurface];
@@ -928,6 +1494,13 @@ static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
         view->_iosurfacePlane = _iosurfacePlane;
         view->_iosurfaceSeed = _iosurfaceSeed;
         view->_iosurfaceSyncedIn = _iosurfaceSyncedIn;
+        view->_iosurfaceIsYCbCrBacking = _iosurfaceIsYCbCrBacking;
+        if (_iosurfaceIsLinearBufferBacked && xcmPixelFormatBpp(pixelFormat) == xcmPixelFormatBpp(_pixelFormat)) {
+            view->_iosurfaceIsLinearBufferBacked = YES;
+        }
+        view->_isGLDrawableSurface = _isGLDrawableSurface;
+        view->_glDrawableComposited = _glDrawableComposited;
+        view->_glDrawableCheckedNs = _glDrawableCheckedNs;
     }
     if (view && _buffer && levelRange.location == 0 && sliceRange.location == 0) {
         view->_buffer = _buffer;
@@ -1727,6 +2300,17 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 
 /* ======================== Forward declaration for CommandBuffer ======================== */
 
+@interface XcmStagedReadback : NSObject {
+@public
+    XcmTexture *_tex;
+    XcmBuffer *_buf;
+    int _slotIdx;
+    size_t _bpr;
+}
+@end
+@implementation XcmStagedReadback
+@end
+
 @interface XcmCommandBuffer : XcmObject {
 @public
     Xm2vCommandBuffer *_handle;
@@ -1735,21 +2319,28 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
     NSMutableArray<XcmTexture *> *_dirtyIOSurfaceTextures;
+    NSMutableArray<XcmTexture *> *_skippedGLDrawableTextures;
+    NSMutableArray<XcmStagedReadback *> *_stagedReadbacks;
     NSMutableArray *_retainedResources;
     NSMutableArray<XcmBuffer *> *_fallbackBuffers;
     NSMutableArray<XcmBuffer *> *_gpuWrittenBuffers;
     dispatch_group_t _handlersGroup;
     dispatch_queue_t _handlerQ;   // its queue's
+    dispatch_queue_t _flushQ;     // its queue's serial IOSurface flush queue
     dispatch_group_t _turnGroup;  // entered while its waiter is in that queue: its handlers have not had their turn
     BOOL _hasTurn;
     BOOL _schedFired;      // its scheduled handlers, which a waitUntilScheduled may run before that turn
     uint64_t _serial;      // its place among its queue's commits
+    uint64_t _flushSerial; // monotonic global commit serial for cross-queue IOSurface flush ordering
     pthread_t _schedThread;
     dispatch_group_t _schedGroup;
     pthread_t _handlersThread;
     BOOL _committed;
     BOOL _handlersFired;
     BOOL _iosurfaceFlushed;
+    std::atomic<bool> _iosurfaceFlushDone;
+    BOOL _hasDirtySync;
+    BOOL _syncCallerWillFlush;
     BOOL _retainedReleased;
     BOOL _displayOnly;   // every surface it draws is a framebuffer the display waits for by itself (-[XcmTexture displayFenced])
     NSUInteger _protectionOptions;
@@ -1762,6 +2353,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)retainResource:(id)obj;
 - (void)commitNow;
 - (void)waitForSurfaces;
+- (void)forceFlushAllSurfaces;
 - (void)_fireScheduledOnce;
 @end
 static thread_local const void *tXcmHandlerLine;   // the XcmQueue (its _handlerQ) whose handler this thread is running, if any
@@ -2343,7 +2935,7 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dstOff size:(NSUInteger)size {
     if (!_handle || !src || !dst || ![(id)src isKindOfClass:[XcmBuffer class]] || ![(id)dst isKindOfClass:[XcmBuffer class]]) return;
     [_cmdBuf retainResource:src]; [_cmdBuf retainResource:dst];
-    ((XcmBuffer *)dst)->_gpuWritten = YES;
+    [_cmdBuf markGPUWrittenBuffer:(XcmBuffer *)dst];
     xm2v_blit_encoder_copy_buffer_to_buffer(_handle, ((XcmBuffer *)src)->_handle, srcOff, ((XcmBuffer *)dst)->_handle, dstOff, size);
 }
 // The two copies between a buffer and a texture, with Metal's options (one aspect of a depth/stencil texture, PVRTC rows)
@@ -2375,7 +2967,7 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
                 options:(MTLBlitOption)options {
     if (!_handle || !src || !dst || ![(id)src isKindOfClass:[XcmTexture class]] || ![(id)dst isKindOfClass:[XcmBuffer class]]) return;
     [_cmdBuf retainResource:src]; [_cmdBuf retainResource:dst];
-    ((XcmBuffer *)dst)->_gpuWritten = YES;
+    [_cmdBuf markGPUWrittenBuffer:(XcmBuffer *)dst];
     [(XcmTexture *)src syncFromIOSurfaceIfNeeded];
     xm2v_blit_encoder_copy_texture_to_buffer(_handle, ((XcmTexture *)src)->_handle, slice, level,
         origin.x, origin.y, origin.z, sz.width, sz.height, sz.depth, ((XcmBuffer *)dst)->_handle, dstOff, bpr, bpi, (uint64_t)options);
@@ -2423,7 +3015,7 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (!_handle || !buffer || ![(id)buffer isKindOfClass:[XcmBuffer class]]) return;
     [_cmdBuf retainResource:buffer];
-    ((XcmBuffer *)buffer)->_gpuWritten = YES;
+    [_cmdBuf markGPUWrittenBuffer:(XcmBuffer *)buffer];
     xm2v_blit_encoder_fill_buffer(_handle, ((XcmBuffer *)buffer)->_handle, range.location, range.length, value);
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
@@ -2474,7 +3066,7 @@ static XcmCommandBuffer *gDisplayFrameLast, *gDisplayFramePrevious;
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return YES;
     XcmCommandBuffer *cb = (XcmCommandBuffer *)cmdBuf;
-    @synchronized(cb) { return cb->_iosurfaceFlushed; }
+    return cb->_iosurfaceFlushDone.load(std::memory_order_acquire) ? YES : NO;
 }
 
 @implementation XcmCommandBuffer
@@ -2491,10 +3083,23 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         _turnGroup = dispatch_group_create();
         _schedGroup = dispatch_group_create();
         _lineGroup = dispatch_group_create();
+        _iosurfaceFlushDone.store(false, std::memory_order_relaxed);
     }
     return self;
 }
-- (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
+- (void)_releaseStagedReadbacksLocked {
+    for (XcmStagedReadback *rb in _stagedReadbacks) {
+        if (rb->_slotIdx >= 0 && rb->_tex) {
+            [rb->_tex releaseReadbackSlot:rb->_slotIdx];
+            rb->_slotIdx = -1;
+        }
+    }
+    [_stagedReadbacks removeAllObjects];
+}
+- (void)dealloc {
+    [self _releaseStagedReadbacksLocked];
+    if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; }
+}
 - (void)retainResource:(id)obj {
     if (!obj) return;
     if ([obj isKindOfClass:[XcmObject class]])
@@ -2504,7 +3109,12 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         XcmBuffer *b = (XcmBuffer *)obj;
         if (!b->_fallbackAliased && !b->_fallbackReadOnly && b->_fallbackPtr && b->_fallbackLen) fb = b;
     } else if ([obj isKindOfClass:[XcmTexture class]]) {
-        XcmBuffer *b = ((XcmTexture *)obj)->_buffer;
+        XcmTexture *xt = (XcmTexture *)obj;
+        XcmTexture *root = xcmRootTexture(xt);
+        if (root && root != xt) [root xcmNoteCommandBuffer:self];
+        if (xt->_buffer) [xt->_buffer xcmNoteCommandBuffer:self];
+        if (root && root->_buffer && root->_buffer != xt->_buffer) [root->_buffer xcmNoteCommandBuffer:self];
+        XcmBuffer *b = xt->_buffer ?: (root ? root->_buffer : nil);
         if (b && !b->_fallbackAliased && !b->_fallbackReadOnly && b->_fallbackPtr && b->_fallbackLen) fb = b;
     }
     @synchronized(self) {
@@ -2512,7 +3122,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             [_retainedResources addObject:obj];
             if (fb) {
                 if (!_fallbackBuffers) _fallbackBuffers = [NSMutableArray array];
-                [_fallbackBuffers addObject:fb];
+                if (![_fallbackBuffers containsObject:fb]) [_fallbackBuffers addObject:fb];
             }
         }
     }
@@ -2533,7 +3143,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     @synchronized(self) {
         if (!_retainedReleased) {
             if (!_gpuWrittenBuffers) _gpuWrittenBuffers = [NSMutableArray array];
-            [_gpuWrittenBuffers addObject:buf];
+            if (![_gpuWrittenBuffers containsObject:buf]) [_gpuWrittenBuffers addObject:buf];
         }
     }
 }
@@ -2582,14 +3192,49 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
 }
 - (void)_flushIOSurfacesOnce {
+    if (_iosurfaceFlushDone.load(std::memory_order_acquire)) return;
     @synchronized(self) {
         if (_iosurfaceFlushed) return;
         _iosurfaceFlushed = YES;
+        bool cbFailed = (_handle && (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) == MTLCommandBufferStatusError);
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
-            [tex syncToIOSurface];
+            XcmStagedReadback *matched = nil;
+            for (XcmStagedReadback *rb in _stagedReadbacks) {
+                if (rb->_tex == tex && rb->_slotIdx >= 0) {
+                    matched = rb;
+                    break;
+                }
+            }
+            if (matched) {
+                BOOL copied = NO;
+                if (!cbFailed) {
+                    copied = [tex syncToIOSurfaceFromStagedBuffer:matched->_buf
+                                                      bytesPerRow:matched->_bpr
+                                                           serial:_flushSerial];
+                }
+                [tex releaseReadbackSlot:matched->_slotIdx];
+                matched->_slotIdx = -1;
+                if (!copied && !cbFailed) [tex syncToIOSurfaceWithSerial:_flushSerial];
+            } else if (!cbFailed) {
+                [tex syncToIOSurfaceWithSerial:_flushSerial];
+            }
             if (_displayOnly) [tex displayWriteDone];
         }
+        [self _releaseStagedReadbacksLocked];
         [_dirtyIOSurfaceTextures removeAllObjects];
+        _iosurfaceFlushDone.store(true, std::memory_order_release);
+    }
+}
+- (void)_flushSkippedGLDrawablesOnce {
+    @synchronized(self) {
+        if (!_skippedGLDrawableTextures.count) return;
+        bool cbFailed = (_handle && (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) == MTLCommandBufferStatusError);
+        if (!cbFailed) {
+            for (XcmTexture *tex in _skippedGLDrawableTextures) {
+                [tex syncToIOSurface];
+            }
+        }
+        [_skippedGLDrawableTextures removeAllObjects];
     }
 }
 // The scheduled handlers alone, for the queue's line of them (xcmRunScheduledThrough:). Once: a thread that asks while
@@ -2688,12 +3333,30 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
     NSArray<XcmBuffer *> *fbSnapshot = nil;
     NSArray<XcmBuffer *> *gpuWrittenSnapshot = nil;
+    NSArray<XcmTexture *> *dirtySnapshot = nil;
     @synchronized(self) {
         if (_committed) return;
         _committed = YES;
         nSched = _scheduledHandlers.count;
         nComp = _completedHandlers.count;
+        if (_dirtyIOSurfaceTextures.count) {
+            NSMutableArray<XcmTexture *> *keepDirty = nil;
+            for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
+                if ([tex shouldSkipUncompositedGLDrawableFlush]) {
+                    if (!_skippedGLDrawableTextures) _skippedGLDrawableTextures = [NSMutableArray array];
+                    [_skippedGLDrawableTextures addObject:tex];
+                } else {
+                    if (!keepDirty) keepDirty = [NSMutableArray arrayWithCapacity:_dirtyIOSurfaceTextures.count];
+                    [keepDirty addObject:tex];
+                }
+            }
+            if (_skippedGLDrawableTextures.count) {
+                [_dirtyIOSurfaceTextures removeAllObjects];
+                if (keepDirty.count) [_dirtyIOSurfaceTextures addObjectsFromArray:keepDirty];
+            }
+        }
         nDirty = _dirtyIOSurfaceTextures.count;
+        if (nDirty) dirtySnapshot = [_dirtyIOSurfaceTextures copy];
         _displayOnly = nDirty > 0;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             if (![tex displayFenced]) { _displayOnly = NO; break; }
@@ -2701,6 +3364,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         if (_displayOnly) {
             for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex displayWritePending];
         }
+        _hasDirtySync = (nDirty > 0 && !_displayOnly);
         nRet = _retainedResources.count;
         if (_fallbackBuffers.count) fbSnapshot = [_fallbackBuffers copy];
         if (_gpuWrittenBuffers.count) gpuWrittenSnapshot = [_gpuWrittenBuffers copy];
@@ -2709,12 +3373,64 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
     for (XcmBuffer *b in fbSnapshot) {
         if ([b needsFallbackHostSync]) {
-            [b xcmWaitUntilCompleteForFallbackExcept:self];
-            [b syncFromFallbackHostMemory];
+            [b syncFromFallbackHostMemoryExcept:self];
         }
     }
     for (XcmBuffer *b in gpuWrittenSnapshot) {
-        b->_gpuWritten = YES;
+        [b snapshotFallbackBaseline];
+    }
+    // Fuse IOSurface readback blits directly into the end of this command buffer before commit so
+    // syncToIOSurface avoids Staging::new + a 2nd vkQueueSubmit + a 2nd vkWaitForFences roundtrip.
+    if (_handle && dirtySnapshot.count) {
+        Xm2vBlitEncoder *rbEnc = nullptr;
+        NSMutableArray<XcmStagedReadback *> *staged = nil;
+        for (XcmTexture *tex in dirtySnapshot) {
+            if (![tex canUseStagedReadback]) continue;
+            XcmBuffer *buf = nil;
+            size_t stagedBpr = 0;
+            int slot = [tex acquireReadbackBuffer:&buf bytesPerRow:&stagedBpr];
+            if (slot < 0 || !buf || !buf->_handle) continue;
+            if (!rbEnc) {
+                rbEnc = xm2v_blit_encoder_new(_handle);
+                if (!rbEnc) {
+                    [tex releaseReadbackSlot:slot];
+                    break;
+                }
+            }
+            bool encoded = xm2v_blit_encoder_copy_texture_to_buffer(
+                rbEnc, tex->_handle, 0, 0, 0, 0, 0,
+                tex->_width, tex->_height, 1,
+                buf->_handle, 0, stagedBpr, 0, 0);
+            if (encoded) {
+                XcmStagedReadback *rb = [[XcmStagedReadback alloc] init];
+                rb->_tex = tex;
+                rb->_buf = buf;
+                rb->_slotIdx = slot;
+                rb->_bpr = stagedBpr;
+                if (!staged) staged = [NSMutableArray arrayWithCapacity:dirtySnapshot.count];
+                [staged addObject:rb];
+                [self retainResource:buf];
+            } else {
+                [tex releaseReadbackSlot:slot];
+            }
+        }
+        if (rbEnc) {
+            bool endOk = xm2v_blit_encoder_end(rbEnc);
+            if (!endOk && staged.count) {
+                for (XcmStagedReadback *rb in staged) {
+                    if (rb->_slotIdx >= 0 && rb->_tex) {
+                        [rb->_tex releaseReadbackSlot:rb->_slotIdx];
+                        rb->_slotIdx = -1;
+                    }
+                }
+                [staged removeAllObjects];
+            }
+        }
+        if (staged.count) {
+            @synchronized(self) {
+                _stagedReadbacks = staged;
+            }
+        }
     }
     if (xcmTraceOn()) fprintf(stderr, "XCM commit cb=%p sched=%lu comp=%lu dirty=%lu ret=%lu\n",
                               (__bridge void *)self, (unsigned long)nSched,
@@ -2726,18 +3442,28 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         if (!ok) fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, xm2v_last_error());
         refused = !ok;
     }
+    if (refused) {
+        @synchronized(self) {
+            [self _releaseStagedReadbacksLocked];
+        }
+    }
     if (_displayOnly) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
         gDisplayFramePrevious = gDisplayFrameLast;
         gDisplayFrameLast = self;
     }
+    BOOL syncCaller = NO;
+    @synchronized(self) {
+        syncCaller = _syncCallerWillFlush && _hasDirtySync;
+    }
     if (needsWait) {
         static dispatch_queue_t waitQ;
         static dispatch_once_t once;
         dispatch_once(&once, ^{ waitQ = dispatch_queue_create("xcm.cb.wait", DISPATCH_QUEUE_CONCURRENT); });
-        // What it drew goes back into its IOSurfaces as soon as it is done, on a thread of its own: the waiter below
-        // comes after the handlers of the command buffers before it, and those may take their time.
-        if (nDirty && !refused) dispatch_async(waitQ, ^{
+        // What it drew goes back into its IOSurfaces in queue submission order on the queue's serial _flushQ:
+        // independent of user completion handlers on _handlerQ, while preventing older frames from overwriting
+        // newer IOSurface pixels out of order.
+        if (nDirty && !refused && !syncCaller) dispatch_async(_flushQ ?: waitQ, ^{
             if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
             [self _flushIOSurfacesOnce];
         });
@@ -2769,18 +3495,19 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
 }
 - (BOOL)commitAndWaitUntilSubmitted {
-    BOOL hadDirty = NO;
     @synchronized(self) {
-        hadDirty = (_dirtyIOSurfaceTextures.count > 0);
+        _syncCallerWillFlush = YES;
     }
     [self commit];
-    // OpenGL flushes to a drawable IOSurface and immediately calls SLSFlushSurface so WindowServer
-    // composites the new frame; ensure non-display dirty IOSurface pixels land before returning
-    // without blocking on _turnGroup / _handlerQ completion handlers.
+    // OpenGL flushes to a composited drawable IOSurface and immediately calls SLSFlushSurface so
+    // WindowServer composites the new frame; wait only when a non-display, non-skipped dirty
+    // IOSurface actually needs pixels landed in CPU memory before returning.
     BOOL needSync = NO;
-    if (hadDirty) {
-        @synchronized(self) {
-            needSync = (_committed && !_displayOnly);
+    @synchronized(self) {
+        if (!_committed) {
+            _syncCallerWillFlush = NO;
+        } else {
+            needSync = _hasDirtySync;
         }
     }
     if (needSync) {
@@ -2824,6 +3551,10 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
     [self _flushIOSurfacesOnce];
 }
+- (void)forceFlushAllSurfaces {
+    [self waitForSurfaces];
+    [self _flushSkippedGLDrawablesOnce];
+}
 - (void)waitUntilCompleted {
     [self waitForSurfaces];
     // Metal's wait returns once the completed handlers ran, and they have their turn on the queue's dispatch queue
@@ -2862,7 +3593,8 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         if (ca && ca.texture && [ca.texture isKindOfClass:[XcmTexture class]]) {
             XcmTexture *xt = (XcmTexture *)ca.texture;
             [self retainResource:xt];
-            if (ca.loadAction == MTLLoadActionLoad) [xt syncFromIOSurfaceIfNeeded];
+            if (ca.loadAction == MTLLoadActionLoad || (xt->_iosurface && ca.loadAction != MTLLoadActionClear))
+                [xt syncFromIOSurfaceIfNeeded];
             if (xt->_iosurface && ca.storeAction != MTLStoreActionDontCare)
                 [self markDirtyIOSurfaceTexture:xt];
             rd.color_attachments[i].texture = xt->_handle;
@@ -3097,12 +3829,29 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
     if (done.count) [self _xcmPruneCompleted:done];
 }
+- (BOOL)xcmHasPendingOrActiveCB {
+    NSArray<XcmCommandBuffer *> *snap = [self _xcmSnapshotCmdBufs];
+    if (!snap.count) return NO;
+    NSMutableSet<XcmCommandBuffer *> *done = nil;
+    BOOL active = NO;
+    for (XcmCommandBuffer *cb in snap) {
+        MTLCommandBufferStatus st = [cb status];
+        if (st < MTLCommandBufferStatusCompleted) {
+            active = YES;
+            break;
+        }
+        if (!done) done = [NSMutableSet setWithCapacity:snap.count];
+        [done addObject:cb];
+    }
+    if (done.count) [self _xcmPruneCompleted:done];
+    return active;
+}
 - (void)xcmWaitUntilCompleteForFallbackExcept:(XcmCommandBuffer *)skipCb {
     NSArray<XcmCommandBuffer *> *snap = [self _xcmSnapshotCmdBufs];
     if (!snap.count) return;
     for (XcmCommandBuffer *cb in snap) {
         if (cb == skipCb || !cb->_handle) continue;
-        uint32_t st = xm2v_command_buffer_status(cb->_handle);
+        MTLCommandBufferStatus st = [cb status];
         if (st >= MTLCommandBufferStatusCommitted && st < MTLCommandBufferStatusCompleted) {
             [cb waitForSurfaces];
         }
@@ -3119,6 +3868,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     dispatch_queue_t _submissionQueue;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _handlerQ;   // serial: the waiters of its command buffers, in commit order
+    dispatch_queue_t _flushQ;     // serial: wait + flush IOSurfaces of its command buffers, in commit order
     NSMutableArray<XcmCommandBuffer *> *_schedLine;   // those whose scheduled handlers have not run, in that order
     uint64_t _commits;
     NSMutableArray<XcmCommandBuffer *> *_line;
@@ -3131,6 +3881,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if ((self = [super init])) {
         _handle = h; _device = dev; _gpuPriority = 1; _bgGpuPriority = 2;
         _handlerQ = dispatch_queue_create("xcm.cb.handlers", DISPATCH_QUEUE_SERIAL);
+        _flushQ = dispatch_queue_create("xcm.cb.flush", DISPATCH_QUEUE_SERIAL);
         _schedLine = [NSMutableArray array];
         _line = [NSMutableArray array];
     }
@@ -3147,6 +3898,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
 }
 - (void)xcmCommit:(XcmCommandBuffer *)cb {
+    static std::atomic<uint64_t> gNextFlushSerial{1};
     @synchronized(self) {
         if (cb->_wantsCommit) return;
         cb->_wantsCommit = YES;
@@ -3156,7 +3908,10 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             XcmCommandBuffer *head = _line[0];
             [_line removeObjectAtIndex:0];
             head->_inLine = NO;
-            @synchronized(head) { head->_serial = ++_commits; }
+            @synchronized(head) {
+                head->_serial = ++_commits;
+                head->_flushSerial = gNextFlushSerial.fetch_add(1, std::memory_order_relaxed);
+            }
             [head commitNow];
             dispatch_group_leave(head->_lineGroup);
         }
@@ -3197,7 +3952,10 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (!_handle) return nil;
     Xm2vCommandBuffer *cb = xm2v_command_buffer_new(_handle);
     XcmCommandBuffer *out = cb ? [[XcmCommandBuffer alloc] initWithHandle:cb device:_device queue:self] : nil;
-    if (out) out->_handlerQ = _handlerQ;
+    if (out) {
+        out->_handlerQ = _handlerQ;
+        out->_flushQ = _flushQ;
+    }
     return (id<MTLCommandBuffer>)out;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
@@ -3212,6 +3970,11 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 static Xm2vDevice *gXm2vDevice = nullptr;
 static uint64_t gRegistryID = 0x584e554350550001ULL;
 static id gSingletonDevice = nil;
+
+static Xm2vBuffer *xcmAllocSharedReadbackBuffer(size_t len) {
+    if (!gXm2vDevice || len == 0) return nullptr;
+    return xm2v_buffer_new(gXm2vDevice, len, MTLResourceStorageModeShared, nullptr);
+}
 
 static NSString *xcmDev_name(id, SEL) {
     char buf[256] = {};
@@ -3364,6 +4127,13 @@ static NSDictionary *xcmDev_noCopyStats(id, SEL) {
     };
 }
 static BOOL xcmTryRemapAlias(void *pointer, NSUInteger length, void *gpuPtr, kern_return_t *outKr, vm_prot_t *outProt) {
+    // Under vm16k=1, XnuDrm::doMap uses linux64_drm_map_4k (VM_PROT_NONE vm_map entry + 4 KB pmap PTEs);
+    // calling mach_vm_remap(..., VM_FLAGS_OVERWRITE) over it would replace caller memory with ---/--- VM_PROT_NONE.
+    if (!gpuPtr || !xcmRangeIsFullyWritable(gpuPtr, length)) {
+        if (outKr) *outKr = KERN_PROTECTION_FAILURE;
+        if (outProt) *outProt = 0;
+        return NO;
+    }
     mach_vm_address_t target = (mach_vm_address_t)pointer;
     vm_prot_t curProt = 0, maxProt = 0;
     kern_return_t kr = mach_vm_remap(
@@ -3386,6 +4156,7 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
     // Match real macOS Metal: NULL pointer or 0 length returns nil without invoking deallocator.
     if (!gXm2vDevice || !pointer || length == 0) return nil;
     static int sForceNoCopyFallback = -1;
+    static std::atomic<int> sGpuPtrRemappable{-1}; // -1 unknown, 0 subpage DRM (no mach_vm_remap), 1 remappable
     if (sForceNoCopyFallback < 0) {
         const char *e = getenv("XNU_CPU_METAL_FORCE_NOCOPY_FALLBACK");
         sForceNoCopyFallback = (e && e[0] && e[0] != '0') ? 1 : 0;
@@ -3402,7 +4173,7 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
     // With deallocator == nil, callers such as CoreAnimation can unmap `pointer`
     // while in-flight command buffers are still executing in lavapipe (causing
     // EXC_BAD_ACCESS in util_copy_box).
-    if (!sForceNoCopyFallback && deallocator && callerAligned) {
+    if (!sForceNoCopyFallback && sGpuPtrRemappable.load(std::memory_order_relaxed) != 0 && deallocator && callerAligned) {
         writable = xcmRangeIsFullyWritable(pointer, length) ? 1 : 0;
         if (writable) {
             triedAlias = true;
@@ -3413,6 +4184,7 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
                     kern_return_t kr = KERN_SUCCESS;
                     vm_prot_t curProt = 0;
                     if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
+                        sGpuPtrRemappable.store(1, std::memory_order_relaxed);
                         XcmBuffer *buf = [[XcmBuffer alloc] initWithHandle:ab device:self options:opts];
                         if (buf) {
                             buf->_fallbackPtr = pointer;
@@ -3429,6 +4201,12 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
                             xcmMaybeLogNoCopyStats();
                             return buf;
                         }
+                    } else if (kr == KERN_PROTECTION_FAILURE) {
+                        // Subpage linux64_drm_map_4k backing: release the extra placement buffer cleanly
+                        // so xm2v_buffer_new_no_copy_dealloc (CopiedBuffers) can preserve caller `pointer`.
+                        sGpuPtrRemappable.store(0, std::memory_order_relaxed);
+                        xm2v_buffer_release(ab);
+                        ab = nullptr;
                     } else {
                         uint64_t n = gNoCopyFallbackRemapErr.fetch_add(1, std::memory_order_relaxed) + 1;
                         if (n <= 10 || (n % 256) == 0) {
@@ -3498,10 +4276,11 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
                         "XnuCpuMetal: NoCopy alias skipped (read-only mapping, count=%llu ptr=%p len=%lu)",
                         (unsigned long long)n, pointer, (unsigned long)length);
         }
-    } else if (!triedAlias) {
+    } else if (!triedAlias && sGpuPtrRemappable.load(std::memory_order_relaxed) != 0) {
         kern_return_t kr = KERN_SUCCESS;
         vm_prot_t curProt = 0;
         if (xcmTryRemapAlias(pointer, length, gpuPtr, &kr, &curProt)) {
+            sGpuPtrRemappable.store(1, std::memory_order_relaxed);
             buf->_fallbackAliased = YES;
             xcmAtomicMax(gNoCopyMaxAliasedLen, (uint64_t)length);
             uint64_t n = gNoCopyAliased.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3512,6 +4291,9 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
             }
             xcmMaybeLogNoCopyStats();
         } else {
+            if (kr == KERN_PROTECTION_FAILURE) {
+                sGpuPtrRemappable.store(0, std::memory_order_relaxed);
+            }
             uint64_t n = gNoCopyFallbackRemapErr.fetch_add(1, std::memory_order_relaxed) + 1;
             if (n <= 10 || (n % 256) == 0) {
                 os_log_info(OS_LOG_DEFAULT,
@@ -3561,9 +4343,250 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     }
     return t ? [[XcmTexture alloc] initWithHandle:t device:self descriptor:desc] : nil;
 }
+struct XcmIOSurfTexKey {
+    uint32_t sid;
+    uint32_t plane;
+    uint64_t pixelFormat;
+    uint64_t width;
+    uint64_t height;
+    uint64_t textureType;
+    bool operator==(const XcmIOSurfTexKey &o) const {
+        return sid == o.sid && plane == o.plane && pixelFormat == o.pixelFormat &&
+               width == o.width && height == o.height && textureType == o.textureType;
+    }
+};
+
+struct XcmIOSurfTexKeyHash {
+    size_t operator()(const XcmIOSurfTexKey &k) const {
+        uint64_t h = ((uint64_t)k.sid << 32) ^ (uint64_t)k.plane;
+        h ^= k.pixelFormat * 0x9e3779b97f4a7c15ULL;
+        h ^= (k.width << 16) ^ k.height ^ (k.textureType << 48);
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        return (size_t)(h ^ (h >> 33));
+    }
+};
+
+struct XcmIOSurfTexEntry {
+    XcmIOSurfTexKey key;
+    XcmTexture *slots[2];
+    size_t slotBytes[2];
+    uint8_t lastSlot;
+};
+
+static std::mutex gIOSurfTexCacheLock;
+static std::list<XcmIOSurfTexEntry> gIOSurfTexLru;
+static std::unordered_map<XcmIOSurfTexKey, std::list<XcmIOSurfTexEntry>::iterator, XcmIOSurfTexKeyHash> gIOSurfTexMap;
+static size_t gIOSurfTexBytes = 0;
+static constexpr size_t kXcmIOSurfCacheMaxEntries = 48;
+static constexpr size_t kXcmIOSurfCacheMaxBytes = 384ULL * 1024ULL * 1024ULL;
+
+static bool xcmIOSurfTexCacheEligible(MTLTextureDescriptor *desc, IOSurfaceRef surface) {
+    if (xcmIOSurfCacheDisabled() || !surface || !desc) return false;
+    if (IOSurfaceGetID(surface) == 0) return false;
+    if (desc.textureType != MTLTextureType2D) return false;
+    if (desc.mipmapLevelCount > 1 || desc.sampleCount > 1 || desc.arrayLength > 1 || desc.depth > 1) return false;
+    if (desc.width == 0 || desc.height == 0) return false;
+    if (xm2v_pixel_format_is_ycbcr((uint64_t)desc.pixelFormat)) return false;
+    return true;
+}
+
+static bool xcmUsageSuperset(MTLTextureUsage have, MTLTextureUsage want) {
+    if (want == MTLTextureUsageUnknown) {
+        return have == MTLTextureUsageUnknown ||
+               ((have & (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) ==
+                (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
+    }
+    if (have == MTLTextureUsageUnknown) return true;
+    return (have & want) == want;
+}
+
+static bool xcmIOSurfTexBusy(XcmTexture *tex) {
+    if (!tex) return false;
+    if ([tex xcmHasPendingOrActiveCB]) return true;
+    if (tex->_buffer && [tex->_buffer xcmHasPendingOrActiveCB]) return true;
+    return false;
+}
+
+static XcmTexture *xcmIOSurfTexCacheLookup(IOSurfaceRef surface, MTLTextureDescriptor *desc, NSUInteger plane) {
+    if (!xcmIOSurfTexCacheEligible(desc, surface)) return nil;
+    XcmIOSurfTexKey key = {
+        IOSurfaceGetID(surface), (uint32_t)plane, (uint64_t)desc.pixelFormat,
+        (uint64_t)desc.width, (uint64_t)desc.height, (uint64_t)desc.textureType
+    };
+    uint32_t curSeed = IOSurfaceGetSeed(surface);
+    size_t surfW = IOSurfaceGetWidth(surface);
+    size_t surfH = IOSurfaceGetHeight(surface);
+    OSType surfFmt = IOSurfaceGetPixelFormat(surface);
+    XcmTexture *hit = nil;
+    std::vector<XcmTexture *> evicted;
+    {
+        std::lock_guard<std::mutex> lk(gIOSurfTexCacheLock);
+        auto it = gIOSurfTexMap.find(key);
+        if (it != gIOSurfTexMap.end()) {
+            auto lit = it->second;
+            int order[2] = { (int)(lit->lastSlot & 1u), (int)((lit->lastSlot ^ 1u) & 1u) };
+            bool sameSurf[2] = { false, false };
+            bool usable[2] = { false, false };
+            for (int k = 0; k < 2; k++) {
+                int s = order[k];
+                XcmTexture *cand = lit->slots[s];
+                if (!cand) continue;
+                sameSurf[s] = cand->_iosurface &&
+                    IOSurfaceGetWidth(cand->_iosurface) == surfW &&
+                    IOSurfaceGetHeight(cand->_iosurface) == surfH &&
+                    IOSurfaceGetPixelFormat(cand->_iosurface) == surfFmt;
+                if (!sameSurf[s]) {
+                    evicted.push_back(cand);
+                    lit->slots[s] = nil;
+                    gIOSurfTexBytes -= lit->slotBytes[s];
+                    lit->slotBytes[s] = 0;
+                    continue;
+                }
+                usable[s] = xcmUsageSuperset(cand->_usage, desc.usage);
+            }
+            if (!lit->slots[0] && !lit->slots[1]) {
+                gIOSurfTexLru.erase(lit);
+                gIOSurfTexMap.erase(it);
+            } else {
+                // First prefer a slot already holding the current IOSurface seed (safe to sample concurrently).
+                int chosen = -1;
+                for (int k = 0; k < 2; k++) {
+                    int s = order[k];
+                    XcmTexture *cand = lit->slots[s];
+                    if (cand && usable[s]) {
+                        bool seedMatch = false;
+                        @synchronized(cand) {
+                            seedMatch = (cand->_iosurfaceSyncedIn && cand->_iosurfaceSeed == curSeed);
+                        }
+                        if (seedMatch) {
+                            chosen = s;
+                            break;
+                        }
+                    }
+                }
+                // Next prefer an idle slot whose VkImage/buffer is not mid-flight on Orin's GPU.
+                if (chosen < 0) {
+                    for (int k = 0; k < 2; k++) {
+                        int s = order[k];
+                        XcmTexture *cand = lit->slots[s];
+                        if (cand && usable[s] && !xcmIOSurfTexBusy(cand)) {
+                            chosen = s;
+                            break;
+                        }
+                    }
+                }
+                if (chosen >= 0) {
+                    hit = lit->slots[chosen];
+                    lit->lastSlot = (uint8_t)chosen;
+                    gIOSurfTexLru.splice(gIOSurfTexLru.begin(), gIOSurfTexLru, lit);
+                }
+            }
+        }
+    }
+    evicted.clear();
+    return hit;
+}
+
+static void xcmIOSurfTexCacheStore(IOSurfaceRef surface, MTLTextureDescriptor *desc, NSUInteger plane, XcmTexture *tex) {
+    if (!tex || !xcmIOSurfTexCacheEligible(desc, surface)) return;
+    XcmIOSurfTexKey key = {
+        IOSurfaceGetID(surface), (uint32_t)plane, (uint64_t)desc.pixelFormat,
+        (uint64_t)desc.width, (uint64_t)desc.height, (uint64_t)desc.textureType
+    };
+    size_t bytes = (size_t)desc.width * (size_t)desc.height * (size_t)xcmPixelFormatBpp(desc.pixelFormat);
+    std::vector<XcmTexture *> evicted;
+    {
+        std::lock_guard<std::mutex> lk(gIOSurfTexCacheLock);
+        auto it = gIOSurfTexMap.find(key);
+        if (it != gIOSurfTexMap.end()) {
+            auto lit = it->second;
+            int dstSlot = -1;
+            if (!lit->slots[0]) dstSlot = 0;
+            else if (!lit->slots[1]) dstSlot = 1;
+            else {
+                int alt = (int)((lit->lastSlot ^ 1u) & 1u);
+                int cur = (int)(lit->lastSlot & 1u);
+                if (!xcmIOSurfTexBusy(lit->slots[alt])) dstSlot = alt;
+                else if (!xcmIOSurfTexBusy(lit->slots[cur])) dstSlot = cur;
+                else dstSlot = alt;
+                evicted.push_back(lit->slots[dstSlot]);
+                gIOSurfTexBytes -= lit->slotBytes[dstSlot];
+            }
+            lit->slots[dstSlot] = tex;
+            lit->slotBytes[dstSlot] = bytes;
+            lit->lastSlot = (uint8_t)dstSlot;
+            gIOSurfTexBytes += bytes;
+            gIOSurfTexLru.splice(gIOSurfTexLru.begin(), gIOSurfTexLru, lit);
+        } else {
+            XcmIOSurfTexEntry entry = { key, { tex, nil }, { bytes, 0 }, 0 };
+            gIOSurfTexLru.push_front(entry);
+            gIOSurfTexMap[key] = gIOSurfTexLru.begin();
+            gIOSurfTexBytes += bytes;
+        }
+        while ((gIOSurfTexLru.size() > kXcmIOSurfCacheMaxEntries || gIOSurfTexBytes > kXcmIOSurfCacheMaxBytes) &&
+               gIOSurfTexLru.size() > 1) {
+            auto back = std::prev(gIOSurfTexLru.end());
+            for (int s = 0; s < 2; s++) {
+                if (back->slots[s]) {
+                    evicted.push_back(back->slots[s]);
+                    gIOSurfTexBytes -= back->slotBytes[s];
+                }
+            }
+            gIOSurfTexMap.erase(back->key);
+            gIOSurfTexLru.erase(back);
+        }
+    }
+    // Evicted textures release outside gIOSurfTexCacheLock.
+    evicted.clear();
+}
+
+static bool xcmIsLinearBackedIOSurfaceCandidate(MTLTextureDescriptor *desc, IOSurfaceRef surface, bool *outIsPlanarVideo) {
+    if (outIsPlanarVideo) *outIsPlanarVideo = false;
+    if (xcmLinearIOSurfDisabled() || !surface || !desc) return false;
+    if (desc.textureType != MTLTextureType2D) return false;
+    if (desc.mipmapLevelCount > 1 || desc.sampleCount > 1 || desc.arrayLength > 1 || desc.depth > 1) return false;
+    if (desc.width == 0 || desc.height == 0) return false;
+    bool isPlaneFmt = false;
+    switch (desc.pixelFormat) {
+        case MTLPixelFormatR8Unorm:
+        case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatR16Unorm:
+        case MTLPixelFormatRG16Unorm:
+            isPlaneFmt = true;
+            break;
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+            break;
+        default:
+            return false;
+    }
+    if (desc.usage != MTLTextureUsageUnknown &&
+        (desc.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) == 0) {
+        return true;
+    }
+    if (isPlaneFmt && IOSurfaceGetPlaneCount(surface) > 1) {
+        uint32_t pf = IOSurfaceGetPixelFormat(surface);
+        if (pf == '420v' || pf == '420f' || pf == 'x420' || pf == 'xf20') {
+            if (outIsPlanarVideo) *outIsPlanarVideo = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
     if (xcmTraceOn()) fprintf(stderr, "XCM enter newTextureIOSurface desc=%p surf=%p plane=%lu\n", (__bridge void *)desc, surface, (unsigned long)plane);
     if (!gXm2vDevice || !desc) return nil;
+    if (XcmTexture *cached = xcmIOSurfTexCacheLookup(surface, desc, plane)) {
+        if (xcmTraceOn()) {
+            fprintf(stderr, "XCM newTextureIOSurface[cache-hit] -> %p surf=%p sid=0x%x plane=%lu\n",
+                    (__bridge void *)cached, surface, IOSurfaceGetID(surface), (unsigned long)plane);
+        }
+        return cached;
+    }
     // Two-plane YCbCr IOSurface formats (YCBCR8_420_2P, YCBCR10_420_2P, etc.) are created over
     // a shared backing buffer via metal2vulkan-runtime's IoSurfacePlane + IoSurfaceYCbCr path.
     if (surface && xm2v_pixel_format_is_ycbcr((uint64_t)desc.pixelFormat)) {
@@ -3637,6 +4660,70 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
             }
         }
     }
+    // Linear host-mapped XcmBuffer backing for ShaderRead-only IOSurface planes (video Y/UV planes
+    // and WindowServer read-only layers): avoids per-upload Staging::new + vkCmdCopyBufferToImage.
+    bool isPlanarVideo = false;
+    if (xcmIsLinearBackedIOSurfaceCandidate(desc, surface, &isPlanarVideo)) {
+        size_t bpp = (size_t)xcmPixelFormatBpp(desc.pixelFormat);
+        size_t minRow = (size_t)desc.width * bpp;
+        size_t planeCount = IOSurfaceGetPlaneCount(surface);
+        size_t surfBpr = (planeCount > 0 && plane < planeCount)
+            ? IOSurfaceGetBytesPerRowOfPlane(surface, plane)
+            : IOSurfaceGetBytesPerRow(surface);
+        size_t bufBpr = (surfBpr >= minRow && (surfBpr & 255u) == 0)
+            ? surfBpr
+            : ((minRow + 255u) & ~(size_t)255u);
+        size_t bufLen = bufBpr * (size_t)desc.height;
+        Xm2vBuffer *bh = bufLen > 0 ? xm2v_buffer_new(gXm2vDevice, bufLen, MTLResourceStorageModeShared, nullptr) : nullptr;
+        if (bh) {
+            MTLTextureDescriptor *copy = [desc copy];
+            copy.storageMode = MTLStorageModeShared;
+            if (isPlanarVideo) {
+                copy.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            }
+            Xm2vTextureDesc td;
+            xcmFillTextureDesc(copy, td);
+            Xm2vTexture *t = xm2v_buffer_new_texture(bh, &td, 0, bufBpr);
+            if (t) {
+                XcmBuffer *backingBuf = [[XcmBuffer alloc] initWithHandle:bh device:self options:MTLResourceStorageModeShared];
+                if (!backingBuf) {
+                    xm2v_texture_release(t);
+                    xm2v_buffer_release(bh);
+                } else {
+                    bh = nullptr;   // owned by backingBuf
+                    copy.usage = desc.usage;
+                    XcmTexture *tex = [[XcmTexture alloc] initWithHandle:t device:self descriptor:copy];
+                    if (tex) {
+                        CFRetain(surface);
+                        tex->_buffer = backingBuf;
+                        tex->_bufferOffset = 0;
+                        tex->_bufferBytesPerRow = bufBpr;
+                        tex->_iosurface = surface;
+                        tex->_iosurfacePlane = plane;
+                        tex->_iosurfaceIsLinearBufferBacked = YES;
+                        xcmInitGLDrawableFlags(tex, surface);
+                        xcmIOSurfTexCacheStore(surface, desc, plane, tex);
+                        static std::atomic<int> sLinLogs{0};
+                        int n = sLinLogs.fetch_add(1, std::memory_order_relaxed);
+                        if (n < 8) {
+                            os_log_info(OS_LOG_DEFAULT,
+                                        "XnuCpuMetal: linear IOSurface texture (sid=0x%x plane=%lu fmt=%lu %lux%lu surfBpr=%zu bufBpr=%zu usage=0x%lx planarVid=%d)",
+                                        IOSurfaceGetID(surface), (unsigned long)plane, (unsigned long)desc.pixelFormat,
+                                        (unsigned long)desc.width, (unsigned long)desc.height,
+                                        surfBpr, bufBpr, (unsigned long)desc.usage, (int)isPlanarVideo);
+                        }
+                        if (xcmTraceOn()) {
+                            fprintf(stderr, "XCM newTextureIOSurface[linear] -> %p surf=%p sid=0x%x plane=%lu bufBpr=%zu\n",
+                                    (__bridge void *)tex, surface, IOSurfaceGetID(surface), (unsigned long)plane, bufBpr);
+                        }
+                        return tex;
+                    }
+                    xm2v_texture_release(t);
+                }
+            }
+            if (bh) xm2v_buffer_release(bh);
+        }
+    }
     // Force Shared storage internally so replaceRegion/getBytes sync with IOSurface directly.
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
@@ -3659,6 +4746,8 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
         CFRetain(surface);
         tex->_iosurface = surface;
         tex->_iosurfacePlane = plane;
+        xcmInitGLDrawableFlags(tex, surface);
+        xcmIOSurfTexCacheStore(surface, desc, plane, tex);
         // Defer syncFromIOSurfaceIfNeeded until the first read/load/copy so render targets
         // cleared with MTLLoadActionClear skip a wasted full-surface CPU->GPU upload.
     }
@@ -3969,7 +5058,11 @@ static IOSurfaceRef xcmCreateGlobalBGRAIOSurface(uint32_t w, uint32_t h) {
         (__bridge id)kIOSurfaceIsGlobal: @YES,
     };
 #pragma clang diagnostic pop
-    return IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (surf) {
+        IOSurfaceSetValue(surf, CFSTR("XcmGLDrawableSurface"), kCFBooleanTrue);
+    }
+    return surf;
 }
 
 static IOSurfaceRef xcmResolveOrCreateSurfaceForSlot(uint32_t sid, uint32_t bufIdx, uint32_t w, uint32_t h,
@@ -5181,6 +6274,10 @@ static id xcmDev_newTextureWithSurfaceBuffer(id self, SEL, uint32_t sid, uint32_
     if (!xcmGlsQuery(sid, &kMode, &kw, &kh, kids)) return nil;
     IOSurfaceRef s = xcmResolveOrCreateSurfaceForSlot(sid, bufIdx, kw, kh, kids[bufIdx], true);
     if (!s) return nil;
+    // Mark this XcmGLDrawable IOSurface as actively composited by WindowServer so the producer
+    // process flushes every frame (classic CGLSetSurface / probe_gldraw), while un-composited
+    // in-process intermediates (lzc-player Pair A -> Pair B) skip GPU->CPU readback.
+    IOSurfaceSetValue(s, CFSTR("XcmGLDrawableComposited"), kCFBooleanTrue);
     NSUInteger sw = IOSurfaceGetWidth(s);
     NSUInteger sh = IOSurfaceGetHeight(s);
     MTLPixelFormat fmt = ((kMode & 0xfu) == 0xfu) ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
