@@ -14,6 +14,7 @@ set -u
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 T=$(mktemp -d) && T=$(cd "$T" && pwd -P) && [ -n "$T" ] || { echo "tests/scripts/lib.sh: no temporary directory" >&2; exit 1; }
 VM=$T/vm; HOME=$T/home; PATH=$T/bin:$PATH; export HOME PATH
+unset BASH_ENV	# a host's own startup file would be read by every stand-in, and may put directories before $T/bin in PATH
 mkdir -p "$T/bin" "$T/vmbin" "$VM/var/tmp" "$HOME"; : > "$T/calls"
 trap 'pkill -f "$T/" 2>/dev/null; rm -rf "$T"' EXIT
 CHECKS=0; FAILED=0

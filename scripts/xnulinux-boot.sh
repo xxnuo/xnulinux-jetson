@@ -291,70 +291,78 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
     "$K/scripts/sign-file" sha512 "$K/certs/signing_key.pem" "$K/certs/signing_key.x509" "$ko"
   fi
 }
-build fki-ko
-build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+if [ -n "$FKI_BUILTIN" ]; then
+  build xnu-ko
+else
+  build fki-ko
+  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
 # below its level, and fki_log_alert's lines (an XNU panic, an XNU CPU gone silent) are KERN_ALERT (1)
 sudo dmesg -n "${CONLEVEL:-2}"
-# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh) or dynamic alloc_contig (carve_mb=0):
-# reload when fki changed or explicit CARVE_BASE/CARVE_MB/CPU_LIST differ from loaded parameters.
-CUR_BASE=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || true)
-CUR_MB=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || true)
-CUR_CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true)
-UNIT_ARGS=
-if [ ! -d /sys/module/fki ]; then
-  UNIT_ARGS=$(sed -n 's|^ExecStart=.*/fki-ko/fki\.ko  *||p' /etc/systemd/system/xnulinux-fki.service 2>/dev/null | head -1 || true)
-fi
-if [ -n "${CARVE_BASE:-}" ] || [ -n "${CARVE_MB:-}" ]; then
-  WANT_BASE=${CARVE_BASE:-0}; WANT_MB=${CARVE_MB:-0}
-elif [ -n "$CUR_BASE" ] && [ -n "$CUR_MB" ]; then
-  WANT_BASE=$CUR_BASE; WANT_MB=$CUR_MB
-elif grep -qw 'mem=' /proc/cmdline; then
-  WANT_BASE=0x200000000; WANT_MB=8156
-else
-  WANT_BASE=0; WANT_MB=0
-fi
 NCPU=$(nproc --all)
-if [ -z "${CPU_LIST+x}" ] && [ "$NCPU" -gt "$CPUS" ]; then
-  # Reserve Linux CPUs 0..(NCPU-CPUS-1) so Tegra186 WDT and host IRQs are never starved.
-  WANT_CPULIST=$(seq -s, $((NCPU - CPUS)) $((NCPU - 1)))
-else
-  WANT_CPULIST=${CPU_LIST-$CUR_CPULIST}
-fi
-if [ -n "$UNIT_ARGS" ] && [ -z "${CARVE_BASE:-}" ] && [ -z "${CARVE_MB:-}" ]; then
-  CARVE="$UNIT_ARGS"
-  [[ " $CARVE " == *" cpu_list="* ]] || [ -z "$WANT_CPULIST" ] || CARVE="$CARVE cpu_list=$WANT_CPULIST"
-else
-  CARVE="carve_base=$WANT_BASE carve_mb=$WANT_MB${WANT_CPULIST:+ cpu_list=$WANT_CPULIST}"
-fi
-FKI_RELOAD=0
-if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ] ||
-   [ "$((CUR_BASE))" != "$((WANT_BASE))" ] || [ "$((CUR_MB))" != "$((WANT_MB))" ] || [ "$CUR_CPULIST" != "$WANT_CPULIST" ]; then
-  FKI_RELOAD=1
-fi
-KALLSYMS_ARG=
-if [[ " ${FKI_ARGS:-} " != *" kallsyms_addr="* ]]; then
-  KPROBES_ON=0
-  if [ -r /proc/config.gz ]; then
-    zgrep -qx 'CONFIG_KPROBES=y' /proc/config.gz 2>/dev/null && KPROBES_ON=1
-  elif [ -r "/boot/config-$(uname -r)" ]; then
-    grep -qx 'CONFIG_KPROBES=y' "/boot/config-$(uname -r)" 2>/dev/null && KPROBES_ON=1
-  elif [ -r "$K/.config" ]; then
-    grep -qx 'CONFIG_KPROBES=y' "$K/.config" 2>/dev/null && KPROBES_ON=1
+if [ -z "$FKI_BUILTIN" ]; then
+  # fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh) or dynamic alloc_contig (carve_mb=0):
+  # reload when fki changed or explicit CARVE_BASE/CARVE_MB/CPU_LIST differ from loaded parameters.
+  CUR_BASE=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || true)
+  CUR_MB=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || true)
+  CUR_CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true)
+  UNIT_ARGS=
+  if [ ! -d /sys/module/fki ]; then
+    UNIT_ARGS=$(sed -n 's|^ExecStart=.*/fki-ko/fki\.ko  *||p' /etc/systemd/system/xnulinux-fki.service 2>/dev/null | head -1 || true)
   fi
-  if [ "$KPROBES_ON" = 0 ]; then
-    KA=$(sudo awk '$3 == "kallsyms_lookup_name" { print "0x"$1; exit }' /proc/kallsyms 2>/dev/null || true)
-    if [ -n "$KA" ]; then
-      KALLSYMS_ARG="kallsyms_addr=$KA"
-      [ "$(cat /sys/module/fki/parameters/kallsyms_addr 2>/dev/null || echo 0)" = 0 ] && FKI_RELOAD=1
+  if [ -n "${CARVE_BASE:-}" ] || [ -n "${CARVE_MB:-}" ]; then
+    WANT_BASE=${CARVE_BASE:-0}; WANT_MB=${CARVE_MB:-0}
+  elif [ -n "$CUR_BASE" ] && [ -n "$CUR_MB" ]; then
+    WANT_BASE=$CUR_BASE; WANT_MB=$CUR_MB
+  elif grep -qw 'mem=' /proc/cmdline; then
+    WANT_BASE=0x200000000; WANT_MB=8156
+  else
+    WANT_BASE=0; WANT_MB=0
+  fi
+  if [ -z "${CPU_LIST+x}" ] && [ "$NCPU" -gt "$CPUS" ]; then
+    # Reserve Linux CPUs 0..(NCPU-CPUS-1) so Tegra186 WDT and host IRQs are never starved.
+    WANT_CPULIST=$(seq -s, $((NCPU - CPUS)) $((NCPU - 1)))
+  else
+    WANT_CPULIST=${CPU_LIST-$CUR_CPULIST}
+  fi
+  if [ -n "$UNIT_ARGS" ] && [ -z "${CARVE_BASE:-}" ] && [ -z "${CARVE_MB:-}" ]; then
+    CARVE="$UNIT_ARGS"
+    [[ " $CARVE " == *" cpu_list="* ]] || [ -z "$WANT_CPULIST" ] || CARVE="$CARVE cpu_list=$WANT_CPULIST"
+  else
+    CARVE="carve_base=$WANT_BASE carve_mb=$WANT_MB${WANT_CPULIST:+ cpu_list=$WANT_CPULIST}"
+  fi
+  SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
+  FKI_RELOAD=0
+  if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ] ||
+     [ "$((CUR_BASE))" != "$((WANT_BASE))" ] || [ "$((CUR_MB))" != "$((WANT_MB))" ] || [ "$CUR_CPULIST" != "$WANT_CPULIST" ]; then
+    FKI_RELOAD=1
+  fi
+  KALLSYMS_ARG=
+  if [[ " ${FKI_ARGS:-} " != *" kallsyms_addr="* ]]; then
+    KPROBES_ON=0
+    if [ -r /proc/config.gz ]; then
+      zgrep -qx 'CONFIG_KPROBES=y' /proc/config.gz 2>/dev/null && KPROBES_ON=1
+    elif [ -r "/boot/config-$(uname -r)" ]; then
+      grep -qx 'CONFIG_KPROBES=y' "/boot/config-$(uname -r)" 2>/dev/null && KPROBES_ON=1
+    elif [ -r "$K/.config" ]; then
+      grep -qx 'CONFIG_KPROBES=y' "$K/.config" 2>/dev/null && KPROBES_ON=1
+    fi
+    if [ "$KPROBES_ON" = 0 ]; then
+      KA=$(sudo awk '$3 == "kallsyms_lookup_name" { print "0x"$1; exit }' /proc/kallsyms 2>/dev/null || true)
+      if [ -n "$KA" ]; then
+        KALLSYMS_ARG="kallsyms_addr=$KA"
+        [ "$(cat /sys/module/fki/parameters/kallsyms_addr 2>/dev/null || echo 0)" = 0 ] && FKI_RELOAD=1
+      fi
     fi
   fi
-fi
-if [ "$FKI_RELOAD" = 1 ]; then
-  sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
-  sudo rmmod fki 2>/dev/null || true
-  sudo insmod fki-ko/fki.ko $CARVE $KALLSYMS_ARG ${FKI_ARGS:-}
+  if [ "$FKI_RELOAD" = 1 ]; then
+    sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
+    sudo rmmod fki 2>/dev/null || true
+    sudo insmod fki-ko/fki.ko $CARVE $KALLSYMS_ARG ${FKI_ARGS:-}
+  fi
 fi
 if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
   echo "fki: dynamic alloc_contig/CMA mode (carve_mb=0)"

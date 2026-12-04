@@ -21,7 +21,9 @@ check '... and a file that is not there is an error, with nothing typed (the fir
 
 # xnulinux-boot.sh: stopped at its first build step by a make that fails, after it has read its configuration and before
 # it does anything as root (sudo fails too). The stand-in make writes down the DISK the script would boot from (the
-# caller exported it, so make inherits it).
+# caller exported it, so make inherits it). One change is made to the script: the kernel build directory whose
+# Module.symvers it reads (/lib/modules/...) is under $T, with an empty one (no fki in vmlinux), so the test does not
+# depend on the host having kernel headers.
 f=$FAILED
 stub sudo <<'EOF'
 exit 1
@@ -30,6 +32,8 @@ stub make <<'EOF'
 echo "$PWD" > "$T/make.cwd"; echo "${DISK:-}" > "$T/make.disk"; echo "make (stand-in): stops the boot here" >&2; exit 2
 EOF
 printf 'ROOT_UUID=1111\nBOOT_UUID=2222\n' > pd.conf; : > pd.img
+sed "s|/lib/modules|$T/lib/modules|g" "$REPO/scripts/xnulinux-boot.sh" > "$R/scripts/xnulinux-boot.sh"
+mkdir -p "$T/lib/modules/$(uname -r)/build"; : > "$T/lib/modules/$(uname -r)/build/Module.symvers"
 if [ -e /etc/xnulinux.conf ] || [ -d /sys/module/xnu ]; then
   echo 'skip  xnulinux-boot.sh: this host has a hosted system of its own (/etc/xnulinux.conf would be read)'
 else

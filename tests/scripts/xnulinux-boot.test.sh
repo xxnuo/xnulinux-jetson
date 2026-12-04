@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # scripts/xnulinux-boot.sh (start, --wait, stop) and scripts/install-service.sh on a stand-in host. The scripts are the
 # repository's, with one change made here: the system paths they name (/sys/module, /proc/irq, /run, /etc, /var/tmp,
-# /var/log, /dev/dri, /sys/devices/system/cpu) start under a temporary directory. sudo runs its command; make, insmod,
+# /var/log, /dev/dri, /sys/devices/system/cpu, /lib/modules) start under a temporary directory. sudo runs its command; make, insmod,
 # rmmod, dmesg, journalctl, systemctl are stand-ins. The stand-in insmod of xnu.ko "runs" as the real one does (it
 # returns when the run ends) and ends as its scenario says: by a halt, a panic, a stop, or by not loading at all.
 . "$(dirname "$0")/lib.sh"
@@ -17,7 +17,7 @@ for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" \
     -e "s|/run/xnu-kthread-affinity|$R/run/xnu-kthread-affinity|g" -e "s|/etc/|$R/etc/|g" \
     -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" \
-    -e "s|/sys/class/drm|$R/sys/class/drm|g" \
+    -e "s|/lib/modules|$R/lib/modules|g" -e "s|/sys/class/drm|$R/sys/class/drm|g" \
     "$REPO/scripts/$s" > "$P/scripts/$s"
 done
 
@@ -31,7 +31,7 @@ stub make <<'EOF'
 for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
 EOF
 stub modinfo <<'EOF'
-echo SRC1
+[ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
 EOF
 stub nproc <<'EOF'
 echo 4
@@ -103,7 +103,8 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   for c in 0 1 2 3; do mkdir -p "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1"; echo 0 > "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1/disable"; done
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel"; echo "${1:-run}" > "$T/scenario"
+  mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
+  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
 boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
@@ -342,6 +343,28 @@ DT_COMPAT_FILE="$R/dt-thor" NVME_THREADED_IRQ_FILE="$R/nvme-threaded" boot; s=$?
 check 'tegra264 emits no Orin NVMe warning' \
   [ $s = 0 -a "$(grep -c '^warning: Orin (tegra234) has nvme.use_threaded_interrupts=1' "$T/out")" = 0 ]
 boot stop
+
+# ---- fki built into the host kernel: vmlinux exports fki_version in the kernel's Module.symvers
+builtin() { printf '0x12345678\tfki_version\tvmlinux\tEXPORT_SYMBOL\t\n' > "$R/lib/modules/$(uname -r)/build/Module.symvers"; }
+FKI=no host; builtin; mkdir -p "$R/sys/module/fki/parameters"; echo 0x200000000 > "$R/sys/module/fki/parameters/carve_base"
+echo 8156 > "$R/sys/module/fki/parameters/carve_mb"; : > "$R/sys/module/fki/parameters/cpu_list"
+boot; s=$?; boot stop
+check 'fki built in, with parameters (a /sys/module entry): the start runs, with neither a build nor a load of fki.ko' \
+  [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^rmmod fki' "$T/calls")" = 00 ]
+check '... and xnu.ko is built against the kernel alone and loaded' \
+  [ "$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
+FKI=no host; builtin; boot; s=$?; boot stop
+check 'fki built in, without parameters (no /sys/module entry): the same' \
+  [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 011 ]
+
+# ---- no headers of the running kernel (no Module.symvers)
+host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
+check 'no Module.symvers: the start fails before any build, saying which file' \
+  [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
+
+# ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
+FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
+check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]
 
 # ---- the installer
 host; : > "$T/sudo-asks"
