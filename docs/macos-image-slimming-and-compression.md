@@ -145,3 +145,51 @@ rm -f mac-slim.img.zst
 ```
 
 4. **线上桌面栈切换复测**：已使用新版 `mac-work.img` 重新拉起 `xnu-stack.sh start`，实测 `fki: loaded`、`xnu: loaded`、`xnudrmd: active`、`xnu-display: active`（DP-1 `1920x1080`）、`xnu-selkies: active`（`https://192.168.1.107:8080/`），客体 `df -h /` 为 `8.1Gi` 已用 / `27Gi` 可用（`Preboot 2.6Gi`，`Data 2.9Gi`），`WindowServer` / `loginwindow` 与 `192.168.77.2` 网络通信正常。
+
+---
+
+## 7. v1 审计缺陷修正、串口内核栈溢出定位与 v2 全量无损重建
+
+### 7.1 v1 归档复用审计出的问题
+
+1. **误用裸母盘导致 Venus GPU / 音频 / sRGB 缺失**：v1 基于未预装加速插件的 `mac.img`（仅含 Mesa CPU 软渲染 `libvulkan_lvp.dylib`）裁剪归档，未包含后续装在 `mac-work.img` 上的 Venus GPU 套件、`XnuAudio.driver`、`display-srgb.sh` 与 `macos-dev-tune.sh`。
+2. **整目录误删 `/System/Library/Extensions`**：该目录虽有 `~180 MiB` 苹果实体 GPU `AGXMetalG*.bundle` 与 `AGXFirmwareKext*.kext`，但也包含 `AppleMetalOpenGLRenderer.bundle`、`AppleParavirtGPUMetalIOGPUFamily.bundle`、`IOAccelerator2D.plugin`、`AppleVADriver.bundle`、`IOHIDLib.plugin`、`IOHIDNXEventRouter.plugin`、`IOUSBLib.bundle`、`AppleMIDI*.plugin` 等用户态插件，v2 改为**仅精准删除 `AGXMetalG*.bundle`、`AGXMetal13_3.bundle` 与 `AGXFirmwareKext*.kext`**。
+3. **删 `/System/Library/AssetsV2` 触发开机回拉**：v1 删除 UAF/TTS 预置资产后，客体联网 74 秒内由 `STExtractionService.privileged` / `nsurlsessiond_privileged` 自动重拉 **`2147.98 MB`**（`AssetsV2` 反向膨胀至 `1.7G`）；v2 完整保留 `AssetsV2` 不再触发回拉风暴。
+4. **活体删 `/private/var/folders/*` 导致 `lsd` 报错**：触发 `ExcUserFault_lsd`（LaunchServices DB 保存失败），v2 禁删运行态 `var/folders`。
+5. **媒体/视频解码与常规应用误伤**：v2 完整保留 `/System/Library/Video`、`VideoToolbox.framework`、`MediaToolbox.framework`、`AVFoundation.framework`、`AVFAudio.framework`、`CoreMedia*`、`CoreVideo*`、`AppleGVA*`、`AppleVPA*`、`AppleAVD*`、`VideoProcessing.framework`、`MediaAnalysis.framework`、`Vision.framework`、`TextRecognition.framework`、`SpotlightResources.framework`、`QuickTime Player.app`、`TV.app`、`Music.app`、`Photos.app`、`Preview.app`、`Maps.app` 等，仅清理 `iPhone Mirroring.app`、`FindMy.app`、`Siri.app`、`Siri AI.app`、`Phone.app`、`Image Playground.app` 及明确与物理传感/演示绑定的非视频资产。
+6. **只读根卷拦截修正**：v2 裁剪前显式执行 `mount -uw /` 并断言 `/` 可写；调优时避开 `mdutil -a -i off` 对只读 `/` 卷返回退出码 1 的问题（显式对 `/System/Volumes/Data` 禁用索引）。
+
+### 7.2 `gpu` 维护模式复现串口捕获的内核 `stack-protector` Panic
+
+- 在 `gpu` 上启动维护模式调试时，宿主机反复在 8–70 秒内硬卡死并在约 2 分钟后由 `NVIDIA Tegra186 WDT` 复位；连接本机串口（`/dev/ttyUSB0`）并将内核日志等级提升至 `CONLEVEL=7` 后，捕获到真实死因：
+  ```text
+  Kernel panic - not syncing: stack-protector: Kernel stack is corrupted in: xnu_resolve_deferred_fault+0x2d8/0x2d8 [xnu]
+  ```
+- **根因**：`gpu` 现场编译源码停留在旧版本，缺少本地仓库已合入的 `xnu_main.c` / `world.S` / `fki_arm64.c` / `fki_common.c` 修复（`XNU_NO_FAULT_SANITIZE` + 将 `&err` 移出 `xnu_resolve_deferred_fault()` 放到 `noinline` `xnu_sparse_physmap_fault()`）。当 `xnu_kfault()` 阻塞并跨 Linux CPU 迁移时，新 CPU 的 `sp_el0->stack_canary` 与入栈时不匹配触发 `__stack_chk_fail` panic。
+- 将 `xnu-ko/{xnu_main.c,world.S}` 与 `fki-ko/{fki_arm64.c,fki_common.c}` 同步到 `gpu` 重编后，`objdump -dr xnu.ko` 确认 `xnu_resolve_deferred_fault`、`xnu_fault_deferred`、`xnu_vbar_sync_handler`、`xnu_vbar_unexpected_handler` 均无 `stack_chk` / `sp_el0` 校验，后续全部启动与压测零 panic。
+
+### 7.3 v2 全栈集成重建产物与冷缓存实测
+
+从 `/home/xxnuo/projects/xnulinux-resources/manual-transfer/mac.img`（SHA-256 `bb505fae...`）从零重建并预装完整运行时：
+- **Venus GPU 加速套件**：`metal-opt/{XnuCpuMetal,libvulkan_virtio.dylib}` + NVIDIA UMA 补丁版 `libxnu_m2v_local.dylib` + `bundle-v2`（保留 `libvulkan_lvp.dylib` 与 `libvulkan.1.dylib` 作为无 GPU 兜底）。
+- **音频、色彩与系统调优**：`XnuAudio.driver`、`display-srgb.sh`（为 `xnu` 用户绑定 `sRGB Profile.icc`）、`macos-dev-tune.sh`（UI 减动效、关闭 Spotlight `/System/Volumes/Data` 索引、保留 `bluetoothd` 防 `coreaudiod` 自旋、开启 `sshd`、`~/.zprofile` 开发辅助）。
+- **盘内占用对比（删快照 `CED03C64-...` + 2 GiB 分块清零 + `p3_Recovery` 归零 + `fallocate --dig-holes`）**：
+  - 客体 `/` 已用：`10Gi`（`390k` iused，较未裁剪 `13.8 GB` / `487k` 缩减，同时完整保留视频/OpenGL/OCR/标准 App）
+  - `Preboot` 已用：`2.6Gi`；`Data` 已用：`4.0Gi`（含已稳定落盘的 `1.9G` `AssetsV2` 与金属着色器/运行期插件）
+  - 宿主机 `4 MiB` 非零扫描：`p1_ISC = 8.0 MiB`，`p2_APFS = 19,195.7 MiB`，`p3_Recovery = 0.0 MiB`；稀疏大小 **`17G`**
+  - 解压后标准 `mac-v2.img` SHA-256：**`95067d6a8bc5145600ed8c7673d291ef632e04795b32f99e5b74a2c35b5e0e07`**
+
+| 指标 | 实测结果（`zstd --ultra -22 --long=27 -T4`） |
+| :--- | :--- |
+| **v2 归档精确大小** | **`11,855,200,696 B`**（`11.04 GiB`，较未裁剪基线 `20.810 GiB` 缩减 **`-46.9%`**） |
+| **v2 `mac-slim.img.zst` SHA-256** | `d4b8867f1885444c21afb87a5e19992d918fccaaed2db5452426105570106510` |
+| **压缩耗时 / 峰值内存** | `3787.80s`，`MAXRSS = 8,766,748 KiB`（`8.36 GiB`） |
+| **Orin 冷缓存稀疏解压** | `320.56s`，`MAXRSS = 135,672 KiB`（`132.5 MiB`），还原稀疏 `18G`，SHA-256 精确一致 |
+
+### 7.4 `gpu` 全链路端到端验收结果
+
+将冷缓存还原产物 `mac-restored.img` 直接部署为 `guest-inputs/mac-work.img` 并以生产参数（`CPUS=9 RAM_MB=57344 GPU=auto NET=auto SPARSE_MEM=1`）拉起 `xnu-stack.sh start`，联网保持 >90 秒后实机通过全部门禁：
+
+- **Venus GPU 与显示**：`xnudrmd` 活跃（`1,103,036 KiB` RSS），AMFI 加载 `libvulkan_virtio.dylib`、`libxnu_m2v_local.dylib` 与 `XnuCpuMetal`；客体 `/var/tmp/mt /var/tmp/tri.metallib` 返回 `MT=0`（识别 `Virtio-GPU Venus (NVIDIA Tegra Orin (nvgpu))`，`1 frames, 5.027 ms`，`centre bgra 0 51 255 255`）；`XnuDisplay` 显示 `170 swaps (152 shown 0 drop 0 stall)`，`1920x1080` 无黑边、无撕裂。
+- **扩展与视频解码保留 + 实播转码**：`AppleMetalOpenGLRenderer.bundle`、`AppleParavirtGPUMetalIOGPUFamily.bundle`、`IOAccelerator2D.plugin`、`AppleVADriver.bundle`、`IOHIDLib.plugin`、`IOUSBLib.bundle`、`/System/Library/Video`、`VideoToolbox.framework`、`MediaToolbox.framework`、`AVFoundation.framework`、`VideoProcessing.framework`、`MediaAnalysis.framework`、`Vision.framework`、`TextRecognition.framework`、`QuickTime Player.app`、`TV.app`、`Music.app`、`Photos.app` 全部完整；`/usr/bin/avconvert --preset Preset640x480` 实测解码转码 H.264+AAC `test-video.mp4` 退出码 `0`（输出 `35,870 B`）。
+- **音频、sRGB、SSH 与零异常**：`system_profiler SPAudioDataType` 默认输出 `Orin HDA Audio`（48 kHz 2ch），闲时 `coreaudiod` / `bluetoothd` / `WindowServer` 均占 `0.0% CPU`；`display-srgb.sh status` 为 `srgb`，`1920x1080` 全屏桌面对齐、`1920x1080` 分辨率与 `1920x1080` DP-1 无黑边一致，`1920x1080` 下 `192.168.77.2:22` 可连，`mdutil -s /System/Volumes/Data` 为 `Indexing disabled.`；`/System/Library/AssetsV2` 稳定在 `1.9G`（`downloadDir 0B`，无回拉风暴），`DiagnosticReports` 与本机串口全程零异常、零 kernel panic。
