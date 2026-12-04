@@ -1006,13 +1006,6 @@ static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef s
 	if (reset_flag)
 		s->sent_extradata = 0;
 
-	if ((s->nvdec_codec == XNUDRM_NVDEC_CODEC_H264 || s->nvdec_codec == XNUDRM_NVDEC_CODEC_HEVC) &&
-	    !s->sent_extradata && s->extradata && s->extradata_len > 0 && w + s->extradata_len <= cap) {
-		memcpy(dst + w, s->extradata, s->extradata_len);
-		w += s->extradata_len;
-		s->sent_extradata = 1;
-	}
-
 	if (s->nvdec_codec == XNUDRM_NVDEC_CODEC_H264 || s->nvdec_codec == XNUDRM_NVDEC_CODEC_HEVC) {
 		uint32_t nls = s->nal_len_size;
 		if (nls != 1 && nls != 2 && nls != 4)
@@ -1021,6 +1014,49 @@ static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef s
 		const uint8_t *src = get_block_buffer_bytes(s, bb, raw_len);
 		if (!src)
 			return 0;
+
+		/* Check if this sample already carries parameter sets (e.g. dvhe/hev1/avc3 in-band headers). */
+		int sample_has_ps = 0;
+		size_t ps_total_len = 0;
+		size_t scan = 0;
+		while (scan + nls <= raw_len) {
+			uint32_t nlen = 0;
+			for (uint32_t k = 0; k < nls; k++)
+				nlen = (nlen << 8) | src[scan + k];
+			scan += nls;
+			if (nlen == 0 || scan + nlen > raw_len)
+				break;
+			uint8_t nal0 = src[scan];
+			int is_ps = 0;
+			if (s->nvdec_codec == XNUDRM_NVDEC_CODEC_HEVC) {
+				uint8_t nt = (nal0 >> 1) & 0x3Fu;
+				is_ps = (nt == 32 || nt == 33 || nt == 34);
+			} else {
+				uint8_t nt = nal0 & 0x1Fu;
+				is_ps = (nt == 7 || nt == 8);
+			}
+			if (is_ps) {
+				sample_has_ps = 1;
+				if (ps_total_len + 4 + nlen <= MAX_EXTRADATA_BUF)
+					ps_total_len += 4 + nlen;
+			}
+			scan += nlen;
+		}
+
+		if (!sample_has_ps && !s->sent_extradata && s->extradata && s->extradata_len > 0 &&
+		    w + s->extradata_len <= cap) {
+			memcpy(dst + w, s->extradata, s->extradata_len);
+			w += s->extradata_len;
+			s->sent_extradata = 1;
+		} else if (sample_has_ps) {
+			s->sent_extradata = 1;
+		}
+
+		uint8_t *ps_buf = NULL;
+		size_t ps_w = 0;
+		if (sample_has_ps && ps_total_len > 0)
+			ps_buf = malloc(ps_total_len);
+
 		size_t pos = 0;
 		while (pos + nls <= raw_len) {
 			uint32_t nlen = 0;
@@ -1031,10 +1067,36 @@ static size_t write_sample_to_shm(XnuVideoDecoderStorage *s, CMSampleBufferRef s
 				break;
 			if (w + 4 + nlen > cap)
 				break;
+			if (ps_buf) {
+				uint8_t nal0 = src[pos];
+				int is_ps = 0;
+				if (s->nvdec_codec == XNUDRM_NVDEC_CODEC_HEVC) {
+					uint8_t nt = (nal0 >> 1) & 0x3Fu;
+					is_ps = (nt == 32 || nt == 33 || nt == 34);
+				} else {
+					uint8_t nt = nal0 & 0x1Fu;
+					is_ps = (nt == 7 || nt == 8);
+				}
+				if (is_ps && ps_w + 4 + nlen <= ps_total_len) {
+					ps_buf[ps_w++] = 0; ps_buf[ps_w++] = 0; ps_buf[ps_w++] = 0; ps_buf[ps_w++] = 1;
+					memcpy(ps_buf + ps_w, src + pos, nlen);
+					ps_w += nlen;
+				}
+			}
 			dst[w++] = 0; dst[w++] = 0; dst[w++] = 0; dst[w++] = 1;
 			memcpy(dst + w, src + pos, nlen);
 			w += nlen;
 			pos += nlen;
+		}
+
+		if (ps_buf) {
+			if (ps_w > 0) {
+				free(s->extradata);
+				s->extradata = ps_buf;
+				s->extradata_len = (uint32_t)ps_w;
+			} else {
+				free(ps_buf);
+			}
 		}
 	} else if (s->nvdec_codec == XNUDRM_NVDEC_CODEC_AV1 && !s->sent_extradata && s->extradata && s->extradata_len > 0) {
 		if (raw_len > cap)
@@ -1228,7 +1290,8 @@ static OSStatus xnu_decoder_decode_frame(
 	}
 
 	/* If caller asked for synchronous completion and frame is still in flight, poll with bounded waits (<=25ms/call). */
-	int max_retries = (s->frames_emitted == 0) ? 8 : 2;
+	int max_retries = (s->frames_emitted == 0) ? 24 :
+	    (s->nvdec_codec == XNUDRM_NVDEC_CODEC_AV1 ? 2 : 8);
 	for (int retry = 0; retry < max_retries && !emitted_current && is_sync && !s->invalidated; retry++) {
 		struct xnudrm_nvdec_decode p = {
 			.session_id = s->session_id,
@@ -1237,7 +1300,7 @@ static OSStatus xnu_decoder_decode_frame(
 		if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &p) != 0)
 			break;
 		if (!p.has_frame) {
-			if (s->frames_emitted > 0)
+			if (s->frames_emitted > 0 && s->nvdec_codec == XNUDRM_NVDEC_CODEC_AV1)
 				break;
 			continue;
 		}
@@ -1280,7 +1343,7 @@ static OSStatus xnu_decoder_wait_for_async(VTVideoDecoderRef dec)
 	pthread_mutex_lock(&s->mu);
 	if (!s->invalidated && s->conn && s->session_id) {
 		int empty_streak = 0;
-		for (int iter = 0; iter < MAX_PENDING_FRAMES && pending_count(s) > 0 && !s->invalidated; iter++) {
+		for (int iter = 0; iter < MAX_PENDING_FRAMES * 4 && pending_count(s) > 0 && !s->invalidated; iter++) {
 			struct xnudrm_nvdec_decode p = {
 				.session_id = s->session_id,
 				.flags = XNUDRM_NVDEC_FLAG_WAIT,
@@ -1288,7 +1351,9 @@ static OSStatus xnu_decoder_wait_for_async(VTVideoDecoderRef dec)
 			if (nvdec_call_ring_locked(s, XNUDRM_NVDEC_IOCTL_PULL, &p) != 0)
 				break;
 			if (!p.has_frame) {
-				if (s->frames_emitted > 0 || ++empty_streak >= 4)
+				int max_empty = (s->frames_emitted == 0) ? 60 :
+				    (s->nvdec_codec == XNUDRM_NVDEC_CODEC_AV1 ? 3 : 16);
+				if (++empty_streak >= max_empty)
 					break;
 				continue;
 			}

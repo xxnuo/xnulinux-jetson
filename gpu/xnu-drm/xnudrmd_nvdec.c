@@ -87,6 +87,8 @@ struct nvdec_session {
 	GstElement *appsink;
 	uint64_t frames_in;
 	uint64_t frames_out;
+	uint64_t xform_ns;
+	uint64_t copy_ns;
 
 	/* Multi-slot SHM frame ring (protected by ring_mu). */
 	int ring_abort;
@@ -140,6 +142,13 @@ static nvbuf_xform_fn g_nvbuf_xform;
 #endif
 static int g_nvmm_direct;
 static int g_conv_compute_hw = 1; /* 1 = GPU + CUDA_PINNED (avoids Orin VIC DVFS stall; 2 = VIC) */
+
+static uint64_t nvdec_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static void nvdec_init_nvbufsurface(void)
 {
@@ -490,6 +499,7 @@ static int copy_sample_into_shm_slot(struct nvdec_session *s, GstSample *sample,
 							tp.transform_flip = NvBufSurfTransform_None;
 							tp.transform_filter = NvBufSurfTransformInter_Nearest;
 
+							uint64_t xf_t0 = nvdec_now_ns();
 							if (g_nvbuf_xform(surf, s->pl_surf, &tp) == NvBufSurfTransformError_Success) {
 								NvBufSurfaceParams *dp = &s->pl_surf->surfaceList[0];
 								if (s->pl_surf_mapped) {
@@ -507,6 +517,7 @@ static int copy_sample_into_shm_slot(struct nvdec_session *s, GstSample *sample,
 								path_name = (s->pl_surf_memtype == NVBUF_MEM_CUDA_PINNED) ?
 								    "nvmm_xform_gpu_pinned" : "nvmm_xform_vic_sa";
 							}
+							s->xform_ns += nvdec_now_ns() - xf_t0;
 						}
 					}
 
@@ -514,8 +525,10 @@ static int copy_sample_into_shm_slot(struct nvdec_session *s, GstSample *sample,
 					uint32_t eff_h = (src_h < h) ? src_h : h;
 					uint32_t eff_uv_w = (eff_w + 1u) & ~1u;
 					if (src_y && src_uv && src_y_stride >= eff_w && src_uv_stride >= eff_uv_w) {
+						uint64_t cp_t0 = nvdec_now_ns();
 						copy_nv12_planes(dst_y, dst_y_stride, dst_uv, dst_uv_stride,
 						    src_y, src_y_stride, src_uv, src_uv_stride, eff_w, eff_h);
+						s->copy_ns += nvdec_now_ns() - cp_t0;
 						w = eff_w;
 						h = eff_h;
 						used_src_y_stride = src_y_stride;
@@ -1043,6 +1056,8 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 				g_sess[i].height = cr->height;
 				g_sess[i].frames_in = 0;
 				g_sess[i].frames_out = 0;
+				g_sess[i].xform_ns = 0;
+				g_sess[i].copy_ns = 0;
 				break;
 			}
 		}
@@ -1093,9 +1108,10 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 			return -ENOENT;
 		teardown_pipeline_locked(s);
 		if (verbose || s->frames_out > 0) {
-			fprintf(stderr, "xnudrmd-nvdec: destroy session=%u codec=0x%x in=%llu out=%llu\n",
+			fprintf(stderr, "xnudrmd-nvdec: destroy session=%u codec=0x%x in=%llu out=%llu xform_ms=%.2f copy_ms=%.2f\n",
 			    s->id, s->codec_fourcc, (unsigned long long)s->frames_in,
-			    (unsigned long long)s->frames_out);
+			    (unsigned long long)s->frames_out,
+			    (double)s->xform_ns / 1e6, (double)s->copy_ns / 1e6);
 		}
 		s->destroying = 1;
 		maybe_free_session_slot_locked(s);
