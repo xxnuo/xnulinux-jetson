@@ -2,6 +2,10 @@
 
 上游基线为 `AFK-surf/xnulinux` 的 `36c781a`。Jetson `main` 在 `e992a7e` 合入 `dev` 的双向剪贴板，在 `41e9303` 合入 `65da99b` 的 Orin HEVC 修复和 Metal 日志调整。`c4f7d00` 同步了 PureDarwin 制盘的错误输出。
 
+## 当前实机部署基线（2026-12-04）
+
+Orin 和 Thor 继续运行各自已恢复的 ABI 7 KC、配套 `xnu.ko` 和 virglrenderer `1.3.0`。后续评估候选版本时，以这套实机配置为对照。先在同一设备交替复测 Orin 的 16 MiB HTTP 下载吞吐和 Thor 的 4K 桌面呈现间隔 P95，再决定是否替换对应设备的默认部署。比较时一次只切换一项，KC 与其配套模块作为一组。具体测量值及 Thor 的 FKI 版本见[双机实测记录](jetson-upstream-hardware-2026-12-04.md)。
+
 ## 同步时需要保留的差异
 
 | 范围 | Jetson 行为 | 复查入口 |
