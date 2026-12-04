@@ -6,43 +6,45 @@ Linux's interrupts are masked there: a read of the counter costs 13 ns and an IS
 nothing (getppid, 300 ns) read the counter about ten times; a byte through a pipe to another process and back took
 8 us, most of it in Linux's scheduler and in world switches.
 
-- ml_set_interrupts_enabled: where interrupts come back on, look at the host's interrupt line (ISR_EL1), not at the
-  clock. A pending host interrupt (its tick at the latest) is what the check every 2 ms stood in for.
+- ml_set_interrupts_enabled: where interrupts come back on at EL1, look at the host's interrupt line (ISR_EL1).
+  At EL0, retain the 48,000-tick counter check because ISR_EL1 is privileged.
 - EL0 exceptions: the per-class times only with linux64_el0_time=1 (or linux64_trace); the per-class counts stay.
 - Idle: the CPU polls its pending word for a while before it goes to the host (as KVM's halt polling does), and a CPU
   that signals a polling one makes no call into the host. The window adapts, up to linux64_idle_poll_us (200; 0: off).
 ---
 diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
-index 2d18613..f1c78a5 100644
+index b5a9791..44f52d0 100644
 --- a/osfmk/arm/machine_routines_common.c
 +++ b/osfmk/arm/machine_routines_common.c
-@@ -1108,17 +1108,18 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+@@ -1108,17 +1108,20 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
  				/*
  				 * Kernel code that runs long without going to user space or idle never sees a host interrupt
  				 * (hardware IRQs stay masked in XNU's kernel), which stalls Linux (RCU) and stops XNU's own
 -				 * clock. Where XNU would take a pending interrupt, re-enabling interrupts, let Linux run its
 -				 * interrupts every 2 ms and deliver XNU's timer if it is due, as the IRQ path does; and take an
 -				 * IPI another CPU sent.
-+				 * clock. Where XNU would take a pending interrupt, re-enabling interrupts: if the host has one
-+				 * pending (ISR_EL1; its tick at the latest), let Linux take it and deliver XNU's timer if it is
-+				 * due, as the IRQ path does; and take an IPI another CPU sent. Nothing pending is the common
-+				 * case and costs one register read: reading the counter here instead (13 ns on a Cortex-X925,
-+				 * and an ISB before it) was a third of a system call.
-+				 * XNU's timer is delivered here at the host's next interrupt on this CPU, its tick at the latest: late by
-+				 * up to a tick (4 ms with HZ=250, and a CPU the host has stopped the tick on has none) where the bound was 2 ms.
++				 * clock. When interrupts come back on, let Linux run and deliver XNU's timer if it is due.
++				 * At EL1, service a pending host IRQ or FIQ using one ISR_EL1 read. At EL0, use the
++				 * original counter interval because ISR_EL1 is privileged.
  				 */
 -				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
 -				uint64_t now = mach_absolute_time();
  				cpu_data_t *cdp = thread->machine.CpuDatap;
  				if (cdp->cpu_int_state == NULL) {
 -					if (now - linux64_last_kyield[slot] > 48000) {
-+					if (__improbable(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) {	/* IRQ or FIQ pending */
++					static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
++					uint64_t now = linux64_el0 ? mach_absolute_time() : 0;
++					if (__improbable(linux64_el0 ? now - linux64_last_kyield[slot] > 48000 :
++					    (__builtin_arm_rsr64("ISR_EL1") & 0xc0) != 0)) {
  						extern void rtclock_intr(unsigned int);
 -						linux64_last_kyield[slot] = now;
++						if (linux64_el0) {
++							linux64_last_kyield[slot] = now;
++						}
  						/*
  						 * Not with preemption off (a spinlock held): Linux may reschedule this CPU's thread
  						 * away for as long as it likes, and every other CPU spins on the lock until XNU's
-@@ -1458,6 +1459,9 @@ linux64_spin_relax(void)
+@@ -1458,6 +1461,9 @@ linux64_spin_relax(void)
  	}
  }
  
@@ -52,7 +54,7 @@ index 2d18613..f1c78a5 100644
  void
  linux64_ipi_take(void)
  {
-@@ -1478,7 +1482,11 @@ linux64_cpu_signal(unsigned int cpu)
+@@ -1482,7 +1488,11 @@ linux64_cpu_signal(unsigned int cpu)
  		return;
  	}
  	mpidr = target->cpu_phys_id;
@@ -66,10 +68,10 @@ index 2d18613..f1c78a5 100644
  }
  
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index 91f6577..0867654 100644
+index 91f6577..ba7ed6a 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -505,32 +505,90 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+@@ -505,32 +505,91 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
  }
  
  /*
@@ -136,8 +138,9 @@ index 91f6577..0867654 100644
 +			end = deadline;
 +		}
 +		os_atomic_store(&linux64_idle_polling[slot], 1, seq_cst);
-+		/* until another CPU signals this one, the timer is due, or the host has an interrupt for Linux to take */
-+		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) && !(__builtin_arm_rsr64("ISR_EL1") & 0xc0) &&
++		/* Poll the IPI and timer, and check for a pending host interrupt if running at EL1. */
++		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
++		    (linux64_el0 || !(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) &&
 +		    (now = mach_absolute_time()) < end) {
 +			__builtin_arm_yield();
 +		}
@@ -174,10 +177,10 @@ index 91f6577..0867654 100644
  	cpu_idle_exit(FALSE);
  }
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index bbc634a..77b8754 100644
+index 4f80b49..9e27843 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -3745,6 +3745,21 @@ linux64_tracing(void)
+@@ -3757,6 +3757,21 @@ linux64_tracing(void)
  	return linux64_trace_level;
  }
  
@@ -199,7 +202,7 @@ index bbc634a..77b8754 100644
  static thread_t linux64_svc_thread;	/* linux64_trace: the thread whose system call is in flight, and its number */
  static long long linux64_svc_num;
  
-@@ -3864,7 +3879,7 @@ linux64_thread_bootstrap_return(void)
+@@ -3876,7 +3891,7 @@ linux64_thread_bootstrap_return(void)
  #if PRECISE_USER_KERNEL_TIME
  	recount_enter_user();		/* user time vs system time, as locore's return to user space does */
  #endif
@@ -208,7 +211,7 @@ index bbc634a..77b8754 100644
  		struct linux64_el0_pcpu *pcpu = &linux64_el0_pcpu[linux64_cpu_slot()];
  		if (pcpu->t0 != 0) {
  			unsigned int stat_slot = (unsigned int)cpu_number() & (LINUX64_EL0_CPUS - 1);
-@@ -3901,8 +3916,10 @@ linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cp
+@@ -3913,8 +3928,10 @@ linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cp
  		unsigned int ec = (unsigned int)ESR_EC(esr);
  		unsigned int cls = esr == ~0ULL ? 3 : ec == ESR_EC_SVC_64 ? 0 : ec == ESR_EC_DABORT_EL0 ? 1 : ec == ESR_EC_IABORT_EL0 ? 2 : 4;
  		linux64_el0_stat[stat_slot][0][cls]++;

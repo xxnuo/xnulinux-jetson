@@ -172,14 +172,13 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 index 0867654..6c31f0a 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -557,13 +557,15 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
+@@ -557,14 +557,15 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
  		}
  		os_atomic_store(&linux64_idle_polling[slot], 1, seq_cst);
- 		/* until another CPU signals this one, the timer is due, or the host has an interrupt for Linux to take */
--		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) && !(__builtin_arm_rsr64("ISR_EL1") & 0xc0) &&
-+		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
+ 		/* Poll the IPI and timer, and check for a pending host interrupt if running at EL1. */
+ 		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
 +		    !os_atomic_load(&linux64_net_rx_irq, relaxed) &&
-+		    !(__builtin_arm_rsr64("ISR_EL1") & 0xc0) &&
+ 		    (linux64_el0 || !(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) &&
  		    (now = mach_absolute_time()) < end) {
  			__builtin_arm_yield();
  		}
