@@ -1,0 +1,244 @@
+From: xnulinux
+Subject: [PATCH] linux64: use Linux MAIR indices and inner-shareable coherency on hosted RAM
+
+---
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2125,34 +2125,55 @@
+ 		}
+ 	}
+ 
+-	switch (options & PMAP_MAP_BD_MASK) {
+-	case PMAP_MAP_BD_WCOMB:
+-		if (is_dram_addr(start)) {
+-			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+-		} else {
++	if (linux64_hook) {
++		switch (options & PMAP_MAP_BD_MASK) {
++		case PMAP_MAP_BD_WCOMB:
++			mem_attr = is_dram_addr(start) ?
++			    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) :
++			    ARM_PTE_ATTRINDX(2ULL);
++			mem_attr |= ARM_PTE_SH(SH_INNER_MEMORY);
++			break;
++		case PMAP_MAP_BD_POSTED:
++		case PMAP_MAP_BD_POSTED_REORDERED:
++			mem_attr = ARM_PTE_ATTRINDX(4ULL);
++			break;
++		case PMAP_MAP_BD_POSTED_COMBINED_REORDERED:
++			mem_attr = ARM_PTE_ATTRINDX(2ULL) | ARM_PTE_SH(SH_INNER_MEMORY);
++			break;
++		default:
++			mem_attr = ARM_PTE_ATTRINDX(3ULL);
++			break;
++		}
++	} else {
++		switch (options & PMAP_MAP_BD_MASK) {
++		case PMAP_MAP_BD_WCOMB:
++			if (is_dram_addr(start)) {
++				mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
++			} else {
+ #if HAS_FEAT_XS
+-			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED_XS);
++				mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED_XS);
+ #else /* HAS_FEAT_XS */
+-			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++				mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
+ #endif /* HAS_FEAT_XS */
+ #if DEBUG || DEVELOPMENT
+-			pmap_wcrt_on_non_dram_count_increment_atomic();
++				pmap_wcrt_on_non_dram_count_increment_atomic();
+ #endif /* DEBUG || DEVELOPMENT */
++			}
++			mem_attr |= ARM_PTE_SH(SH_OUTER_MEMORY);
++			break;
++		case PMAP_MAP_BD_POSTED:
++			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED);
++			break;
++		case PMAP_MAP_BD_POSTED_REORDERED:
++			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_REORDERED);
++			break;
++		case PMAP_MAP_BD_POSTED_COMBINED_REORDERED:
++			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++			break;
++		default:
++			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);
++			break;
+ 		}
+-		mem_attr |= ARM_PTE_SH(SH_OUTER_MEMORY);
+-		break;
+-	case PMAP_MAP_BD_POSTED:
+-		mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED);
+-		break;
+-	case PMAP_MAP_BD_POSTED_REORDERED:
+-		mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_REORDERED);
+-		break;
+-	case PMAP_MAP_BD_POSTED_COMBINED_REORDERED:
+-		mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
+-		break;
+-	default:
+-		mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);
+-		break;
+ 	}
+ 
+ 	/* not cacheable and not buffered */
+@@ -2291,7 +2312,7 @@
+ 		    | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_NX | ARM_PTE_PNX
+ 		    | ARM_PTE_AP((prot & VM_PROT_WRITE) ? AP_RWNA : AP_RONA)
+ 		    | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
+-		pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
++		pte |= ARM_PTE_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY);
+ #if __ARM_KERNEL_PROTECT__
+ 		pte |= ARM_PTE_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+@@ -6227,6 +6248,21 @@
+ static unsigned int
+ pmap_el0_attrindx_to_wimg(unsigned int attrindx, pt_entry_t pte)
+ {
++	if (linux64_hook) {
++		if (attrindx == 3) {
++			return VM_WIMG_IO;
++		}
++		if (attrindx == 4) {
++			return VM_WIMG_POSTED;
++		}
++		if (attrindx == 2) {
++			return VM_WIMG_WCOMB;
++		}
++		if (attrindx == 0) {
++			return VM_WIMG_COPYBACK;
++		}
++		return VM_WIMG_USE_DEFAULT;
++	}
+ 	if (attrindx == CACHE_ATTRINDX_DISABLE) {
+ 		return VM_WIMG_IO;
+ 	}
+@@ -6266,7 +6302,8 @@
+ pmap_el0_wimg_supported(unsigned int wimg)
+ {
+ 	return !linux64_el0 || wimg == VM_WIMG_DEFAULT ||
+-	       wimg == VM_WIMG_COPYBACK || wimg == VM_WIMG_USE_DEFAULT;
++	       wimg == VM_WIMG_COPYBACK || wimg == VM_WIMG_INNERWBACK ||
++	       wimg == VM_WIMG_USE_DEFAULT;
+ }
+ 
+ kern_return_t
+@@ -6568,6 +6605,43 @@
+ {
+ 	pt_entry_t pte;
+ 
++	if (linux64_hook) {
++		switch (wimg & (VM_WIMG_MASK)) {
++		case VM_WIMG_IO:
++			pte = is_dram_addr(pa) ?
++			    (ARM_PTE_ATTRINDX(2ULL) | ARM_PTE_SH(SH_INNER_MEMORY)) :
++			    ARM_PTE_ATTRINDX(3ULL);
++			pte |= ARM_PTE_NX | ARM_PTE_PNX;
++			break;
++		case VM_WIMG_POSTED:
++		case VM_WIMG_POSTED_REORDERED:
++			pte = is_dram_addr(pa) ?
++			    (ARM_PTE_ATTRINDX(2ULL) | ARM_PTE_SH(SH_INNER_MEMORY)) :
++			    ARM_PTE_ATTRINDX(4ULL);
++			pte |= ARM_PTE_NX | ARM_PTE_PNX;
++			break;
++		case VM_WIMG_POSTED_COMBINED_REORDERED:
++			pte = ARM_PTE_ATTRINDX(2ULL) | ARM_PTE_SH(SH_INNER_MEMORY) |
++			    ARM_PTE_NX | ARM_PTE_PNX;
++			break;
++		case VM_WIMG_RT:
++		case VM_WIMG_WCOMB:
++			pte = is_dram_addr(pa) ?
++			    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) :
++			    ARM_PTE_ATTRINDX(2ULL);
++			pte |= ARM_PTE_SH(SH_INNER_MEMORY) | ARM_PTE_NX | ARM_PTE_PNX;
++			break;
++		case VM_WIMG_WTHRU:
++		case VM_WIMG_COPYBACK:
++		case VM_WIMG_INNERWBACK:
++		default:
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) |
++			    ARM_PTE_SH(SH_INNER_MEMORY);
++			break;
++		}
++		return pte;
++	}
++
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+ 		// Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
+@@ -9826,7 +9900,7 @@
+ 	pte |= ARM_PTE_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 	pte |= ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
+-	pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
++	pte |= ARM_PTE_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY);
+ 	*ptep = pte;
+ 	FLUSH_PTE();
+ 	PMAP_UPDATE_TLBS(kernel_pmap, LOWGLOBAL_ALIAS, LOWGLOBAL_ALIAS + PAGE_SIZE, false, true);
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -39,6 +39,7 @@
+ #include <vm/vm_pageout.h>
+ 
+ #include <arm/pmap/pmap_internal.h>
++extern unsigned long linux64_hook;
+ 
+ /**
+  * Physical Page Attribute Table.
+@@ -3996,7 +3997,7 @@
+ 			pt_entry_t *ptep = pmap_pte(kernel_pmap, cur_va);
+ 			assert(*ptep == ARM_PTE_EMPTY);
+ 
+-			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
++			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY) |
+ 			    ARM_PTE_TYPE_VALID | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | xprr_perm_to_pte(XPRR_PPL_RW_PERM);
+ 
+ #if __ARM_KERNEL_PROTECT__
+@@ -4087,7 +4088,7 @@
+ 			pt_entry_t *ptep = pmap_pte(kernel_pmap, cur_va);
+ 			assert(*ptep == ARM_PTE_EMPTY);
+ 
+-			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
++			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY) |
+ 			    ARM_PTE_TYPE_VALID | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | xprr_perm_to_pte(XPRR_PPL_RW_PERM);
+ 
+ #if __ARM_KERNEL_PROTECT__
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -925,7 +925,7 @@
+ 
+ 	*ptep = pa_to_pte(paddr) |
+ 	    ARM_PTE_TYPE_VALID |
+-	    ARM_PTE_SH(SH_OUTER_MEMORY) |
++	    ARM_PTE_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY) |
+ 	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) |
+ 	    ARM_PTE_AF |
+ 	    ARM_PTE_AP(AP_RONA) |
+@@ -1089,7 +1089,7 @@
+ 		/* Apply the desired protections to the specified page range */
+ 		for (i = 0; i <= (ARM_TT_L3_INDEX_MASK >> ARM_TT_L3_SHIFT); i++) {
+ 			if ((start <= va) && (va < rounded_end)) {
+-				ptmp = pa_to_pte(pa) | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE_VALID;
++				ptmp = pa_to_pte(pa) | ARM_PTE_AF | ARM_PTE_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY) | ARM_PTE_TYPE_VALID;
+ 				ptmp = ptmp | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
+ 				ptmp = ptmp | ARM_PTE_AP(pte_prot_APX);
+ 				ptmp = ptmp | ARM_PTE_NX;
+@@ -1195,7 +1195,7 @@
+ 					}
+ 					tmplate = (hpa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+ 					    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
+-					    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
++					    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY)
+ 					    | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
+ 
+ #if __ARM_KERNEL_PROTECT__
+@@ -2360,7 +2360,7 @@
+ 
+ 					uint64_t l2_attrs = ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_AF
+ 					    | ARM_TTE_BLOCK_NX | ARM_TTE_BLOCK_AP(AP_RWNA)
+-					    | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
++					    | ARM_TTE_BLOCK_SH(linux64_hook ? SH_INNER_MEMORY : SH_OUTER_MEMORY)
+ 					    | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK)
+ 					    | ARM_TTE_BLOCK_PNX;
+ #if __ARM_KERNEL_PROTECT__

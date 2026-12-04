@@ -23,6 +23,7 @@
 
 struct xnu_hostcall_xlate { uint64_t va, len, out, max; };
 #define XNU_HOSTCALL_XLATE _IOWR('X', 1, struct xnu_hostcall_xlate)
+#define XNU_HOSTCALL_XLATE_ATTR (1ULL << 63)
 struct xnu_hostcall_range { uint64_t va, len; };
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
@@ -154,6 +155,14 @@ int main(void)
 	munmap(mem + 4096, 4096);
 	is("XLATE of 3 pages, the second not mapped", xlate(mem, 3 * 4096, out, 3), -EFAULT);
 	is("XLATE with no output array", xlate(mem, 4096, NULL, 1), -EFAULT);
+	out[0] = ~0ULL;
+	is("XLATE with attr flag on WB page", xlate(mem, 4096, out, 1 | XNU_HOSTCALL_XLATE_ATTR), 0);
+	if (pread(pm, &e, 8, ((uintptr_t)mem) / 4096 * 8) != 8 || !(e >> 63)) {
+		fprintf(stderr, "pagemap has no entry for mem[0]\n");
+		return 2;
+	}
+	is("XLATE attr flag preserves WB PA and clears low bits", out[0] != ((e & ((1ULL << 55) - 1)) * 4096), 0);
+	is("XLATE with attr flag respects page cap (-E2BIG)", xlate(mem, 8192, out, 1 | XNU_HOSTCALL_XLATE_ATTR), -E2BIG);
 
 	is("PIN of 16 pages", range(XNU_HOSTCALL_PIN, mem + 8192, 16 * 4096), 0);
 	is("UNPIN of them", range(XNU_HOSTCALL_UNPIN, mem + 8192, 0), 0);

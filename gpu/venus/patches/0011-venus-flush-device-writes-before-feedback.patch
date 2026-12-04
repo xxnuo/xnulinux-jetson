@@ -1,0 +1,91 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: venus: make device writes host-visible before timeline semaphore feedback signal
+
+Over a transport without DRM timeline syncobjs (such as VN_XNUDRM's simulated
+syncobj), vn_WaitSemaphores takes vn_wait_semaphores_legacy and returns to the
+caller as soon as the CPU observes dst_slot->counter in mapped feedback memory,
+before the host driver's real VkSemaphore signal executes. On platforms where
+the CPU does not snoop the GPU's internal L2 cache (e.g. Tegra234 GA10B's 4 MiB
+GPU L2 cache on Jetson AGX Orin), mem_barrier_before's dstAccessMask = 0 with
+dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT left dirty GPU L2 sectors (such
+as staged IOSurface readback buffers) unflushed in GPU L2 when the 8-byte
+feedback counter copy became visible in DRAM, causing 64-byte stale cacheline
+streaks during WindowServer compositing.
+
+Include VK_PIPELINE_STAGE_HOST_BIT and VK_ACCESS_HOST_READ_BIT |
+VK_ACCESS_HOST_WRITE_BIT in mem_barrier_before so the GPU flushes all prior
+device writes to the host memory domain strictly before copying the feedback
+counter into dst_slot, and use acquire/release atomics when accessing feedback
+slots in vn_feedback.h so ARM64 cores do not reorder subsequent buffer reads
+before observing the feedback counter.
+
+--- a/src/virtio/vulkan/vn_feedback.c
++++ b/src/virtio/vulkan/vn_feedback.c
+@@ -460,8 +460,9 @@ vn_feedback_cmd_record(VkCommandBuffer cmd_handle,
+       .pNext = NULL,
+       /* make pending writes available to stay close to signal op */
+       .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+-      /* no need to make all memory visible for feedback update */
+-      .dstAccessMask = 0,
++      /* vn_wait_semaphores_legacy returns once dst_slot is read on the host */
++      .dstAccessMask =
++         VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
+    };
+ 
+    const VkBufferMemoryBarrier buf_barrier_before = {
+@@ -480,7 +481,9 @@ vn_feedback_cmd_record(VkCommandBuffer cmd_handle,
+    /* host writes for src_slots should implicitly be made visible upon
+     * QueueSubmit call */
+    vn_CmdPipelineBarrier(cmd_handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
++                         VK_PIPELINE_STAGE_TRANSFER_BIT |
++                            VK_PIPELINE_STAGE_HOST_BIT,
++                         0, 1,
+                          &mem_barrier_before, 1, &buf_barrier_before, 0,
+                          NULL);
+ 
+--- a/src/virtio/vulkan/vn_feedback.h
++++ b/src/virtio/vulkan/vn_feedback.h
+@@ -151,35 +151,35 @@ vn_feedback_pool_free(struct vn_feedback_pool *pool,
+ static inline VkResult
+ vn_feedback_get_status(struct vn_feedback_slot *slot)
+ {
+-   return *slot->status;
++   return __atomic_load_n(slot->status, __ATOMIC_ACQUIRE);
+ }
+ 
+ static inline void
+ vn_feedback_reset_status(struct vn_feedback_slot *slot)
+ {
+    assert(slot->type == VN_FEEDBACK_TYPE_EVENT);
+-   *slot->status = VK_EVENT_RESET;
++   __atomic_store_n(slot->status, VK_EVENT_RESET, __ATOMIC_RELEASE);
+ }
+ 
+ static inline void
+ vn_feedback_set_status(struct vn_feedback_slot *slot, VkResult status)
+ {
+    assert(slot->type == VN_FEEDBACK_TYPE_EVENT);
+-   *slot->status = status;
++   __atomic_store_n(slot->status, status, __ATOMIC_RELEASE);
+ }
+ 
+ static inline uint64_t
+ vn_feedback_get_counter(struct vn_feedback_slot *slot)
+ {
+    assert(slot->type == VN_FEEDBACK_TYPE_SEMAPHORE);
+-   return *slot->counter;
++   return __atomic_load_n(slot->counter, __ATOMIC_ACQUIRE);
+ }
+ 
+ static inline void
+ vn_feedback_set_counter(struct vn_feedback_slot *slot, uint64_t counter)
+ {
+    assert(slot->type == VN_FEEDBACK_TYPE_SEMAPHORE);
+-   *slot->counter = counter;
++   __atomic_store_n(slot->counter, counter, __ATOMIC_RELEASE);
+ }
+ 
+ VkResult
