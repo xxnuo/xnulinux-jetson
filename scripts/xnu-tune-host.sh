@@ -10,13 +10,13 @@ XNU_DISK_PARAM_PATH=/sys/module/xnu/parameters/disk
 JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-/var/tmp/xnu-jetson-clocks.conf}
 
 DEFAULT_POLL_US=${DEFAULT_POLL_US:-200}
-ACTIVE_POLL_US=${ACTIVE_POLL_US:-100}
-IDLE_POLL_US=${IDLE_POLL_US:-25}
+ACTIVE_POLL_US=${ACTIVE_POLL_US:-200}
+IDLE_POLL_US=${IDLE_POLL_US:-50}
 THERM_HIGH_MC=${THERM_HIGH_MC:-78000}
 THERM_RECOVER_MC=${THERM_RECOVER_MC:-72000}
 MANAGE_JETSON_CLOCKS=${MANAGE_JETSON_CLOCKS:-auto}
 POLL_INTERVAL=${POLL_INTERVAL:-1}
-ACTIVE_CPU_PCT=${ACTIVE_CPU_PCT:-5}
+ACTIVE_CPU_PCT=${ACTIVE_CPU_PCT:-2}
 ACTIVITY_SAMPLE_S=${ACTIVITY_SAMPLE_S:-0.2}
 RESTORE_ON_EXIT=${RESTORE_ON_EXIT:-1}
 DISK_MIN_FREE_GB=${DISK_MIN_FREE_GB:-15}
@@ -41,11 +41,11 @@ Environment:
   THERM_RECOVER_MC     Thermal hysteresis recovery threshold in mC (default: 72000)
   MANAGE_JETSON_CLOCKS auto|1|0 thermal-safe jetson_clocks management (default: auto)
   JETSON_CLOCKS_STATE  Saved baseline clocks path (default: /var/tmp/xnu-jetson-clocks.conf)
-  ACTIVE_POLL_US       hc_poll_us when XNU + DRM/hostcall active (default: 100)
-  IDLE_POLL_US         hc_poll_us when idle (default: 25)
+  ACTIVE_POLL_US       hc_poll_us when XNU + DRM/virgl/hostcall active (default: 200)
+  IDLE_POLL_US         hc_poll_us when idle (default: 50)
   DEFAULT_POLL_US      hc_poll_us on --restore / daemon exit (default: 200)
   POLL_INTERVAL        Daemon loop interval in seconds (default: 1)
-  ACTIVE_CPU_PCT       xnudrmd/relay CPU% threshold for active state (default: 5)
+  ACTIVE_CPU_PCT       xnudrmd/virgl_render_server/relay CPU% threshold for active state (default: 2)
   RESTORE_ON_EXIT      1 to restore DEFAULT_POLL_US on daemon exit (default: 1)
   DISK_MIN_FREE_GB     Minimum host free GiB before disk_warn=1 (default: 15)
   DISK_WARN_INTERVAL_S Rate-limit seconds for daemon low-disk warnings (default: 300)
@@ -83,9 +83,13 @@ read_max_temp_mc() {
   echo "$max"
 }
 
+list_drm_pids() {
+  pgrep '^(xnudrmd|xm2v-relay|virgl_render_se|virgl-[0-9]+-gpu)' 2>/dev/null || true
+}
+
 read_drm_ticks() {
   local pid stat_line utime stime total=0
-  for pid in $(pgrep -x 'xnudrmd|xm2v-relay' 2>/dev/null || true); do
+  for pid in $(list_drm_pids); do
     [ -r "/proc/$pid/stat" ] || continue
     stat_line=$(cat "/proc/$pid/stat" 2>/dev/null || true)
     [ -n "$stat_line" ] || continue
@@ -104,7 +108,7 @@ sample_drm_cpu_pct() {
   local t0 t1 dt_ticks dt_ms clk_tck
   clk_tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
   t0=$(read_drm_ticks)
-  if [ "$t0" = 0 ] && [ -z "$(pgrep -x 'xnudrmd|xm2v-relay' 2>/dev/null || true)" ]; then
+  if [ "$t0" = 0 ] && [ -z "$(list_drm_pids)" ]; then
     echo 0
     return
   fi

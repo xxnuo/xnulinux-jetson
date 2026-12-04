@@ -86,6 +86,37 @@ check 'xnu-tune-host.sh thermal backoff sets hc_poll_us=0 and restores jetson_cl
 check 'xnu-tune-host.sh reports cpu_gov and jetson_clocks state' \
   grep -q 'cpu_gov=performance jetson_clocks=backed_off' "$T/tune.out"
 
+# xnu-tune-host.sh tracks virgl_render_server / virgl-*-gpu workers and defaults to 200us active / 50us idle
+mkdir -p "$T/vproc/4242"
+printf '1 2 3 4 5 6 7 8 9 10 11 12 13 (virgl-1-gpu_ren) S 1 1 1 0 -1 0 0 0 0 0 500 500 0 0\n' > "$T/vproc/4242/stat"
+echo 50000 > "$R/sys/devices/virtual/thermal/thermal_zone0/temp"
+echo 50 > "$R/sys/module/fki/parameters/hc_poll_us"
+mkdir -p "$R/sys/module/xnu"
+stub pgrep <<'EOF'
+printf '%s\n' "$*" > "$T/pgrep.args"
+echo 4242
+EOF
+sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/virtual/thermal|$R/sys/devices/virtual/thermal|g" \
+    -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/\\\$pid/stat|$T/vproc/\\\$pid/stat|g" \
+  "$REPO/scripts/xnu-tune-host.sh" > "$T/repo/scripts/xnu-tune-host-virgl.sh"
+ACTIVITY_SAMPLE_S=0.01 JETSON_CLOCKS_STATE="$T/jc-state.conf" /bin/bash "$T/repo/scripts/xnu-tune-host-virgl.sh" --once > "$T/tune-virgl-idle.out" 2>&1; s=$?
+check 'xnu-tune-host.sh uses 50us idle poll when virgl workers have zero delta and queries virgl patterns' \
+  eval '[ "$s" = 0 ] && grep -q "state=idle .*drm_cpu_pct=0 target_hc_poll_us=50 hc_poll_us=50" "$T/tune-virgl-idle.out" && grep -qF "virgl_render_se" "$T/pgrep.args" && grep -qF "virgl-[0-9]+-gpu" "$T/pgrep.args"'
+# Verify active state raises hc_poll_us to 200 when virgl worker ticks advance
+stub pgrep <<'EOF'
+if [ ! -e "$T/virgl-ticked" ]; then
+  : > "$T/virgl-ticked"
+else
+  printf '1 2 3 4 5 6 7 8 9 10 11 12 13 (virgl-1-gpu_ren) S 1 1 1 0 -1 0 0 0 0 0 550 550 0 0\n' > "$T/vproc/4242/stat"
+fi
+echo 4242
+EOF
+ACTIVITY_SAMPLE_S=0.05 JETSON_CLOCKS_STATE="$T/jc-state.conf" /bin/bash "$T/repo/scripts/xnu-tune-host-virgl.sh" --once > "$T/tune-virgl-active.out" 2>&1; s=$?
+check 'xnu-tune-host.sh promotes to state=active and hc_poll_us=200 on virgl worker CPU activity' \
+  eval '[ "$s" = 0 ] && grep -q "state=active .*target_hc_poll_us=200 hc_poll_us=200" "$T/tune-virgl-active.out"'
+rm -rf "$R/sys/module/xnu"
+stub pgrep < /dev/null
+
 # ---- 4. macos-dev-tune.sh --dry-run, --srgb, --audio-fix, --status, --revert, and idempotent --dev
 stub defaults <<'EOF'
 case "$*" in
@@ -348,5 +379,59 @@ finally:
     p.wait(timeout=3)
 PY
 check 'xnu-share.sh serves atomic PUT, ETag GET, LOCK/UNLOCK, and PROPFIND cleanly' [ $? = 0 ]
+
+# ---- 7. xnu-selkies.sh Orin (tegra234) encoder fallback & Restart=on-failure
+mkdir -p "$T/selkies/bin" "$T/selkies-run"
+printf '#!/bin/bash\nexit 0\n' > "$T/selkies/bin/selkies"
+chmod +x "$T/selkies/bin/selkies"
+printf '#!/bin/bash\necho "V4L2_PROBE_SHOULD_NOT_RUN" >&2\nexit 1\n' > "$T/selkies/bin/python"
+chmod +x "$T/selkies/bin/python"
+stub systemctl <<'EOF'
+case "${1:-}" in
+  is-active) echo "active" ;;
+esac
+exit 0
+EOF
+stub systemd-run <<'EOF'
+printf '%s\n' "$*" > "$T/systemd-run.args"
+exit 0
+EOF
+stub ss <<'EOF'
+echo "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*"
+EOF
+stub xrandr <<'EOF'
+echo "Screen 0: minimum 8 x 8, current 1920 x 1080, maximum 32767 x 32767"
+echo "DP-1 connected primary 1920x1080+0+0"
+EOF
+stub xwininfo <<'EOF'
+exit 1
+EOF
+printf 'nvidia,p3737-0000+p3701-0005\0nvidia,tegra234\0' > "$T/dt-orin"
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin.out" 2>&1; s=$?
+check 'xnu-selkies.sh selects CPU/CRF backend automatically on Orin (tegra234) with Restart=on-failure' \
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=true$" "$T/selkies-run/run.sh" && grep -q "^RESOLVED_BACKEND=cpu$" "$T/selkies-run/run.sh" && grep -q "^RATE_CONTROL_MODE=crf$" "$T/selkies-run/run.sh" && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run.sh" && grep -q -- "-p Restart=on-failure" "$T/systemd-run.args" && ! grep -q "V4L2_PROBE_SHOULD_NOT_RUN" "$T/selkies-orin.out"'
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false USE_CPU=false \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-hw.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-orin-hw.out" 2>&1; s=$?
+check 'xnu-selkies.sh respects explicit USE_CPU=false override on Orin (tegra234)' \
+  eval '[ "$s" = 0 ] && grep -q "^USE_CPU_FLAG=false$" "$T/selkies-run/run-hw.sh" && grep -q "^RESOLVED_BACKEND=hw$" "$T/selkies-run/run-hw.sh"'
+
+stub xrandr <<'EOF'
+echo "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767"
+echo "HDMI-0 connected primary 3840x2160+0+0"
+EOF
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-4k.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-4k.out" 2>&1; s=$?
+check 'xnu-selkies.sh selects hardware-decodable 4:2:0 and CRF 20,16-40 automatically at 4K' \
+  eval '[ "$s" = 0 ] && grep -q "^VIDEO_FULLCOLOR=false$" "$T/selkies-run/run-4k.sh" && grep -qE "^VIDEO_CRF=20\\\\?,16-40$" "$T/selkies-run/run-4k.sh"'
+SELKIES_USER="$(id -un)" SELKIES_VENV="$T/selkies" ENABLE_HTTPS=false \
+  VIDEO_FULLCOLOR=true VIDEO_CRF="14,5-40" \
+  DT_COMPAT_FILE="$T/dt-orin" RUN_SCRIPT="$T/selkies-run/run-4k-override.sh" HOSTCPUS="0,1" \
+  /bin/bash "$T/repo/tools/hosted/xnu-selkies.sh" start > "$T/selkies-4k-override.out" 2>&1; s=$?
+check 'xnu-selkies.sh respects explicit VIDEO_FULLCOLOR and VIDEO_CRF overrides at 4K' \
+  eval '[ "$s" = 0 ] && grep -q "^VIDEO_FULLCOLOR=true$" "$T/selkies-run/run-4k-override.sh" && grep -qE "^VIDEO_CRF=14\\\\?,5-40$" "$T/selkies-run/run-4k-override.sh"'
 
 finish

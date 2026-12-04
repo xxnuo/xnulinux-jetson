@@ -23,17 +23,18 @@ CERT_REGEN="${CERT_REGEN:-0}"
 MODE="${MODE:-websockets}"
 ENCODER="${ENCODER:-h264enc}"
 USE_CPU="${USE_CPU:-auto}"
+DT_COMPAT_FILE="${DT_COMPAT_FILE:-/proc/device-tree/compatible}"
 CPU_ENCODE_THREADING="${CPU_ENCODE_THREADING:-auto}"
 ENCODE_DRI="${ENCODE_DRI:-auto}"
 RENDER_DRI="${RENDER_DRI:-auto}"
 AUTO_GPU="${AUTO_GPU:-auto}"
 FPS="${FPS:-60}"
 BITRATE="${BITRATE:-35000,2000-100000}"
-VIDEO_CRF="${VIDEO_CRF:-14,5-40}"
+VIDEO_CRF="${VIDEO_CRF:-auto}"
 RATE_CONTROL_MODE="${RATE_CONTROL_MODE:-auto}"
 VIDEO_MIN_QP="${VIDEO_MIN_QP:-8}"
 VIDEO_MAX_QP="${VIDEO_MAX_QP:-20}"
-VIDEO_FULLCOLOR="${VIDEO_FULLCOLOR:-true}"
+VIDEO_FULLCOLOR="${VIDEO_FULLCOLOR:-auto}"
 USE_PAINT_OVER="${USE_PAINT_OVER:-true}"
 PAINT_OVER_JPEG_QUALITY="${PAINT_OVER_JPEG_QUALITY:-95}"
 VIDEO_PAINTOVER_CRF="${VIDEO_PAINTOVER_CRF:-10}"
@@ -46,7 +47,7 @@ AUDIO_BRIDGE="${AUDIO_BRIDGE:-1}"
 AUDIO_PORT="${AUDIO_PORT:-47130}"
 AUDIO_RECV="${AUDIO_RECV:-$SCRIPT_DIR/xnu-audio/xnu-audio-recv.py}"
 UI_TITLE="${UI_TITLE:-xnulinux ($(hostname -s))}"
-RUN_SCRIPT="/run/xnu-selkies-run.sh"
+RUN_SCRIPT="${RUN_SCRIPT:-/run/xnu-selkies-run.sh}"
 
 usage() {
 	local proto="http"
@@ -172,6 +173,40 @@ PY
 	[ "$res" = "ok" ]
 }
 
+is_tegra234() {
+	[ -r "$DT_COMPAT_FILE" ] && tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qx 'nvidia,tegra234'
+}
+
+resolve_quality_profile() {
+	local cur_w="$HEADLESS_WIDTH" cur_h="$HEADLESS_HEIGHT" xrandr_out pixels
+	xrandr_out=$(DISPLAY="$DISPLAY_NUM" xrandr --query 2>/dev/null || true)
+	if [[ "$xrandr_out" =~ current[[:space:]]+([0-9]+)[[:space:]]*x[[:space:]]*([0-9]+) ]]; then
+		cur_w="${BASH_REMATCH[1]}"
+		cur_h="${BASH_REMATCH[2]}"
+	fi
+	pixels=$((cur_w * cur_h))
+
+	if [ "$VIDEO_FULLCOLOR" = "auto" ]; then
+		if [ "$pixels" -gt 3686400 ]; then
+			RESOLVED_FULLCOLOR="false"
+		else
+			RESOLVED_FULLCOLOR="true"
+		fi
+	else
+		RESOLVED_FULLCOLOR="$VIDEO_FULLCOLOR"
+	fi
+
+	if [ "$VIDEO_CRF" = "auto" ]; then
+		if [ "$pixels" -gt 3686400 ]; then
+			RESOLVED_VIDEO_CRF="20,16-40"
+		else
+			RESOLVED_VIDEO_CRF="14,5-40"
+		fi
+	else
+		RESOLVED_VIDEO_CRF="$VIDEO_CRF"
+	fi
+}
+
 # Resolves hardware vs CPU backend and sets:
 #   RESOLVED_USE_CPU, RESOLVED_BACKEND, RESOLVED_PRELOAD,
 #   RESOLVED_ENCODE_DRI, RESOLVED_RENDER_DRI, RESOLVED_AUTO_GPU,
@@ -211,7 +246,7 @@ resolve_encoder_backend() {
 			if [ -f "$NVENC_SHIM" ]; then
 				local try_dri="$pcie_nv_node"
 				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
-				if probe_pixelflux_hw "$codec" "$NVENC_SHIM" "$try_dri" "nvidia" "$VIDEO_FULLCOLOR"; then
+				if probe_pixelflux_hw "$codec" "$NVENC_SHIM" "$try_dri" "nvidia" "${RESOLVED_FULLCOLOR:-$VIDEO_FULLCOLOR}"; then
 					RESOLVED_USE_CPU="false"
 					RESOLVED_BACKEND="nvenc"
 					RESOLVED_PRELOAD="$NVENC_SHIM"
@@ -223,16 +258,21 @@ resolve_encoder_backend() {
 			fi
 		fi
 
-		# Standard Tegra V4L2 (Orin) or desktop GPU probe when Thor NVENC path was not selected.
+		# Standard Tegra V4L2 or desktop GPU probe when Thor NVENC path was not selected.
+		# On Orin (nvidia,tegra234), pixelflux's Tegra V4L2 H264 encoder SIGSEGVs in
+		# tegraH264EncoderDestroy on client STOP_VIDEO; keep software CRF/threading unless USE_CPU=false.
 		if [ "$RESOLVED_USE_CPU" != "false" ]; then
 			if [ "$USE_CPU" = "false" ]; then
 				RESOLVED_USE_CPU="false"
 				RESOLVED_BACKEND="hw"
+			elif is_tegra234; then
+				RESOLVED_USE_CPU="true"
+				RESOLVED_BACKEND="cpu"
 			else
 				local try_dri="" try_auto="true"
 				[ "$ENCODE_DRI" != "auto" ] && try_dri="$ENCODE_DRI"
 				[ "$AUTO_GPU" != "auto" ] && try_auto="$AUTO_GPU"
-				if probe_pixelflux_hw "$codec" "" "$try_dri" "$try_auto" "$VIDEO_FULLCOLOR"; then
+				if probe_pixelflux_hw "$codec" "" "$try_dri" "$try_auto" "${RESOLVED_FULLCOLOR:-$VIDEO_FULLCOLOR}"; then
 					RESOLVED_USE_CPU="false"
 					RESOLVED_BACKEND="tegra"
 					[ "$ENCODE_DRI" != "auto" ] && RESOLVED_ENCODE_DRI="$ENCODE_DRI"
@@ -335,11 +375,12 @@ cmd_start() {
 	sudo systemctl reset-failed xnu-selkies 2>/dev/null || true
 
 	ensure_headless_display
+	resolve_quality_profile
 	ensure_https_cert
 	resolve_encoder_backend
 
 	local run_tmp
-	run_tmp=$(sudo mktemp /run/xnu-selkies-run.XXXXXX)
+	run_tmp=$(sudo mktemp "${RUN_SCRIPT}.XXXXXX")
 	sudo tee "$run_tmp" >/dev/null <<EOF
 #!/bin/bash
 set -euo pipefail
@@ -363,11 +404,11 @@ RESOLVED_RENDER_DRI=$(printf '%q' "$RESOLVED_RENDER_DRI")
 RESOLVED_AUTO_GPU=$(printf '%q' "$RESOLVED_AUTO_GPU")
 FPS=$(printf '%q' "$FPS")
 BITRATE=$(printf '%q' "$BITRATE")
-VIDEO_CRF=$(printf '%q' "$VIDEO_CRF")
+VIDEO_CRF=$(printf '%q' "$RESOLVED_VIDEO_CRF")
 RATE_CONTROL_MODE=$(printf '%q' "$RESOLVED_RC_MODE")
 VIDEO_MIN_QP=$(printf '%q' "$VIDEO_MIN_QP")
 VIDEO_MAX_QP=$(printf '%q' "$VIDEO_MAX_QP")
-VIDEO_FULLCOLOR=$(printf '%q' "$VIDEO_FULLCOLOR")
+VIDEO_FULLCOLOR=$(printf '%q' "$RESOLVED_FULLCOLOR")
 USE_PAINT_OVER=$(printf '%q' "$USE_PAINT_OVER")
 PAINT_OVER_JPEG_QUALITY=$(printf '%q' "$PAINT_OVER_JPEG_QUALITY")
 VIDEO_PAINTOVER_CRF=$(printf '%q' "$VIDEO_PAINTOVER_CRF")
@@ -452,7 +493,8 @@ EOF
 		-p CPUAffinity="$HOSTCPUS" \
 		-p User="$SELKIES_USER" \
 		-p Group="$SELKIES_USER" \
-		-p Restart=no \
+		-p Restart=on-failure \
+		-p RestartSec=2 \
 		/bin/bash "$RUN_SCRIPT"
 
 	local ok=0
@@ -490,12 +532,12 @@ cmd_status() {
 	ss -tln 2>/dev/null | grep -E ":${PORT}[[:space:]]" | sed 's/^/  /' || echo "  (not listening on :$PORT)"
 	local proto="http" host_ip
 	[ "$ENABLE_HTTPS" = "true" ] && proto="https"
-	host_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+	host_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 	[ -n "$host_ip" ] && echo "url: ${proto}://${host_ip}:${PORT}/"
 	echo "display:"
 	DISPLAY="$DISPLAY_NUM" xrandr --query 2>/dev/null | grep -E 'Screen 0| connected' | sed 's/^/  /' || echo "  (DISPLAY=$DISPLAY_NUM unavailable)"
 	echo "modules:"
-	lsmod | grep -E '^(fki|xnu)[[:space:]]' | sed 's/^/  /' || echo "  (none)"
+	lsmod 2>/dev/null | grep -E '^(fki|xnu)[[:space:]]' | sed 's/^/  /' || echo "  (none)"
 	ls -la /dev/xnu-fb 2>/dev/null | sed 's/^/  /' || echo "  missing: /dev/xnu-fb"
 }
 
