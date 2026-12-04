@@ -17,11 +17,11 @@ Orin 和 Thor 继续运行各自已恢复的 ABI 7 KC、配套 `xnu.ko` 和 virg
 | Host call ABI | 版本 `0x4a000001`。私有调用按网络批收、系统盘、稀疏内存和热插盘分配在 `0x4000–0x400a`。公共 `DISK_SYNC=823`，保留上游 CHAN 编号 824。KC 和 `xnu.ko` 成对更新。 | `xnu-patches/include/linux64_abi.h`、`xnu-ko/test/test.c` |
 | 存储 | 系统盘支持 O_DIRECT 分散聚集 I/O、4 KiB TRIM 和稀疏扩容。附加盘支持热插拔、独立刷盘、弹出及重新连接。 | `xnu-patches/0024*`、`0027*`、`kexts/XnuDisk/`、`tools/hosted/xnu-disk.sh` |
 | 网络与身份 | 保留持久 MAC、序列号和 SoC 配置。事件驱动收包支持 64 帧批收与 MTU 9000。宿主支持固定租约、端口转发与 NetworkManager 配合。 | `kexts/XnuEthernet/`、`scripts/vm-net-up.sh`、`scripts/xnulinux-boot.sh` |
-| DRM 与 GPU 通信 | mmap 共享池、并发槽、多 worker 及 ppoll fence 等待。远程渲染支持同机 Unix socket，fork 协议 `0x4a000006`，MSAA 读回校验 staging 容量。 | `fki-ko/fki_hostcall.c`、`kexts/XnuDrm/`、`gpu/xnu-drm/`、`gpu/xnu-m2v-remote/` |
+| DRM 与 GPU 通信 | mmap 共享池、并发槽、多 worker 及 ppoll fence 等待；Thor（`nvidia,tegra264`）coherent UMA dmabuf `PA_WC -> WB` 映射提升、Venus capset v0 缓存及 `XNUDRMD_SLOW_MS` 日志。远程渲染支持同机 Unix socket，fork 协议 `0x4a000006`，MSAA 读回校验 staging 容量。 | `fki-ko/fki_hostcall.c`、`kexts/XnuDrm/`、`gpu/xnu-drm/`、`gpu/xnu-m2v-remote/` |
 | Metal 与 OpenGL | 保留 NVIDIA UMA 零拷贝、NoCopy 和 IOSurface 同步，以及 AppleMetalOpenGLRenderer 所用 SPI、drawable 与写回路径。 | `gpu/xnu-cpu-metal/`、`kexts/XnuDrm/` |
-| 视频 | guest VideoToolbox 插件经 xnudrmd 使用 NVIDIA NVDEC 硬解，衔接 IOSurface 呈现。`65da99b` 保留 Orin 的 HEVC 硬解及回退处理，配套宿主记录 NVDEC 转换、复制耗时。 | `gpu/xnu-video-decoder/`、`gpu/xnu-drm/`、`tools/hosted/xnu-nvdec-bridge.sh` |
-| 显示与输入 | XFB2 双缓冲、脏行检测和 mmap/poll 驱动 SDL viewer。支持原生 4K、动态 HiDPI、显示热插拔、evdev 转发及活跃时 1000 Hz HID 轮询。 | `kexts/XnuDisplay/`、`kexts/XnuInput/`、`tools/hosted/xnu-sdl-viewer.c` |
-| 桌面服务 | Selkies/NVENC 按 Orin、Thor 调优；CoreAudio 走 UDP，保留蓝牙服务。提供 WebDAV、sRGB 和宿主 CPU/时钟调优工具。 | `tools/hosted/`、`scripts/xnu-stack.sh`、`scripts/xnu-tune-host.sh` |
+| 视频 | guest VideoToolbox 插件经 xnudrmd 使用 NVIDIA NVDEC 硬解，衔接 IOSurface 呈现。`65da99b` 保留 Orin HEVC 修复；`xnudrmd_nvdec` 采用 `FLUSH_START` + 脱离锁有界异步关闭（`XNUDRM_NVDEC_TEARDOWN_TIMEOUT_MS`）与无锁 `owner_client` `drop_client` 隔离，避免 `nvv4l2decoder` 阻塞 `shm_worker`。 | `gpu/xnu-video-decoder/`、`gpu/xnu-drm/`、`tools/hosted/xnu-nvdec-bridge.sh` |
+| 显示与输入 | XFB2 双缓冲、脏行检测和 mmap/poll 驱动 SDL viewer。支持原生 4K、动态 HiDPI、显示热插拔、evdev 转发及活跃时 1000 Hz HID 轮询；`xnulinux-boot.sh` 按 `xrandr` 自动识别刷新率并在 >1440p 默认 60 Hz，`XnuDisplay::awaitFrame()` 防止连续重帧中断活锁。 | `kexts/XnuDisplay/`、`kexts/XnuInput/`、`tools/hosted/xnu-sdl-viewer.c`、`scripts/xnulinux-boot.sh` |
+| 桌面服务 | Selkies/NVENC 按 Orin、Thor 调优；CoreAudio 走 UDP，保留蓝牙服务；宿主 QoS 均衡（`xnudrmd` / `xnu-display` / `xnu-selkies` `CPUWeight=150` `Nice=-2`、`virgl_render_server` `Nice=0`、`xnu-tune-host` `CPUWeight=20` `Nice=10`）。 | `tools/hosted/`、`scripts/xnu-stack.sh`、`scripts/xnu-tune-host.sh` |
 | 双向剪贴板 | `CLIP_SYNC=1` 默认启用。host 先启动同步服务，guest Aqua LaunchAgent 同步 UTF-8 文本与 PNG。新镜像在制盘时安装，已有镜像可用安装脚本。 | `tools/hosted/xnu-clip-sync.py`、`tools/hosted/xnu-clip-guest.pl`、`tools/hosted/install-clip-guest.sh`、`tests/scripts/ux-ops.test.sh` |
 | 制盘、启动与发布 | 保留本地镜像内容和蓝牙配置，同时采用上游的输出目录原子发布、挂载清理、内建 FKI 识别和 `--disk`。发布归档校验使用本项目的 kext 清单。 | `scripts/mk-macvm-disk.sh`、`scripts/xnulinux-boot.sh`、`scripts/check-release-archive.py` |
 

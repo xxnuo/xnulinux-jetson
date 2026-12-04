@@ -44,14 +44,17 @@ desktop: `loginwindow`, `WindowServer`, Dock, Finder, Safari, Chrome, and GPU-ac
   - `XnuDisk` `O_DIRECT` zero-copy scatter-gather (`SG`) + `TRIM/UNMAP` (`0024`) + `doSynchronize` `vfs_fsync`;
     `XnuEthernet` persistent MAC, event-driven 64-frame batch RX, and jumbo MTU 9000.
   - `fki_hostcall` 8-slot mmap SHM pool (`24 MiB` max payload), multi-worker `xnudrmd` with `ppoll` fence waiting,
+    Thor coherent UMA `PA_WC -> WB` dmabuf promotion, Venus capset v0 caching, bounded lock-free NVDEC teardown,
     and `metal2vulkan` NVIDIA UMA (`Orin`/`Thor`/`GB10`/`Tegra`) + safe `NoCopy` / `IOSurface` sync.
   - `gpu/xnu-m2v-remote` extended with same-host `AF_UNIX` loopback (`unix:PATH`) and 8 MiB socket buffers alongside
     upstream remote rendering fixes.
 - **Hosted Desktop, HiDPI, Audio, Streaming & Ops Tooling**:
-  - Zero-copy `/dev/xnu-fb` mmap/poll device + dynamic HiDPI (`FB_WIDTH`/`FB_HEIGHT`/`FB_HIDPI`) + L1-hot row-hash
-    dirty copy in `XnuDisplay`; 1000 Hz reusable-descriptor `XnuInput`; `xnu-sdl-viewer` + `xnu-evdev-forward.py`;
-    Selkies/NVENC desktop streaming (`tools/hosted/xnu-selkies.sh`), CoreAudio UDP bridge (`tools/hosted/xnu-audio/`),
-    clipboard sync (`xnu-clip-sync.py`), WebDAV share (`xnu-share.sh`), persistent identity/networking
+  - Zero-copy `/dev/xnu-fb` mmap/poll device + dynamic HiDPI (`FB_WIDTH`/`FB_HEIGHT`/`FB_HIDPI`), `xrandr`-aware
+    `FB_HZ` (>1440p defaults to 60 Hz), and `awaitFrame()` anti-livelock + L1-hot row-hash dirty copy in `XnuDisplay`;
+    1000 Hz reusable-descriptor `XnuInput`; `xnu-sdl-viewer` + `xnu-evdev-forward.py`; balanced host QoS weights
+    (`xnudrmd`/`xnu-display`/`xnu-selkies` vs `xnu-tune-host`), Selkies/NVENC desktop streaming
+    (`tools/hosted/xnu-selkies.sh`), CoreAudio UDP bridge (`tools/hosted/xnu-audio/`), clipboard sync
+    (`xnu-clip-sync.py`), WebDAV share (`xnu-share.sh`), persistent identity/networking
     (`scripts/vm-net-up.sh`, `scripts/xnu-stack.sh`, `scripts/xnu-tune-host.sh`, `scripts/macos-dev-tune.sh`).
 
 ### Jetson Quick Start

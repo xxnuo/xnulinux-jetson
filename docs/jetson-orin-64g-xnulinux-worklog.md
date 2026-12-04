@@ -482,3 +482,30 @@ fki: xnu: no L1 table for the top window
   - **`#109` seqlock 与补丁重编号核验**：验证 [`xnu-ko/xnu_main.c`](file:///home/xxnuo/projects/xnulinux/xnu-ko/xnu_main.c) `fb_fn` 末尾 8 字节 seqlock 与 [`fb2png.py`](file:///home/xxnuo/projects/xnulinux/tools/hosted/fb2png.py)（72B `4x4` 测试帧输出合法 73B PNG）、[`xnu-sdl-viewer.c`](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-sdl-viewer.c)、[`xnu-stream-server.c`](file:///home/xxnuo/projects/xnulinux/tools/hosted/xnu-stream-server.c) 兼容；核对 `0019`（上游 `cheaper-system-calls`）/`0020`（`mpidr-aff2`）/`0021`（`emulate-sha3`）与原 `dev` 内容字节级一致。
   - **全量回归套件通过**：`xnu-ko/test/run.sh` **66/66**、`gpu/xnu-drm/test/run.sh` **24/24**、`tests/scripts/run.sh` 全套件（含 `ux-ops.test.sh` 27/27、`xnulinux-boot.test.sh` 32/32、`vm-xnu-rebuild.test.sh` 11/11 等）、`tests/xnu-patches/hunks.py` 与 `make -C tools/hosted all` 全部通过。
 - **`dev` 与 `main` 树一致性**：`dev` 在保留 `1226685` 原 80 笔历史之上通过 `Merge upstream/main (449d055) into dev and sync with main`（`ef5e95b`）对齐，经 `git diff dev..main` 确认与 `main` 文件树 100% 一致（后续仅随本工作日志更新再同步 cherry-pick）。
+
+---
+
+## 20. Thor 4K 窗口拖拽卡顿、120Hz 失配与 NVDEC 关闭阻塞修复（2026-12-04）
+
+### 20.1 根因定位
+
+1. **Thor OpenRM `dmabuf` 无缓存页读回退化（31x）**：在 Jetson AGX Thor（`nvidia,tegra264`，OpenRM 595.78）上，`vkMapMemory` 对 Vulkan `memoryTypes[1]`（`0x7`）和 `memoryTypes[2]`（`0xf`）均映射为一致性 `MT_NORMAL`（`18.54–19.64 GB/s`，单帧 33.18 MiB 4K 读回 `1.69–1.79 ms`，20x16 MiB GPU->CPU 一致性校验 0 错误）；但 OpenRM `dma_buf_mmap` 无条件将导出的 dmabuf VMA 设为 `MT_NORMAL_NC`（实测 `0.62 GB/s`，单线程 `53.22 ms` / 4 线程 `~13.3 ms`，导致 4K 桌面空闲 `XnuDisplay: waits: pixels mean` 达 `15300–16336 us`）。
+2. **`FB_HZ` 120 Hz 失配与 `awaitFrame()` 活锁**：`XnuDisplay` 默认 `120 Hz`（`8.33 ms` 预算），而 Thor HDMI 与 Selkies 均以 `60 Hz` 输出；高负载拖拽期间连续收到 `fCopyNext` 会触发 `awaitFrame()` 连续丢帧中止，进一步扩大拖拽延迟（`pixels mean` `26237 us`，`421` 次超时丢帧）。
+3. **NVDEC `nvv4l2decoder` 部分流关闭死锁**：客体 Safari 打开网页触发视频解码探测并在收到 `V4L2_EVENT_SOURCE_CHANGE` 前销毁会话时，`libgstnvvideo4linux2.so` 在持有 `GST_PAD_STREAM_LOCK` 的状态下以 `usleep(10000)` 轮询 `VIDIOC_DQEVENT`，同时 `gpu/xnu-drm/xnudrmd_nvdec.c` 持 `g_sess[i].mu` 执行 `GST_STATE_NULL`、`xnudrmd_nvdec_drop_client()` 在每次 `XNUDRM_CLOSE` 遍历加锁全部槽位，最终将 `xnudrmd` 8 个 `shm_worker` 全部卡死并引发客体 `XnuDrm: host call failed (-110)` 与连接失联。
+4. **宿主桌面服务 QoS 失衡**：初版 QoS 过度压低渲染 worker 优先级导致拖拽时 `WindowServer` 饥饿；随后均衡调整为关键显示/流媒体链路适度优先、render server 保持标准调度、后台调优任务让出 CPU。
+
+### 20.2 修复改动
+
+- **dmabuf 映射与 Venus capset 缓存（`gpu/xnu-drm/xnudrmd_virgl.c`、`gpu/xnu-drm/test/virgl.c`）**：通过 `detect_coherent_uma_dmabuf()` 识别 `nvidia,tegra264`（支持 `XNUDRMD_COHERENT_UMA=1/0` 覆盖）并结合 `virgl_renderer_resource_get_map_info()`，在 coherent UMA 下将 `PA_WC` 提升为 `WB`（严格保留 `PA_DEV`）；新增 Venus capset v0 缓存及 `XNUDRMD_SLOW_MS`（默认 `500 ms`）慢操作日志。
+- **自动 `FB_HZ` 与 `awaitFrame()` 防活锁（`scripts/xnulinux-boot.sh`、`kexts/XnuDisplay/XnuDisplay.cpp`）**：`parse_xrandr_active_hz()` / `resolve_fb_hz()` 自动读取 `xrandr` 当前 `*` 刷新率，并在 `>1440p`（`>3686400` 像素）且未显式指定 `FB_HZ` 时默认设为 `60 Hz`；`XnuDisplay::awaitFrame()` 引入 `fAwaitAborts` 与 `fLastCopyDone`，禁止连续被 `newer` 打断造成扫描输出活锁（`XnuDisplay.cpp` 改动将在下次 `kc.bin` 重建后生效）。
+- **NVDEC 脱离锁有界异步关闭与无锁隔离（`gpu/xnu-drm/xnudrmd_nvdec.c`、`gpu/xnu-drm/test/nvdec_unit.c`）**：引入引用计数的 `struct nvdec_cb_ctx`（`in_flight` / `drain_cv`），关闭时先在锁外发送 `FLUSH_START` + `EOS` 并交由有界异步线程执行释放（`XNUDRM_NVDEC_TEARDOWN_TIMEOUT_MS`，默认 `2000 ms`）；通过原子 `owner_client` 与 `g_active_sessions` 使 `xnudrmd_nvdec_drop_client()` 对非 NVDEC 客户端零锁跳过。
+- **宿主 QoS 均衡（`scripts/xnulinux-boot.sh`、`scripts/xnu-stack.sh`、`tools/hosted/xnu-display.sh`、`tools/hosted/xnu-selkies.sh`）**：`xnudrmd`、`xnu-display`、`xnu-selkies` 设为 `CPUWeight=150` / `Nice=-2`，`virgl_render_server` 设为 `Nice=0`（`XNUDRMD_RENDERER_NICE=0`），`xnu-tune-host` 设为 `CPUWeight=20` / `Nice=10`。
+
+### 20.3 Thor 实测与回归验证
+
+| 验证项 | 修复前 | 修复后 |
+|---|---:|---:|
+| Thor 4K 空闲 `XnuDisplay: waits: pixels mean` | `15300–16336 us` | **`2890–3272 us`**（`0 skipped`） |
+| Thor 4K 拖拽 `XnuDisplay: waits: pixels mean` | `26237 us`（`421` late） | **`4509 us`**（峰值 `51–55 fps`，`0 sched wake>20ms`） |
+| Thor NVDEC H.264/HEVC 部分流销毁 / `drop_client` | 阻塞 `shm_worker`，`-110` 超时 | **`0.55–0.65 ms`**；非相关 `drop_client` **`0.00 ms`** |
+| 单元测试与脚本套件 | — | `tests/scripts/run.sh` 全通过（`xnulinux-boot` 67/67、`ux-ops` 39/39）；`gpu/xnu-drm/test/run.sh` 24/24；`test-virgl` 17/17；Thor `test-nvdec` 全通过 |
