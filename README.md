@@ -5,8 +5,7 @@ NVIDIA Jetson AGX Orin (64GB) & Jetson AGX Thor (128GB) edition of
 L4T/Tegra Linux by loading XNU as a kernel module (`xnu.ko`) alongside `fki.ko` with no hypervisor between them.
 
 > **Branches & Upstream Sync**
-> - **`main`**: Tracks [`upstream/main`](https://github.com/AFK-surf/xnulinux) (`449d055`) with all Jetson bring-up,
->   sparse memory/balloon, I/O/GPU performance, and hosted desktop improvements organized into clean per-feature commits.
+> - **`main`**: Selectively integrates upstream changes. The [Jetson difference list](docs/jetson-upstream-delta.md) records the upstream revision, local adaptations, and deferred changes.
 > - **`dev`**: Active development / hardware integration branch (`jetson` legacy integration history).
 > - **Upstream contributions**: Split into standalone Draft PRs `#114`–`#134` with hardware benchmarks & review overview
 >   in [AFK-surf/xnulinux#135](https://github.com/AFK-surf/xnulinux/issues/135) and detailed bring-up logs in

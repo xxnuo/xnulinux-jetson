@@ -3,8 +3,10 @@
 
 本记录追踪 Jetson AGX Orin（64GB）与 Jetson AGX Thor（128GB）适配过程中反哺上游 `AFK-surf/xnulinux` 的拆分与提交状态。
 
-- **本仓库分支结构**：`main` 基于 `upstream/main`（`449d055`）按功能整理为线性提交；`dev` 保留原 `jetson` 80 笔完整开发历史并合入 `upstream/main`（`449d055`）与 `main` 保持文件树一致。
+- **提交这批 PR 时的分支结构**：`main` 基于 `upstream/main`（`449d055`）按功能整理为线性提交；`dev` 保留原 `jetson` 80 笔完整开发历史并合入 `upstream/main`（`449d055`）与 `main` 保持文件树一致。
 - **上游提交状态**：已将全部 21 个可上游化特性分别整理为基于 `upstream/main`（`449d055`）的独立分支，推送至 fork [`xxnuo/xnulinux`](https://github.com/xxnuo/xnulinux)，并创建 Draft PR `#114`–`#134` 及总览讨论 Issue [#135](https://github.com/AFK-surf/xnulinux/issues/135)（含真机实测与性能回退/边界说明）。
+
+当前分支差异与上游同步基线见 [Jetson 改动清单](jetson-upstream-delta.md)。
 
 ## 1. 已提交上游 Draft PR 一览（`#114`–`#135`）
 
