@@ -7,6 +7,7 @@ rebases. The images are made here (mkmacho.py), the chains walked by a reader of
 
     python3 tests/kclink/test_macho.py
 """
+import hashlib
 import os
 import struct
 import sys
@@ -150,6 +151,25 @@ class Reading(unittest.TestCase):
         own = macho.Image(bytearray(at) + inner, at, at)
         self.assertEqual(own.va_to_off(VA + 0x200004), at + 3 * PAGE + 4)
         self.assertEqual(own.exports(), img.exports())
+
+    def test_corecrypto_digest_uses_loaded_bytes_and_zero_fill(self):
+        name = b'com.apple.kec.corecrypto'.ljust(32, b'\0')
+        entry = struct.pack('<IIQQII', LC_FILESET_ENTRY, 32 + len(name), VA + PAGE, PAGE, 32, 0) + name
+        first = macho.Segment(name='__DATA', vmaddr=VA + PAGE, vmsize=16, fileoff=2 * PAGE, filesize=8, prot=3)
+        second = macho.Segment(name='__TEXT', vmaddr=VA + 2 * PAGE, vmsize=8, fileoff=2 * PAGE + 16, filesize=8)
+        commands = first.pack() + second.pack() + entry
+        top = macho.HEADER.pack(macho.MH_MAGIC_64, macho.CPU_TYPE_ARM64, 2, macho.MH_FILESET, 3, len(commands), 0, 0)
+        data = bytearray(3 * PAGE)
+        data[:len(top + commands)] = top + commands
+        first.filesize = 16
+        first.fileoff = PAGE   # The loader uses the top-level file offset.
+        nested = first.pack() + second.pack()
+        header = macho.HEADER.pack(macho.MH_MAGIC_64, macho.CPU_TYPE_ARM64, 2, macho.MH_KEXT_BUNDLE, 2, len(nested), 0, 0)
+        data[PAGE:PAGE + len(header + nested)] = header + nested
+        data[2 * PAGE:2 * PAGE + 24] = b'X' * 8 + b'unmapped' + b'Y' * 8
+        self.assertEqual(macho.corecrypto_loaded_sha256(data),
+                         hashlib.sha256(b'X' * 8 + bytes(8) + b'Y' * 8).hexdigest())
+        self.assertRaisesRegex(ValueError, 'outside the collection', macho.corecrypto_loaded_sha256, data[:2 * PAGE])
 
 
 class Writing(unittest.TestCase):

@@ -36,13 +36,32 @@ if [ "$want" != "$have" ]; then
 	echo "this kit links $(kit kernelcache) (sha256 $want); ${2:-$(kit ipsw)} is another one ($have)" >&2; exit 1
 fi
 
-( cd "$KIT" && python3 "$POC/scripts/kclink/kclink.py" "$KC" kernel.macho "$OUT" --keep $(kit keep) \
+if [ -d "$OUT" ] || [ -d "$OUT.corecrypto.sha256" ]; then
+	echo "expected files at $OUT and $OUT.corecrypto.sha256" >&2; exit 1
+fi
+STAGE=$(mktemp -d "$(dirname "$OUT")/.apple-kc.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+LINKED=$STAGE/$(basename "$OUT")
+( cd "$KIT" && python3 "$POC/scripts/kclink/kclink.py" "$KC" kernel.macho "$LINKED" --keep $(kit keep) \
 	--native $(kit native) --rebind $(kit rebind) > "$W/kclink.log" 2>&1 ) ||
 	{ tail -5 "$W/kclink.log" >&2; echo "kclink failed: $W/kclink.log" >&2; exit 1; }
-grep -E "^wrote" "$W/kclink.log" || true
 # AMFI of 27.2 expects platform version 27; the system disks the kit was made for carry 26 (scripts/kc-amfi-platform.py)
-python3 "$POC/scripts/kc-amfi-platform.py" "$OUT" "${AMFI_PLATFORM:-$(kit amfi_platform)}"
+python3 "$POC/scripts/kc-amfi-platform.py" "$LINKED" "${AMFI_PLATFORM:-$(kit amfi_platform)}"
+# Let callers pass the digest of the final linked corecrypto to the EL0 loader.
+PYTHONPATH="$POC/scripts/kclink" python3 - "$LINKED" > "$LINKED.corecrypto.sha256" <<'PY'
+from mmap import ACCESS_READ, mmap
+import sys
+
+from macho import corecrypto_loaded_sha256
+
+with open(sys.argv[1], 'rb') as kc, mmap(kc.fileno(), 0, access=ACCESS_READ) as buf:
+    print(corecrypto_loaded_sha256(buf))
+PY
+mv -f "$LINKED" "$OUT"
+mv -f "$LINKED.corecrypto.sha256" "$OUT.corecrypto.sha256"
 if [ -n "$INSTALL" ]; then
-	sudo install -m 644 "$OUT" "$INSTALL"; OUT=$INSTALL	# (not &&: a failed install must stop here, not go on to "boot it")
+	sudo install -m 644 "$OUT" "$INSTALL"
+	sudo install -m 644 "$OUT.corecrypto.sha256" "$INSTALL.corecrypto.sha256"
+	OUT=$INSTALL
 fi
 echo "kernel collection with Apple's kexts: $OUT (boot it: IMAGE=xnu/$(basename "$OUT") scripts/xnulinux-boot.sh)"

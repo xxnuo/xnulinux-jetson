@@ -4,6 +4,7 @@ objects), their load commands, segments, sections and symbols, and the chained f
 (DYLD_CHAINED_PTR_64_KERNEL_CACHE) and of a kernel linked with threaded rebases (__TEXT,__thread_starts).
 
 Formats as <mach-o/loader.h>, <mach-o/nlist.h>, <mach-o/fixup-chains.h> and <mach-o/arm64/reloc.h> define them."""
+import hashlib
 import struct
 
 MH_MAGIC_64 = 0xfeedfacf
@@ -147,6 +148,30 @@ class Image:
         return {n: v for n, t, s, d, v in self.symbols()
                 if not t & N_STAB and t & N_EXT and (t & N_TYPE) in (N_SECT, N_ABS)}
 
+
+def corecrypto_loaded_sha256(buf):
+    """Hash corecrypto's unmodified loaded segments in the order used by xnu.ko."""
+    kc = Image(buf)
+    offsets = [off for name, _, off in kc.entries if name == 'com.apple.kec.corecrypto']
+    if kc.filetype != MH_FILESET or len(offsets) != 1:
+        raise ValueError('expected one corecrypto entry in a kernel collection')
+    digest = hashlib.sha256()
+    for seg in Image(buf, offsets[0]).segments:
+        if not seg.filesize:
+            continue
+        # Match xnu.ko's loaded span: readable segments and zero fill only in writable segments.
+        top = next((s for s in kc.segments if s.name != '__PAGEZERO' and s.initprot & 1
+                    and s.vmaddr <= seg.vmaddr
+                    and seg.vmaddr + seg.filesize <= s.vmaddr + (s.vmsize if s.initprot & 2 else s.filesize)), None)
+        if top is None or top.fileoff + top.filesize > len(buf):
+            raise ValueError(f'corecrypto segment {seg.name} is outside the collection')
+        delta = seg.vmaddr - top.vmaddr
+        on_disk = min(seg.filesize, max(0, top.filesize - delta))
+        if on_disk:
+            start = top.fileoff + delta
+            digest.update(buf[start:start + on_disk])
+        digest.update(bytes(seg.filesize - on_disk))
+    return digest.hexdigest()
 
 # Chained fixups of a kernel collection: DYLD_CHAINED_PTR_64_KERNEL_CACHE, 4-byte stride
 #   target:30 (offset from the collection's header)  cacheLevel:2  diversity:16  addrDiv:1  key:2  next:12  isAuth:1
