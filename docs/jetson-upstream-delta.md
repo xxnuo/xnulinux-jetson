@@ -33,9 +33,9 @@
 | 1 | 离线制盘及清理 `806a32d`、`db20899`、`5699502`、`4a9ff2d` | `c4f7d00` 已同步两个 PureDarwin 脚本的 `hdiutil` stderr 修正，两文件与上游逐字节一致。macOS 制盘保留蓝牙策略和剪贴板 LaunchAgent。离线工厂的历史接口无需重引。 |
 | 2 | FKI 边界整理 `e2d99dd` | 单独评估移除 `CONFIG_L4H` 后端，Jetson 使用 `fki_arm64`。保留 VHE、VBAR、稀疏内存及 Jetson 自己的仓库约定。上游 CI 禁止全仓出现 L4H 名称，会连历史文档一起检查，可与运行时代码分开处理。 |
 | 3 | 字节通道 `7efcad2`、`43a7b5a`、`150fb6c` | 优先采用上游通道、断线重连、EOF 和测试，同时移植 CPU 0 事件与控制台消费者。公共 CHAN=824 已预留。上游最终 `FKI_VERSION=5`，本地为 3；`xnu.ko` 要求精确匹配。对照实际接口选择 fork 兼容版本，配套验证 built-in FKI 和模块。保留宿主 hostcall 共享池、网络 IRQ 及 Linux 上下文刷盘。 |
-| 4 | 开源网络和 NFS `de1e95e`、`8286d34` | Apple KC 可用 `WITH_NFS=1 scripts/vm-xnu-rebuild.sh` 加入上游固定版本的 triggers 和 NFS，保留 Jetson `kcc.py` 的指令集设置。两机均已完成 NFSv3 挂载和双向读写。free-KC 的 IONetworkingFamily、corecrypto KPI 和打包仍需配套审查。free-KC 清单还引用 XnuChan、XnuEthernet，故排在通道之后。保留 Jetson 编译目标、持久 MAC 和批量 RX。分别验证 free-KC 和 Apple KC 的链接、启动及 NFS 读写。上游末态已移除配套 `mount_nfs` 工具。 |
+| 4 | 开源网络和 NFS `de1e95e`、`8286d34` | Apple KC 可用 `WITH_NFS=1 scripts/vm-xnu-rebuild.sh` 加入上游固定版本的 triggers 和 NFS，保留 Jetson `kcc.py` 的指令集设置。两机均已完成 NFSv3 挂载和双向读写。Orin 的 16 MiB HTTP 下载吞吐中位数在候选 KC 下为 79.2 MiB/s，恢复原部署后为 210.5 MiB/s。网络性能验收未通过，原因待交替复测，暂缓默认部署候选 KC。free-KC 的 IONetworkingFamily、corecrypto KPI 和打包仍需配套审查。free-KC 清单还引用 XnuChan、XnuEthernet，故排在通道之后。保留 Jetson 编译目标、持久 MAC 和批量 RX。分别验证 free-KC 和 Apple KC 的链接、启动及 NFS 读写。上游末态已移除配套 `mount_nfs` 工具。 |
 | 5 | 发布工作流 `ecdf8e5` | 归档校验已移植。同步 `KERNELCACHE_SHA256`、构建产物及复用工作流，按实际 native kext 清单校验。先在手动构建中检查归档，之后再启用 `v*` tag 自动发布。 |
-| 6 | virglrenderer `7c846a3` | 值得优先试验的 GPU 依赖更新。上游固定 `7b0f9d6a` 和 Venus protocol `1.1.3`，本地是 `1.2.0`；保留 process worker。目标是让支持的驱动暴露 `VK_KHR_maintenance8`。独立比较冷编译、热启动、并发客户端与桌面帧时间，然后再评估 IOSurface。 |
+| 6 | virglrenderer `7c846a3` | 暂缓切换默认值。仓库构建版本是 `1.2.0`，双机部署为 `1.3.0`。上游 `7b0f9d6a` 配 Venus protocol `1.1.3` 可暴露 `VK_KHR_maintenance8`。Thor 同一 KC 下的桌面呈现间隔 P95 由 23.6–24.0 ms 变为 24.3 ms；Orin 首轮宿主 CPU 开销波动较大。保留 process worker。 |
 | 7 | IOSurface 原页导入 `dc59f5a` | 采用上游 guest blob、页面持有期和纹理导入测试。能力、对齐、格式或 plane 不满足时回到本地路径。保留 `XNUDRM_MAX_MSG=20 MiB`（上游 8 MiB）、16K/4K 映射、GPU 写回和远程 staging。验证 OpenGL、NVDEC 多平面、MSAA、释放后重用和 4K 显示。 |
 | — | `8356360`、`157c7e6`、`39a75ea` 与后续清理 `4a9ff2d` | `--disk` 已移植。上游末态不再提供 `--bundle`、broker/agent 和会话启动链；跳过这些中间实现。保留本地桌面、音频和运维工具。 |
 
