@@ -1,0 +1,54 @@
+From: xnulinux
+Subject: [PATCH] linux64: mach_absolute_time's trap is answered at the vector
+
+Where the timebase is the counter scaled (droidvm-timebase-hz), user space has no timebase of its own and takes
+mach_absolute_time through its trap: 270 ns alone on a Cortex-X925, 470 ns with four CPUs at it. The vector for an
+exception from EL0 answers that trap itself: ml_get_timebase() with three registers saved, and back.
+The per-class exception counts (linux64_el0_stat) do not include it.
+
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -592,6 +592,33 @@
+ Llinux64_el0_entry:
+ 	sub		sp, sp, #LINUX64_EL0_FRAME
+ 	stp		x0, x1, [sp, #0]
++	// mach_absolute_time's trap (w16 = MACH_ARM_TRAP_ABSTIME) is answered here: ml_get_timebase(), nothing else saved
++	mrs		x0, ESR_EL1
++	lsr		x0, x0, #26
++	cmp		x0, #0x15							// ESR_EC_SVC_64
++	ccmn	w16, #3, #0, eq
++	b.ne	1f
++	stp		x2, x3, [sp, #16]
++	mrs		x0, CNTVCT_EL0
++	adrp	x1, _ml_timebase_scale_num@PAGE
++	ldr		w1, [x1, _ml_timebase_scale_num@PAGEOFF]
++	adrp	x2, _ml_timebase_scale_den@PAGE
++	ldr		w2, [x2, _ml_timebase_scale_den@PAGEOFF]
++	udiv	x3, x0, x2							// timebase_from_counter()
++	msub	x0, x3, x2, x0
++	mul		x3, x3, x1
++	mul		x0, x0, x1
++	udiv	x0, x0, x2
++	add		x0, x0, x3
++	ldr		x1, [sp, #LINUX64_EL0_FRAME]		// the thread (linux64_el0_run's block)
++	ldr		x1, [x1, ACT_CPUDATAP]
++	ldr		x1, [x1, CPU_BASE_TIMEBASE]
++	add		x0, x0, x1
++	ldp		x2, x3, [sp, #16]
++	ldr		x1, [sp, #8]
++	add		sp, sp, #LINUX64_EL0_FRAME
++	eret
++1:
+ 	mov		x1, #0
+ Llinux64_el0_common:
+ 	stp		x2, x3, [sp, #16]
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -338,6 +338,7 @@
+ 	DECLARE("CPU_RESET_HANDLER", offsetof(cpu_data_t, cpu_reset_handler));
+ 	DECLARE("CPU_PHYS_ID", offsetof(cpu_data_t, cpu_phys_id));
+ 	DECLARE("CPU_TPIDR_EL0", offsetof(cpu_data_t, cpu_tpidr_el0));
++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
+ 
+ #ifdef APPLEEVEREST
+ 	DECLARE("PER_CPU_MASTER", offsetof(cpu_data_t, cluster_master));
