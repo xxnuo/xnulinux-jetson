@@ -72,6 +72,17 @@ with tempfile.TemporaryDirectory() as tmp:
     kit = Path(tmp, 'apple-kc-kit.tar.gz')
     archive(kit, files)
     check(kit)
+    nfs_files = files.copy()
+    nfs_specs = specs.copy()
+    for name, bundle in [('triggers', 'com.apple.kext.triggers'), ('nfs', 'com.apple.filesystems.nfs')]:
+        base = f'kexts/{name}'
+        spec, objects, obj = f'{base}/{name}.json', f'{base}/objects.json', f'{base}/built.o'
+        nfs_specs.append(spec)
+        nfs_files.update({spec: json.dumps(dict(name=name, bundle=bundle, objects=objects)).encode(),
+                          objects: json.dumps([obj]).encode(), obj: macho(1)})
+        nfs_files['kit.json'] = json.dumps(dict(native=nfs_specs, kernelcache_sha256='1' * 64)).encode()
+        archive(kit, nfs_files)
+        check(kit, 'expected all source-built kexts' if name == 'triggers' else None)
     for extra in ('kc27.bin', 'kc.bin', 'kexts/AppleAPFS/binary', 'trustcache.bin', 'mac.img'):
         archive(kit, {**files, extra: b'vendor binary'})
         check(kit, f'unexpected [\'apple-kc-kit/{extra}\']')

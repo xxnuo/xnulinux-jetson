@@ -73,6 +73,12 @@ for j in "$POC"/kexts/*/*.json; do
   NATIVE+=("$j")
 done
 if [ -e out/kc/kc27.bin ]; then
+  if [ "${WITH_NFS:-0}" = 1 ]; then
+    DVM=$PWD
+    . "$POC/scripts/free-kc/lib.sh"
+    nfs_kexts
+    NATIVE+=("$O/specs/triggers.json" "$O/specs/nfs.json")
+  fi
   printf '%s\n' "${NATIVE[@]}" > out/k27/natives.txt	# the kexts of ours in this collection, for scripts/apple-kc/package.sh
   # the collection (scripts/kclink): the kernel, xnulinux's kexts, and the Apple kexts of scripts/apple-kc/keep.txt from
   # macOS 27.2's kernelcache

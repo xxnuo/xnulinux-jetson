@@ -1,6 +1,6 @@
 # Jetson 相对上游的改动清单
 
-比较基线为 `AFK-surf/xnulinux` 的 `36c781a`。本次 Jetson 代码快照为 `e992a7e`，含上游选择性集成 `1a9c387` 和 `dev` 的 `b9279ed`。`dev` 的前一提交 `4e515f9` 与原 `main` 的 `19cfdab` 文件树相同，所以此次从 `dev` 新带入的是双向剪贴板及其安装、启动和测试。
+上游基线为 `AFK-surf/xnulinux` 的 `36c781a`。Jetson `main` 在 `e992a7e` 合入 `dev` 的双向剪贴板，在 `41e9303` 合入 `65da99b` 的 Orin HEVC 修复和 Metal 日志调整。`c4f7d00` 同步了 PureDarwin 制盘的错误输出。
 
 ## 同步时需要保留的差异
 
@@ -15,7 +15,7 @@
 | 网络与身份 | 保留持久 MAC、序列号和 SoC 配置。事件驱动收包支持 64 帧批收与 MTU 9000。宿主支持固定租约、端口转发与 NetworkManager 配合。 | `kexts/XnuEthernet/`、`scripts/vm-net-up.sh`、`scripts/xnulinux-boot.sh` |
 | DRM 与 GPU 通信 | mmap 共享池、并发槽、多 worker 及 ppoll fence 等待。远程渲染支持同机 Unix socket，fork 协议 `0x4a000006`，MSAA 读回校验 staging 容量。 | `fki-ko/fki_hostcall.c`、`kexts/XnuDrm/`、`gpu/xnu-drm/`、`gpu/xnu-m2v-remote/` |
 | Metal 与 OpenGL | 保留 NVIDIA UMA 零拷贝、NoCopy 和 IOSurface 同步，以及 AppleMetalOpenGLRenderer 所用 SPI、drawable 与写回路径。 | `gpu/xnu-cpu-metal/`、`kexts/XnuDrm/` |
-| 视频 | guest VideoToolbox 插件经 xnudrmd 使用 NVIDIA NVDEC 硬解，衔接 IOSurface 呈现。 | `gpu/xnu-video-decoder/`、`gpu/xnu-drm/`、`tools/hosted/xnu-nvdec-bridge.sh` |
+| 视频 | guest VideoToolbox 插件经 xnudrmd 使用 NVIDIA NVDEC 硬解，衔接 IOSurface 呈现。`65da99b` 保留 Orin 的 HEVC 硬解及回退处理，配套宿主记录 NVDEC 转换、复制耗时。 | `gpu/xnu-video-decoder/`、`gpu/xnu-drm/`、`tools/hosted/xnu-nvdec-bridge.sh` |
 | 显示与输入 | XFB2 双缓冲、脏行检测和 mmap/poll 驱动 SDL viewer。支持原生 4K、动态 HiDPI、显示热插拔、evdev 转发及活跃时 1000 Hz HID 轮询。 | `kexts/XnuDisplay/`、`kexts/XnuInput/`、`tools/hosted/xnu-sdl-viewer.c` |
 | 桌面服务 | Selkies/NVENC 按 Orin、Thor 调优；CoreAudio 走 UDP，保留蓝牙服务。提供 WebDAV、sRGB 和宿主 CPU/时钟调优工具。 | `tools/hosted/`、`scripts/xnu-stack.sh`、`scripts/xnu-tune-host.sh` |
 | 双向剪贴板 | `CLIP_SYNC=1` 默认启用。host 先启动同步服务，guest Aqua LaunchAgent 同步 UTF-8 文本与 PNG。新镜像在制盘时安装，已有镜像可用安装脚本。 | `tools/hosted/xnu-clip-sync.py`、`tools/hosted/xnu-clip-guest.pl`、`tools/hosted/install-clip-guest.sh`、`tests/scripts/ux-ops.test.sh` |
@@ -30,10 +30,10 @@
 
 | 顺序 | 上游改动 | 建议与依据 |
 |---|---|---|
-| 1 | 离线制盘及清理 `806a32d`、`db20899`、`5699502`、`4a9ff2d` | 按目标树同步 `scripts/mk-puredarwin-disk.sh` 和 `tests/puredarwin-disk/run.sh` 剩余的 `hdiutil` stderr 修正。macOS 制盘保留蓝牙策略和剪贴板 LaunchAgent。离线工厂的历史接口无需重引。 |
+| 1 | 离线制盘及清理 `806a32d`、`db20899`、`5699502`、`4a9ff2d` | `c4f7d00` 已同步两个 PureDarwin 脚本的 `hdiutil` stderr 修正，两文件与上游逐字节一致。macOS 制盘保留蓝牙策略和剪贴板 LaunchAgent。离线工厂的历史接口无需重引。 |
 | 2 | FKI 边界整理 `e2d99dd` | 单独评估移除 `CONFIG_L4H` 后端，Jetson 使用 `fki_arm64`。保留 VHE、VBAR、稀疏内存及 Jetson 自己的仓库约定。上游 CI 禁止全仓出现 L4H 名称，会连历史文档一起检查，可与运行时代码分开处理。 |
 | 3 | 字节通道 `7efcad2`、`43a7b5a`、`150fb6c` | 优先采用上游通道、断线重连、EOF 和测试，同时移植 CPU 0 事件与控制台消费者。公共 CHAN=824 已预留。上游最终 `FKI_VERSION=5`，本地为 3；`xnu.ko` 要求精确匹配。对照实际接口选择 fork 兼容版本，配套验证 built-in FKI 和模块。保留宿主 hostcall 共享池、网络 IRQ 及 Linux 上下文刷盘。 |
-| 4 | 开源网络和 NFS `de1e95e`、`8286d34` | 使用上游固定版本的 IONetworkingFamily、triggers、NFS、corecrypto KPI 和打包逻辑。free-KC 清单还引用 XnuChan、XnuEthernet，故排在通道之后。保留 Jetson 编译目标、持久 MAC 和批量 RX。分别验证 free-KC 和 Apple KC 的链接、启动及 NFS 读写。上游末态已移除配套 `mount_nfs` 工具。 |
+| 4 | 开源网络和 NFS `de1e95e`、`8286d34` | Apple KC 可用 `WITH_NFS=1 scripts/vm-xnu-rebuild.sh` 加入上游固定版本的 triggers 和 NFS，保留 Jetson `kcc.py` 的指令集设置。两机均已完成 NFSv3 挂载和双向读写。free-KC 的 IONetworkingFamily、corecrypto KPI 和打包仍需配套审查。free-KC 清单还引用 XnuChan、XnuEthernet，故排在通道之后。保留 Jetson 编译目标、持久 MAC 和批量 RX。分别验证 free-KC 和 Apple KC 的链接、启动及 NFS 读写。上游末态已移除配套 `mount_nfs` 工具。 |
 | 5 | 发布工作流 `ecdf8e5` | 归档校验已移植。同步 `KERNELCACHE_SHA256`、构建产物及复用工作流，按实际 native kext 清单校验。先在手动构建中检查归档，之后再启用 `v*` tag 自动发布。 |
 | 6 | virglrenderer `7c846a3` | 值得优先试验的 GPU 依赖更新。上游固定 `7b0f9d6a` 和 Venus protocol `1.1.3`，本地是 `1.2.0`；保留 process worker。目标是让支持的驱动暴露 `VK_KHR_maintenance8`。独立比较冷编译、热启动、并发客户端与桌面帧时间，然后再评估 IOSurface。 |
 | 7 | IOSurface 原页导入 `dc59f5a` | 采用上游 guest blob、页面持有期和纹理导入测试。能力、对齐、格式或 plane 不满足时回到本地路径。保留 `XNUDRM_MAX_MSG=20 MiB`（上游 8 MiB）、16K/4K 映射、GPU 写回和远程 staging。验证 OpenGL、NVDEC 多平面、MSAA、释放后重用和 4K 显示。 |

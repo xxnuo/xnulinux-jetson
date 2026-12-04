@@ -55,6 +55,8 @@ def check_kit(read):
         raise ValueError('kit.json: invalid kernelcache SHA-256')
 
     native = {p.stem: json.loads(p.read_text())['bundle'] for p in (ROOT / 'kexts').glob('*/*.json')}
+    if 'kexts/nfs/nfs.json' in manifest['native']:
+        native.update(triggers='com.apple.kext.triggers', nfs='com.apple.filesystems.nfs')
     specs = {f'kexts/{name}/{name}.json' for name in native}
     if sorted(manifest['native']) != sorted(specs):
         raise ValueError('kit.json: expected all source-built kexts')
