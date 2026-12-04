@@ -25,7 +25,21 @@
 
 - 上游的 time trap 与指针认证已移植为本地 `0029`、`0030`。同步时按补丁主题对照，`0020–0028` 已用于上述 Jetson 功能。
 - EL0 中断轮询、corecrypto 最终摘要、KC 链接器的 vtable/PAC 修复、Metal 异步打开和 ANGLE/Dawn/Skia 支持已集成。再次合入相邻代码时重点复查本地网络 IRQ、DRM client 和 OpenGL/IOSurface 路径。
-- FKI v4 / XnuChan、开源 NFS 客户端、直接使用 IOSurface 页、virglrenderer 升级及上游 tag 自动发布仍待单独评估。上游曾引入后又清理的 broker/agent 与 `--bundle` 按目标提交的最终文件树判断。
+
+### 未采纳部分的复审（上游 `36c781a`，Jetson `4736753`）
+
+| 顺序 | 上游改动 | 建议与依据 |
+|---|---|---|
+| 1 | 离线制盘及清理 `806a32d`、`db20899`、`5699502`、`4a9ff2d` | 按目标树同步 `scripts/mk-puredarwin-disk.sh` 和 `tests/puredarwin-disk/run.sh` 剩余的 `hdiutil` stderr 修正。macOS 制盘保留蓝牙策略和剪贴板 LaunchAgent。离线工厂的历史接口无需重引。 |
+| 2 | FKI 边界整理 `e2d99dd` | 单独评估移除 `CONFIG_L4H` 后端，Jetson 使用 `fki_arm64`。保留 VHE、VBAR、稀疏内存及 Jetson 自己的仓库约定。上游 CI 禁止全仓出现 L4H 名称，会连历史文档一起检查，可与运行时代码分开处理。 |
+| 3 | 字节通道 `7efcad2`、`43a7b5a`、`150fb6c` | 优先采用上游通道、断线重连、EOF 和测试，同时移植 CPU 0 事件与控制台消费者。公共 CHAN=824 已预留。上游最终 `FKI_VERSION=5`，本地为 3；`xnu.ko` 要求精确匹配。对照实际接口选择 fork 兼容版本，配套验证 built-in FKI 和模块。保留宿主 hostcall 共享池、网络 IRQ 及 Linux 上下文刷盘。 |
+| 4 | 开源网络和 NFS `de1e95e`、`8286d34` | 使用上游固定版本的 IONetworkingFamily、triggers、NFS、corecrypto KPI 和打包逻辑。free-KC 清单还引用 XnuChan、XnuEthernet，故排在通道之后。保留 Jetson 编译目标、持久 MAC 和批量 RX。分别验证 free-KC 和 Apple KC 的链接、启动及 NFS 读写。上游末态已移除配套 `mount_nfs` 工具。 |
+| 5 | 发布工作流 `ecdf8e5` | 归档校验已移植。同步 `KERNELCACHE_SHA256`、构建产物及复用工作流，按实际 native kext 清单校验。先在手动构建中检查归档，之后再启用 `v*` tag 自动发布。 |
+| 6 | virglrenderer `7c846a3` | 值得优先试验的 GPU 依赖更新。上游固定 `7b0f9d6a` 和 Venus protocol `1.1.3`，本地是 `1.2.0`；保留 process worker。目标是让支持的驱动暴露 `VK_KHR_maintenance8`。独立比较冷编译、热启动、并发客户端与桌面帧时间，然后再评估 IOSurface。 |
+| 7 | IOSurface 原页导入 `dc59f5a` | 采用上游 guest blob、页面持有期和纹理导入测试。能力、对齐、格式或 plane 不满足时回到本地路径。保留 `XNUDRM_MAX_MSG=20 MiB`（上游 8 MiB）、16K/4K 映射、GPU 写回和远程 staging。验证 OpenGL、NVDEC 多平面、MSAA、释放后重用和 4K 显示。 |
+| — | `8356360`、`157c7e6`、`39a75ea` 与后续清理 `4a9ff2d` | `--disk` 已移植。上游末态不再提供 `--bundle`、broker/agent 和会话启动链；跳过这些中间实现。保留本地桌面、音频和运维工具。 |
+
+性能比较以 Orin、Thor 各自当前 `main` 为基线，在同一设备、镜像、驱动、时钟和分辨率下交替运行基线与候选。通道测空闲 CPU、唤醒延迟和网络吞吐；NFS 同时复测已有批收网络；GPU 分冷、热缓存，记录帧时间 P95、吞吐、CPU 和内存占用。用重复基线估计波动；任一机型出现可重复退化时保留现有默认路径。本次为源码复审，上述指标尚无候选版本的实测值。
 
 ## 更新本清单
 
