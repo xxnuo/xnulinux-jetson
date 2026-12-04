@@ -60,6 +60,24 @@ struct nvdec_ring_slot {
 	uint32_t full_range;
 };
 
+struct nvdec_cb_ctx {
+	pthread_mutex_t mu;
+	pthread_cond_t drain_cv;
+	struct nvdec_session *sess;
+	int detached;
+	int in_flight;
+	_Atomic int refcnt;
+};
+
+struct nvdec_detached_pipe {
+	GstElement *pipeline;
+	GstElement *appsrc;
+	GstElement *dec;
+	GstElement *appsink;
+	struct nvdec_cb_ctx *cb_ctx;
+	uint32_t sess_id;
+};
+
 struct nvdec_session {
 	pthread_mutex_t mu;
 	pthread_mutex_t ring_mu;
@@ -74,6 +92,7 @@ struct nvdec_session {
 	int use_nvmm;
 	int logged_first_frame;
 	uint32_t client;
+	_Atomic uint32_t owner_client;
 	uint32_t id;
 	uint32_t handle;
 	uint32_t codec_fourcc;
@@ -84,7 +103,9 @@ struct nvdec_session {
 	int pinned;
 	GstElement *pipeline;
 	GstElement *appsrc;
+	GstElement *dec;
 	GstElement *appsink;
+	struct nvdec_cb_ctx *cb_ctx;
 	uint64_t frames_in;
 	uint64_t frames_out;
 	uint64_t xform_ns;
@@ -120,6 +141,7 @@ static struct nvdec_session g_sess[NVDEC_MAX_SESSIONS];
 static int g_sess_inited;
 static uint32_t g_caps_mask;
 static atomic_uint_fast64_t g_total_frames;
+static _Atomic uint32_t g_active_sessions;
 
 #ifdef XNUDRM_HAVE_NVBUFSURFACE_HDR
 typedef int (*nvbuf_create_fn)(NvBufSurface **surf, uint32_t batchSize, NvBufSurfaceCreateParams *params);
@@ -143,12 +165,14 @@ static nvbuf_xform_fn g_nvbuf_xform;
 static int g_nvmm_direct;
 static int g_conv_compute_hw = 1; /* 1 = GPU + CUDA_PINNED (avoids Orin VIC DVFS stall; 2 = VIC) */
 
+#ifdef XNUDRM_HAVE_NVBUFSURFACE_HDR
 static uint64_t nvdec_now_ns(void)
 {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 
 static void nvdec_init_nvbufsurface(void)
 {
@@ -603,18 +627,67 @@ static int copy_sample_into_shm_slot(struct nvdec_session *s, GstSample *sample,
 	return 0;
 }
 
+static struct nvdec_cb_ctx *nvdec_cb_ctx_new(struct nvdec_session *s)
+{
+	struct nvdec_cb_ctx *cb = calloc(1, sizeof(*cb));
+	if (!cb)
+		return NULL;
+	pthread_mutex_init(&cb->mu, NULL);
+	pthread_cond_init(&cb->drain_cv, NULL);
+	cb->sess = s;
+	atomic_init(&cb->refcnt, 2);
+	return cb;
+}
+
+static void nvdec_cb_ctx_unref(gpointer data)
+{
+	struct nvdec_cb_ctx *cb = (struct nvdec_cb_ctx *)data;
+	if (!cb)
+		return;
+	if (atomic_fetch_sub_explicit(&cb->refcnt, 1, memory_order_acq_rel) == 1) {
+		pthread_cond_destroy(&cb->drain_cv);
+		pthread_mutex_destroy(&cb->mu);
+		free(cb);
+	}
+}
+
+static uint32_t nvdec_teardown_timeout_ms(void)
+{
+	const char *v = getenv("XNUDRM_NVDEC_TEARDOWN_TIMEOUT_MS");
+	if (!v || !*v)
+		return 2000;
+	long ms = strtol(v, NULL, 10);
+	if (ms < 100)
+		return 100;
+	if (ms > 15000)
+		return 15000;
+	return (uint32_t)ms;
+}
+
 static GstFlowReturn on_appsink_new_sample(GstAppSink *sink, gpointer user_data)
 {
-	struct nvdec_session *s = (struct nvdec_session *)user_data;
+	struct nvdec_cb_ctx *cb = (struct nvdec_cb_ctx *)user_data;
+	if (!cb)
+		return GST_FLOW_FLUSHING;
+	pthread_mutex_lock(&cb->mu);
+	if (cb->detached || !cb->sess) {
+		pthread_mutex_unlock(&cb->mu);
+		return GST_FLOW_FLUSHING;
+	}
+	struct nvdec_session *s = cb->sess;
+	cb->in_flight++;
+	pthread_mutex_unlock(&cb->mu);
+
+	GstFlowReturn flow = GST_FLOW_OK;
 	GstSample *sample = gst_app_sink_pull_sample(sink);
 	if (!sample)
-		return GST_FLOW_OK;
+		goto out;
 
 	GstCaps *caps = gst_sample_get_caps(sample);
 	GstVideoInfo vinfo;
 	if (!caps || !gst_video_info_from_caps(&vinfo, caps)) {
 		gst_sample_unref(sample);
-		return GST_FLOW_OK;
+		goto out;
 	}
 
 	uint32_t w = (uint32_t)GST_VIDEO_INFO_WIDTH(&vinfo);
@@ -625,7 +698,7 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *sink, gpointer user_data)
 	size_t slot_bytes = (frame_bytes + 4095u) & ~(size_t)4095u;
 	if (slot_bytes == 0 || slot_bytes > XNUDRM_NVDEC_FRAME_CAP) {
 		gst_sample_unref(sample);
-		return GST_FLOW_OK;
+		goto out;
 	}
 
 	uint32_t want_slots = (uint32_t)(XNUDRM_NVDEC_FRAME_CAP / slot_bytes);
@@ -639,7 +712,8 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *sink, gpointer user_data)
 		if (s->ring_abort) {
 			pthread_mutex_unlock(&s->ring_mu);
 			gst_sample_unref(sample);
-			return GST_FLOW_FLUSHING;
+			flow = GST_FLOW_FLUSHING;
+			goto out;
 		}
 		s->ring_w = w;
 		s->ring_h = h;
@@ -666,7 +740,8 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *sink, gpointer user_data)
 	if (s->ring_abort || slot_idx < 0) {
 		pthread_mutex_unlock(&s->ring_mu);
 		gst_sample_unref(sample);
-		return GST_FLOW_FLUSHING;
+		flow = GST_FLOW_FLUSHING;
+		goto out;
 	}
 
 	s->slots[slot_idx].state = SLOT_WRITING;
@@ -693,40 +768,78 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *sink, gpointer user_data)
 		pthread_cond_signal(&s->ring_free_cv);
 	}
 	pthread_mutex_unlock(&s->ring_mu);
-	return GST_FLOW_OK;
+
+out:
+	pthread_mutex_lock(&cb->mu);
+	if (--cb->in_flight == 0 && cb->detached)
+		pthread_cond_broadcast(&cb->drain_cv);
+	pthread_mutex_unlock(&cb->mu);
+	return flow;
 }
 
 static void on_appsink_eos(GstAppSink *sink, gpointer user_data)
 {
 	(void)sink;
-	struct nvdec_session *s = (struct nvdec_session *)user_data;
+	struct nvdec_cb_ctx *cb = (struct nvdec_cb_ctx *)user_data;
+	if (!cb)
+		return;
+	pthread_mutex_lock(&cb->mu);
+	if (cb->detached || !cb->sess) {
+		pthread_mutex_unlock(&cb->mu);
+		return;
+	}
+	struct nvdec_session *s = cb->sess;
+	cb->in_flight++;
+	pthread_mutex_unlock(&cb->mu);
+
 	pthread_mutex_lock(&s->ring_mu);
 	s->ring_eos = 1;
 	pthread_cond_broadcast(&s->ring_ready_cv);
 	pthread_mutex_unlock(&s->ring_mu);
+
+	pthread_mutex_lock(&cb->mu);
+	if (--cb->in_flight == 0 && cb->detached)
+		pthread_cond_broadcast(&cb->drain_cv);
+	pthread_mutex_unlock(&cb->mu);
 }
 
-static void teardown_pipeline_locked(struct nvdec_session *s)
+static void add_ns_monotonic(struct timespec *ts, uint64_t ns);
+
+static void detach_pipeline_locked(struct nvdec_session *s, struct nvdec_detached_pipe *out)
 {
+	if (out)
+		memset(out, 0, sizeof(*out));
+
 	pthread_mutex_lock(&s->ring_mu);
 	s->ring_abort = 1;
 	pthread_cond_broadcast(&s->ring_free_cv);
 	pthread_cond_broadcast(&s->ring_ready_cv);
 	pthread_mutex_unlock(&s->ring_mu);
 
-	if (s->pipeline) {
-		gst_element_set_state(s->pipeline, GST_STATE_NULL);
-		gst_object_unref(s->pipeline);
-		s->pipeline = NULL;
+	struct nvdec_cb_ctx *cb = s->cb_ctx;
+	if (cb) {
+		pthread_mutex_lock(&cb->mu);
+		cb->detached = 1;
+		cb->sess = NULL;
+		while (cb->in_flight > 0)
+			pthread_cond_wait(&cb->drain_cv, &cb->mu);
+		pthread_mutex_unlock(&cb->mu);
 	}
-	if (s->appsrc) {
-		gst_object_unref(s->appsrc);
-		s->appsrc = NULL;
+
+	if (out) {
+		out->pipeline = s->pipeline;
+		out->appsrc = s->appsrc;
+		out->dec = s->dec;
+		out->appsink = s->appsink;
+		out->cb_ctx = cb;
+		out->sess_id = s->id;
 	}
-	if (s->appsink) {
-		gst_object_unref(s->appsink);
-		s->appsink = NULL;
-	}
+	s->pipeline = NULL;
+	s->appsrc = NULL;
+	s->dec = NULL;
+	s->appsink = NULL;
+	s->cb_ctx = NULL;
+
 #ifdef XNUDRM_HAVE_NVBUFSURFACE_HDR
 	destroy_pl_surf(s);
 #endif
@@ -739,6 +852,124 @@ static void teardown_pipeline_locked(struct nvdec_session *s)
 	s->flushed = 0;
 	s->use_nvmm = 0;
 	s->logged_first_frame = 0;
+}
+
+static void nvdec_run_detached_teardown(const struct nvdec_detached_pipe *dp)
+{
+	if (dp->appsrc) {
+		gst_app_src_end_of_stream(GST_APP_SRC(dp->appsrc));
+		GstPad *srcpad = gst_element_get_static_pad(dp->appsrc, "src");
+		if (srcpad) {
+			gst_pad_push_event(srcpad, gst_event_new_flush_start());
+			gst_object_unref(srcpad);
+		}
+	}
+	if (dp->dec)
+		gst_element_send_event(dp->dec, gst_event_new_flush_start());
+	if (dp->pipeline)
+		gst_element_set_state(dp->pipeline, GST_STATE_NULL);
+	if (dp->dec)
+		gst_object_unref(dp->dec);
+	if (dp->appsrc)
+		gst_object_unref(dp->appsrc);
+	if (dp->appsink)
+		gst_object_unref(dp->appsink);
+	if (dp->pipeline)
+		gst_object_unref(dp->pipeline);
+	nvdec_cb_ctx_unref(dp->cb_ctx);
+}
+
+struct nvdec_teardown_job {
+	struct nvdec_detached_pipe dp;
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	int done;
+	int caller_left;
+};
+
+static void *nvdec_teardown_thread(void *arg)
+{
+	struct nvdec_teardown_job *job = (struct nvdec_teardown_job *)arg;
+	nvdec_run_detached_teardown(&job->dp);
+
+	pthread_mutex_lock(&job->mu);
+	job->done = 1;
+	pthread_cond_signal(&job->cv);
+	int do_free = job->caller_left;
+	pthread_mutex_unlock(&job->mu);
+
+	if (do_free) {
+		pthread_cond_destroy(&job->cv);
+		pthread_mutex_destroy(&job->mu);
+		free(job);
+	}
+	return NULL;
+}
+
+/* Must be called with s->mu UNLOCKED so a stalled GStreamer element never blocks other operations or workers. */
+static void teardown_detached_pipe(struct nvdec_detached_pipe *dp)
+{
+	if (!dp)
+		return;
+	if (!dp->pipeline) {
+		if (dp->dec) gst_object_unref(dp->dec);
+		if (dp->appsrc) gst_object_unref(dp->appsrc);
+		if (dp->appsink) gst_object_unref(dp->appsink);
+		nvdec_cb_ctx_unref(dp->cb_ctx);
+		memset(dp, 0, sizeof(*dp));
+		return;
+	}
+
+	struct nvdec_teardown_job *job = calloc(1, sizeof(*job));
+	if (!job) {
+		nvdec_run_detached_teardown(dp);
+		memset(dp, 0, sizeof(*dp));
+		return;
+	}
+	job->dp = *dp;
+	memset(dp, 0, sizeof(*dp));
+
+	pthread_mutex_init(&job->mu, NULL);
+	pthread_condattr_t cattr;
+	pthread_condattr_init(&cattr);
+	pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+	pthread_cond_init(&job->cv, &cattr);
+	pthread_condattr_destroy(&cattr);
+
+	pthread_attr_t tattr;
+	pthread_attr_init(&tattr);
+	pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
+	pthread_t tid;
+	if (pthread_create(&tid, &tattr, nvdec_teardown_thread, job) != 0) {
+		pthread_attr_destroy(&tattr);
+		nvdec_run_detached_teardown(&job->dp);
+		pthread_cond_destroy(&job->cv);
+		pthread_mutex_destroy(&job->mu);
+		free(job);
+		return;
+	}
+	pthread_attr_destroy(&tattr);
+
+	uint32_t timeout_ms = nvdec_teardown_timeout_ms();
+	struct timespec deadline;
+	add_ns_monotonic(&deadline, (uint64_t)timeout_ms * 1000000ULL);
+
+	pthread_mutex_lock(&job->mu);
+	while (!job->done) {
+		if (pthread_cond_timedwait(&job->cv, &job->mu, &deadline) == ETIMEDOUT)
+			break;
+	}
+	if (job->done) {
+		pthread_mutex_unlock(&job->mu);
+		pthread_cond_destroy(&job->cv);
+		pthread_mutex_destroy(&job->mu);
+		free(job);
+	} else {
+		fprintf(stderr, "xnudrmd-nvdec: WARNING session=%u pipeline teardown timed out after %u ms; detaching\n",
+		    job->dp.sess_id, timeout_ms);
+		job->caller_left = 1;
+		pthread_mutex_unlock(&job->mu);
+	}
 }
 
 static int build_pipeline_attempt_locked(struct nvdec_session *s, int try_nvmm)
@@ -828,7 +1059,6 @@ static int build_pipeline_attempt_locked(struct nvdec_session *s, int try_nvmm)
 		set_prop_bool_if_exists(G_OBJECT(conv), "qos", FALSE);
 		gst_object_unref(conv);
 	}
-	gst_object_unref(dec);
 
 	GstCaps *src_caps = gst_caps_from_string(src_caps_str);
 	if (src_caps) {
@@ -844,27 +1074,44 @@ static int build_pipeline_attempt_locked(struct nvdec_session *s, int try_nvmm)
 	s->use_nvmm = try_nvmm;
 	s->logged_first_frame = 0;
 
+	struct nvdec_cb_ctx *cb_ctx = nvdec_cb_ctx_new(s);
+	if (!cb_ctx) {
+		gst_object_unref(dec);
+		gst_object_unref(src);
+		gst_object_unref(sink);
+		gst_object_unref(pipe);
+		s->use_nvmm = 0;
+		return -ENOMEM;
+	}
 	GstAppSinkCallbacks cbs = {
 		.eos = on_appsink_eos,
 		.new_preroll = NULL,
 		.new_sample = on_appsink_new_sample,
 	};
-	gst_app_sink_set_callbacks(GST_APP_SINK(sink), &cbs, s, NULL);
+	gst_app_sink_set_callbacks(GST_APP_SINK(sink), &cbs, cb_ctx, nvdec_cb_ctx_unref);
 
 	if (gst_element_set_state(pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
 		fprintf(stderr, "xnudrmd-nvdec: failed to set pipeline PLAYING (nvmm=%d) for 0x%x\n",
 		    try_nvmm, s->codec_fourcc);
+		pthread_mutex_lock(&cb_ctx->mu);
+		cb_ctx->detached = 1;
+		cb_ctx->sess = NULL;
+		pthread_mutex_unlock(&cb_ctx->mu);
 		gst_element_set_state(pipe, GST_STATE_NULL);
+		gst_object_unref(dec);
 		gst_object_unref(src);
 		gst_object_unref(sink);
 		gst_object_unref(pipe);
+		nvdec_cb_ctx_unref(cb_ctx);
 		s->use_nvmm = 0;
 		return -EIO;
 	}
 
 	s->pipeline = pipe;
 	s->appsrc = src;
+	s->dec = dec;
 	s->appsink = sink;
+	s->cb_ctx = cb_ctx;
 	s->draining = 0;
 	s->flushed = 0;
 	return 0;
@@ -882,11 +1129,17 @@ static int build_pipeline_locked(struct nvdec_session *s)
 	return build_pipeline_attempt_locked(s, 0);
 }
 
-static void maybe_free_session_slot_locked(struct nvdec_session *s)
+static void maybe_free_session_slot_locked(struct nvdec_session *s, struct nvdec_detached_pipe *dp_out)
 {
 	if (!s->destroying || s->mapped)
 		return;
-	teardown_pipeline_locked(s);
+	if (s->pipeline || s->appsrc || s->dec || s->appsink || s->cb_ctx) {
+		detach_pipeline_locked(s, dp_out);
+	} else {
+		pthread_mutex_lock(&s->ring_mu);
+		ring_reset_locked(s);
+		pthread_mutex_unlock(&s->ring_mu);
+	}
 	if (s->pinned) {
 		xnudrmd_unpin(s->shm_va);
 		s->pinned = 0;
@@ -896,11 +1149,17 @@ static void maybe_free_session_slot_locked(struct nvdec_session *s)
 		s->shm_va = NULL;
 		s->shm_size = 0;
 	}
+	pthread_mutex_lock(&g_tbl_mu);
+	if (s->in_use) {
+		atomic_store_explicit(&s->owner_client, 0, memory_order_release);
+		atomic_fetch_sub_explicit(&g_active_sessions, 1, memory_order_release);
+	}
 	s->in_use = 0;
 	s->destroying = 0;
 	s->client = 0;
 	s->id = 0;
 	s->handle = 0;
+	pthread_mutex_unlock(&g_tbl_mu);
 }
 
 static struct nvdec_session *lookup_session(uint32_t client, uint32_t session_id, int lock_it)
@@ -1049,6 +1308,8 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 				g_sess[i].destroying = 0;
 				g_sess[i].mapped = 0;
 				g_sess[i].client = client;
+				atomic_store_explicit(&g_sess[i].owner_client, client, memory_order_release);
+				atomic_fetch_add_explicit(&g_active_sessions, 1, memory_order_release);
 				g_sess[i].id = (uint32_t)(i + 1);
 				g_sess[i].handle = XNUDRM_NVDEC_HANDLE_BASE + (uint32_t)i;
 				g_sess[i].codec_fourcc = cr->codec_fourcc;
@@ -1069,9 +1330,11 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 		pthread_mutex_lock(&s->mu);
 		void *va = mmap(NULL, XNUDRM_NVDEC_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (va == MAP_FAILED) {
+			struct nvdec_detached_pipe dp = {0};
 			s->destroying = 1;
-			maybe_free_session_slot_locked(s);
+			maybe_free_session_slot_locked(s, &dp);
 			pthread_mutex_unlock(&s->mu);
+			teardown_detached_pipe(&dp);
 			return -ENOMEM;
 		}
 #ifdef MADV_HUGEPAGE
@@ -1082,9 +1345,11 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 
 		int r = build_pipeline_locked(s);
 		if (r) {
+			struct nvdec_detached_pipe dp = {0};
 			s->destroying = 1;
-			maybe_free_session_slot_locked(s);
+			maybe_free_session_slot_locked(s, &dp);
 			pthread_mutex_unlock(&s->mu);
+			teardown_detached_pipe(&dp);
 			return r;
 		}
 
@@ -1106,7 +1371,8 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 		struct nvdec_session *s = lookup_session(client, ds->session_id, 1);
 		if (!s)
 			return -ENOENT;
-		teardown_pipeline_locked(s);
+		struct nvdec_detached_pipe dp = {0};
+		detach_pipeline_locked(s, &dp);
 		if (verbose || s->frames_out > 0) {
 			fprintf(stderr, "xnudrmd-nvdec: destroy session=%u codec=0x%x in=%llu out=%llu xform_ms=%.2f copy_ms=%.2f\n",
 			    s->id, s->codec_fourcc, (unsigned long long)s->frames_in,
@@ -1114,8 +1380,9 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 			    (double)s->xform_ns / 1e6, (double)s->copy_ns / 1e6);
 		}
 		s->destroying = 1;
-		maybe_free_session_slot_locked(s);
+		maybe_free_session_slot_locked(s, &dp);
 		pthread_mutex_unlock(&s->mu);
+		teardown_detached_pipe(&dp);
 		return 0;
 	}
 
@@ -1134,7 +1401,15 @@ int xnudrmd_nvdec_ioctl(uint32_t client, uint32_t nr, uint8_t *payload, uint32_t
 		}
 
 		if ((d->flags & XNUDRM_NVDEC_FLAG_RESET) || s->flushed) {
-			teardown_pipeline_locked(s);
+			struct nvdec_detached_pipe dp = {0};
+			detach_pipeline_locked(s, &dp);
+			pthread_mutex_unlock(&s->mu);
+			teardown_detached_pipe(&dp);
+			pthread_mutex_lock(&s->mu);
+			if (!s->in_use || s->destroying || s->client != client) {
+				pthread_mutex_unlock(&s->mu);
+				return -ENOENT;
+			}
 			int rr = build_pipeline_locked(s);
 			if (rr) {
 				pthread_mutex_unlock(&s->mu);
@@ -1317,24 +1592,32 @@ int xnudrmd_nvdec_unmap(uint32_t client, uint64_t map_id)
 		xnudrmd_unpin(s->shm_va);
 		s->pinned = 0;
 	}
-	maybe_free_session_slot_locked(s);
+	struct nvdec_detached_pipe dp = {0};
+	maybe_free_session_slot_locked(s, &dp);
 	pthread_mutex_unlock(&s->mu);
+	teardown_detached_pipe(&dp);
 	return 0;
 }
 
 void xnudrmd_nvdec_drop_client(uint32_t client)
 {
 	ensure_init();
+	if (atomic_load_explicit(&g_active_sessions, memory_order_acquire) == 0)
+		return;
 	for (int i = 0; i < NVDEC_MAX_SESSIONS; i++) {
 		struct nvdec_session *s = &g_sess[i];
+		if (atomic_load_explicit(&s->owner_client, memory_order_acquire) != client)
+			continue;
+		struct nvdec_detached_pipe dp = {0};
 		pthread_mutex_lock(&s->mu);
 		if (s->in_use && s->client == client) {
-			teardown_pipeline_locked(s);
+			detach_pipeline_locked(s, &dp);
 			s->mapped = 0;
 			s->destroying = 1;
-			maybe_free_session_slot_locked(s);
+			maybe_free_session_slot_locked(s, &dp);
 		}
 		pthread_mutex_unlock(&s->mu);
+		teardown_detached_pipe(&dp);
 	}
 }
 

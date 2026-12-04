@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <gst/gst.h>
@@ -183,6 +184,69 @@ static void test_codec(const char *name, uint32_t fourcc, const char *enc_pipe, 
 		assert(out_frames == (int)(next_fid - 1));
 }
 
+static double monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void test_partial_codec_teardown(const char *tag, uint32_t fourcc, const uint8_t *frag, size_t frag_len, int use_drop_client)
+{
+	struct xnudrm_nvdec_create cr = {
+		.codec_fourcc = fourcc,
+		.width = 1920,
+		.height = 1080,
+	};
+	assert(xnudrmd_nvdec_ioctl(42, XNUDRM_NVDEC_IOCTL_CREATE, (uint8_t *)&cr, sizeof(cr)) == 0);
+	size_t shm_sz = 0;
+	uint8_t *shm = xnudrmd_nvdec_session_shm_for_test(cr.session_id, &shm_sz);
+	assert(shm && shm_sz >= XNUDRM_NVDEC_BITSTREAM_OFF + frag_len);
+	memcpy(shm + XNUDRM_NVDEC_BITSTREAM_OFF, frag, frag_len);
+
+	struct xnudrm_nvdec_decode d = {
+		.session_id = cr.session_id,
+		.flags = XNUDRM_NVDEC_FLAG_RING_SLOTS,
+		.frame_id = 1,
+		.pts_ns = 33333333ULL,
+		.bitstream_off = XNUDRM_NVDEC_BITSTREAM_OFF,
+		.bitstream_len = (uint32_t)frag_len,
+	};
+	assert(xnudrmd_nvdec_ioctl(42, XNUDRM_NVDEC_IOCTL_DECODE, (uint8_t *)&d, sizeof(d)) == 0);
+
+	/* Unrelated client teardown must NEVER contend with active NVDEC session locks. */
+	double t0 = monotonic_ms();
+	xnudrmd_nvdec_drop_client(999);
+	double drop_unrelated_ms = monotonic_ms() - t0;
+	assert(drop_unrelated_ms < 50.0);
+
+	double t1 = monotonic_ms();
+	if (use_drop_client) {
+		xnudrmd_nvdec_drop_client(42);
+	} else {
+		struct xnudrm_nvdec_destroy ds = { .session_id = cr.session_id };
+		assert(xnudrmd_nvdec_ioctl(42, XNUDRM_NVDEC_IOCTL_DESTROY, (uint8_t *)&ds, sizeof(ds)) == 0);
+	}
+	double td_ms = monotonic_ms() - t1;
+	printf("nvdec_unit %s: unrelated_drop=%.2f ms teardown=%.2f ms\n", tag, drop_unrelated_ms, td_ms);
+	assert(td_ms < 3000.0);
+}
+
+static void test_partial_destroy_and_drop_isolation(uint32_t codecs)
+{
+	static const uint8_t h264_partial[] = { 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x00 };
+	static const uint8_t hevc_partial[] = { 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00 };
+
+	if (codecs & XNUDRM_NVDEC_CAP_H264) {
+		test_partial_codec_teardown("h264-partial-destroy", XNUDRM_NVDEC_CODEC_H264, h264_partial, sizeof(h264_partial), 0);
+		test_partial_codec_teardown("h264-partial-drop", XNUDRM_NVDEC_CODEC_H264, h264_partial, sizeof(h264_partial), 1);
+	}
+	if (codecs & XNUDRM_NVDEC_CAP_HEVC) {
+		test_partial_codec_teardown("hevc-partial-destroy", XNUDRM_NVDEC_CODEC_HEVC, hevc_partial, sizeof(hevc_partial), 0);
+		test_partial_codec_teardown("hevc-partial-drop", XNUDRM_NVDEC_CODEC_HEVC, hevc_partial, sizeof(hevc_partial), 1);
+	}
+}
+
 int main(void)
 {
 	gst_init(NULL, NULL);
@@ -218,6 +282,7 @@ int main(void)
 		test_codec("av1-sync", XNUDRM_NVDEC_CODEC_AV1,
 		    "videoconvert ! video/x-raw,format=I420 ! av1enc ! av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu", 1);
 	}
+	test_partial_destroy_and_drop_isolation(caps.codecs);
 	printf("NVDEC_UNIT_PASS\n");
 	return 0;
 }
