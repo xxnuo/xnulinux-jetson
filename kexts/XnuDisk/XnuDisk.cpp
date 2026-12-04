@@ -13,6 +13,7 @@
 #include <TargetConditionals.h>
 #undef TARGET_OS_OSX
 #define TARGET_OS_OSX 1
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -233,6 +234,14 @@ bool XnuDisk::start(IOService *provider)
         device->setObject(kIOPropertyVendorNameKey, vendor);
         if (medium)
             device->setObject(kIOPropertyMediumTypeKey, medium);
+        IORegistryEntry *chosen = fSlot == 0 ? IORegistryEntry::fromPath("/chosen", gIODTPlane) : nullptr;
+        OSData *value = chosen ? OSDynamicCast(OSData, chosen->getProperty("disk-medium-type")) : nullptr;
+        if (value && value->getLength() > 1 && !((const char *)value->getBytesNoCopy())[value->getLength() - 1]) {
+            OSString *type = OSString::withCString((const char *)value->getBytesNoCopy());
+            if (type) device->setObject(kIOPropertyMediumTypeKey, type);
+            OSSafeReleaseNULL(type);
+        }
+        OSSafeReleaseNULL(chosen);
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
         OSSafeReleaseNULL(virt);

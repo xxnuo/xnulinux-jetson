@@ -25,6 +25,8 @@ com.apple.driver.DiskImages.RAMBackingStore
 com.apple.driver.DiskImages.ReadWriteDiskImage
 com.apple.driver.DiskImages.UDIFDiskImage
 # IOSurface for actool, the graphics families XnuDisplay and XnuCpuMetal subclass, and lifs
+# (XnuDisplay also registers a class named AppleCLCD2, which System Information looks for: a kext kept here that defines
+# a class of that name makes XnuDisplay fail to load as a duplicate)
 com.apple.iokit.IOSurface
 com.apple.iokit.IOGraphicsFamily
 com.apple.filesystems.lifs

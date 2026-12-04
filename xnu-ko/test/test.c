@@ -599,6 +599,9 @@ static int boot_data(uint64_t image_end)
 	n = at("/chosen");
 	u64(n, "/chosen", "dram-base", phys);		/* arm_init: gDramBase, 8 bytes */
 	u64(n, "/chosen", "dram-size", size);
+	if (dram_type) str(n, "/chosen", "dram-type", dram_type);
+	if (dram_vendor) str(n, "/chosen", "dram-vendor", dram_vendor);
+	if (disk_medium) str(n, "/chosen", "disk-medium-type", disk_medium);
 	if ((p = prop(n, "/chosen", "random-seed", 0))) {	/* bootseed_init asks PE_get_random_seed for 256 bytes, and all zero is no seed */
 		for (i = 0; i < (int)p->len && !p->val[i]; i++) ;
 		CK(p->len >= 256 && i < (int)p->len, "/chosen \"random-seed\": %u bytes%s; XNU's bootseed_init panics on fewer than 256, or on zeros", p->len,
@@ -958,7 +961,8 @@ static int c_cpus_slot(void) { small(); host_mpidr = mpidr_dup; cpus = 4; want.c
 /* the names: the model (the product type), the chip's and the GPU's for System Information */
 static int c_names(void)
 {
-	small(); model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
+	small(); dram_type = "LPDDR5"; dram_vendor = "SK Hynix"; disk_medium = "Rotational";
+	model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; gpu_model = ""; return insmod(0, handed); }	/* a script's unset variables: none */

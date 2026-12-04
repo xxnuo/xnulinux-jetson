@@ -422,6 +422,10 @@ static unsigned long ecpus;
 module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
+static char *dram_type, *dram_vendor, *disk_medium;
+module_param(dram_type, charp, 0444);
+module_param(dram_vendor, charp, 0444);
+module_param(disk_medium, charp, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -3612,7 +3616,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
 	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) +
-	    (root_matching[0] ? 1 : 0) + (syscfg_len ? 1 : 0) + (has_mac ? 1 : 0), 3);	/* /chosen */
+	    (root_matching[0] ? 1 : 0) + (syscfg_len ? 1 : 0) + (has_mac ? 1 : 0) +
+	    !!(dram_type && *dram_type) + !!(dram_vendor && *dram_vendor) + !!(disk_medium && *disk_medium), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
@@ -3621,6 +3626,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);
+	if (dram_type && *dram_type) adt_prop_str(&a, "dram-type", dram_type);
+	if (dram_vendor && *dram_vendor) adt_prop_str(&a, "dram-vendor", dram_vendor);
+	if (disk_medium && *disk_medium) adt_prop_str(&a, "disk-medium-type", disk_medium);
 	adt_prop(&a, "random-seed", seed, sizeof(seed));
 	adt_prop_str(&a, "firmware-version", "xnulinux-m2");
 	adt_prop_u32(&a, "debug-enabled", 1);

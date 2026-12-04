@@ -1,0 +1,48 @@
+From: xnulinux
+Subject: [PATCH] linux64: pointer authentication is reported for QARMA5 and QARMA3 CPUs
+
+FEAT_PAuth, FEAT_PAuth2, FEAT_FPAC and FEAT_FPACCOMBINE (hw.optional.arm.*, and kHasFeatPAuth in the commpage) come
+from the highest of ID_AA64ISAR1_EL1.API, ID_AA64ISAR1_EL1.APA and ID_AA64ISAR2_EL1.APA3. A Cortex-X925 has only
+APA3 (5), and arm64e runs on it.
+
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -508,17 +508,34 @@
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++	/*
++	 * LINUX64 (xnulinux): pointer authentication by the CPU's own algorithm (API), QARMA5 (APA) or QARMA3
++	 * (ID_AA64ISAR2_EL1.APA3, which XNU does not name). The three fields share one encoding of the levels, so the highest
++	 * of them, moved to API's place, is compared with API's levels. A Cortex-X925 has only APA3.
++	 */
++#define ID_AA64ISAR2_EL1_APA3_OFFSET    12
++#define ID_AA64ISAR2_EL1_APA3_MASK      (0xfull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++	uint64_t pac = isar1 & ID_AA64ISAR1_EL1_API_MASK;
++	uint64_t apa = ((isar1 & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET) << ID_AA64ISAR1_EL1_API_OFFSET;
++	uint64_t apa3 = ((__builtin_arm_rsr64("ID_AA64ISAR2_EL1") & ID_AA64ISAR2_EL1_APA3_MASK) >> ID_AA64ISAR2_EL1_APA3_OFFSET)
++	    << ID_AA64ISAR1_EL1_API_OFFSET;
++	if (apa > pac) {
++		pac = apa;
++	}
++	if (apa3 > pac) {
++		pac = apa3;
++	}
++	if (pac >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
+ 		gARM_FEAT_PAuth = 1;
+ 		bits |= kHasFeatPAuth;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++	if (pac >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
+ 		gARM_FEAT_PAuth2 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++	if (pac >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
+ 		gARM_FEAT_FPAC = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++	if (pac >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
+ 		gARM_FEAT_FPACCOMBINE = 1;
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {

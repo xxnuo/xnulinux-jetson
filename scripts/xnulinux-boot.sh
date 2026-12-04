@@ -542,7 +542,20 @@ fi
 XCPU0=$( (tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true) | cut -d, -f1); XCPU0=${XCPU0:-0}
 SOC_NAME=${SOC_NAME:-$(lscpu -e=CPU,MODELNAME 2>/dev/null | awk -v c="$XCPU0" '$1 == c { $1 = ""; sub(/^ +/, ""); print }' || true)}
 [ "$SOC_NAME" = - ] && SOC_NAME=	# lscpu's "-": the CPU has no model name (a guest)
+# Memory type and maker, from the firmware's memory devices
+DMI=$(sudo dmidecode -t 17 2>/dev/null || true)
+dmi() { awk -F': ' -v k="$1" '$1 ~ "^[ \t]*" k "$" && $2 !~ /^(Unknown|Other|Not Specified|Not Provided|To Be Filled.*)?$/ { print $2; exit }' <<< "$DMI"; }
+DRAM_TYPE=${DRAM_TYPE:-$(dmi Type)}; DRAM_VENDOR=${DRAM_VENDOR:-$(dmi Manufacturer)}
+# The disk's medium, from the block device under it
+DISK_DEV=$DISK; [ -b "$DISK_DEV" ] || DISK_DEV=$(findmnt -no SOURCE -T "$DISK" 2>/dev/null || true)
+case $(lsblk -dno ROTA "$DISK_DEV" 2>/dev/null | tr -d ' ' || true) in
+  0) DISK_MEDIUM=${DISK_MEDIUM:-Solid State};;
+  1) DISK_MEDIUM=${DISK_MEDIUM:-Rotational};;
+esac
 NAMES=()
+[ -n "${DRAM_TYPE:-}" ] && NAMES+=("dram_type=\"$DRAM_TYPE\"")
+[ -n "${DRAM_VENDOR:-}" ] && NAMES+=("dram_vendor=\"$DRAM_VENDOR\"")
+[ -n "${DISK_MEDIUM:-}" ] && NAMES+=("disk_medium=\"$DISK_MEDIUM\"")
 [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
 [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
 [ -n "${XNU_MODEL:-}" ] && NAMES+=("model=\"$XNU_MODEL\"")

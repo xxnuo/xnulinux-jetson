@@ -366,8 +366,13 @@ private:
 // takes an external display whose service is an AppleParavirtDisplay with a ParavirtDisplayPrefs dictionary for paravirtualized,
 // and names it by its CADisplay uniqueId (IOMFBUUID) rather than a random UUID kept in the Data volume. BackBoard's hit tests look
 // the touchscreen's displayUUID (DroidVMInput: IOMFBUUID, as HSTouchHIDService reads a display service's) up among those names.
+// System Information lists a GPU's displays only where a service conforms to AppleCLCD, AppleCLCD2 or IOMobileFramebufferShim.
+static struct DisplayDriverMeta : OSMetaClass {
+    DisplayDriverMeta() : OSMetaClass("AppleCLCD2", IOMobileFramebufferLegacy::metaClass, sizeof(IOMobileFramebufferLegacy)) {}
+    OSObject *alloc() const override { return nullptr; }
+} gDisplayDriverMeta;
 OSDefineMetaClassWithInit(XnuDisplay, IOMobileFramebufferLegacy, )
-XnuDisplay::MetaClass::MetaClass() : OSMetaClass("AppleParavirtDisplay", XnuDisplay::superClass, sizeof(XnuDisplay)) {}
+XnuDisplay::MetaClass::MetaClass() : OSMetaClass("AppleParavirtDisplay", &gDisplayDriverMeta, sizeof(XnuDisplay)) {}
 OSDefineDefaultStructors(XnuDisplay, IOMobileFramebufferLegacy)
 
 static IOPMPowerState gPowerStates[2] = {   // AppleParavirtDisplay's gPowerState
