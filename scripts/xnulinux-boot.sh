@@ -8,6 +8,7 @@
 # Usage: xnulinux-boot.sh            boot it and return once XNU runs
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
+#        xnulinux-boot.sh --disk PATH    boot the specified disk, overriding DISK
 #        xnulinux-boot.sh stop       end it (the disk synced first)
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
@@ -22,8 +23,21 @@
 #   SPARSE_MEM (0|1: 2 MiB sparse demand-allocated RAM)  MEM_RESERVE_MB  BALLOON_TARGET_MB  BALLOON_AUTO_SCAVENGE  SPARSE_POOL_CHUNKS
 #   INSMOD_LOG (/var/tmp/xnu-insmod.log)  LOG_DIR (/var/log/xnulinux)  XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
-# a relative MAC_CONF or DISK in the environment is a file where the caller is (docs/free-kc.md: MAC_CONF=pd.conf DISK=pd.img)
-for v in MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
+WAIT=0; DISK_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
+ARGS=("$@")
+for ((i = 0; i < ${#ARGS[@]}; i++)); do
+  case ${ARGS[i]} in
+    --wait) WAIT=1;;
+    --disk)
+      [ $((i + 1)) -lt ${#ARGS[@]} ] && [ -n "${ARGS[i + 1]}" ] || { echo "xnulinux-boot.sh: --disk needs a path" >&2; exit 2; }
+      DISK_ARG=${ARGS[i + 1]}; i=$((i + 1));;
+    stop) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: stop is said alone" >&2; exit 2; };;
+    *) echo "xnulinux-boot.sh: unknown argument ${ARGS[i]}" >&2; exit 2;;
+  esac
+done
+# a relative --disk, or MAC_CONF or DISK in the environment, is a file where the caller is (docs/free-kc.md:
+# MAC_CONF=pd.conf DISK=pd.img)
+for v in DISK_ARG MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
 [ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf	# for stop as well: the sync is typed into this system's CONSOLE_IN
 INSMOD_LOG=${INSMOD_LOG:-/var/tmp/xnu-insmod.log}
@@ -181,10 +195,9 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
   echo "hosted system stopped"
   exit
 fi
-WAIT=0; [ "${1:-}" = --wait ] && WAIT=1
 MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
 [ -f "$MAC_CONF" ] && . "$MAC_CONF"
-DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; NET=${NET:-auto}; CPUS=${CPUS:-1}; CPUS_ISOLATE=${CPUS_ISOLATE:-1}
+DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; NET=${NET:-auto}; CPUS=${CPUS:-1}; CPUS_ISOLATE=${CPUS_ISOLATE:-1}
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/console-in}; INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}

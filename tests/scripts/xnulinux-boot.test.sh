@@ -33,6 +33,12 @@ EOF
 stub modinfo <<'EOF'
 [ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
 EOF
+stub pgrep <<'EOF'
+if [ "$*" = '-f insmod xnu-ko/xnu.ko' ]; then
+  PATH=${PATH#*:} exec pgrep -f "$T/bin/insmod xnu-ko/xnu.ko"
+fi
+PATH=${PATH#*:} exec pgrep "$@"
+EOF
 stub nproc <<'EOF'
 echo 4
 EOF
@@ -366,6 +372,38 @@ check 'no Module.symvers: the start fails before any build, saying which file' \
 # ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
 FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
 check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]
+
+# ---- --disk, and the arguments of a start and of stop
+loaded() { grep '^insmod xnu-ko/xnu.ko ' "$T/calls" | tail -1; }	# xnu.ko's parameters, as insmod was given them
+has() { case " $(loaded) " in *" $1 "*) return 0;; esac; return 1; }
+for bad in --disk '--disk ""'; do
+  host; eval "boot $bad"; s=$?
+  check "$bad with no path is refused before anything is built" [ $s = 2 -a "$(grep -c 'needs a path' "$T/out")" = 1 -a "$(grep -c '^make ' "$T/calls")" = 0 ]
+done
+host; /bin/bash "$P/scripts/xnulinux-boot.sh" --wait --disk /dev/mapper/xnusys > "$T/out" 2>&1 & w=$!
+wait_for 10 grep -q '^booting' "$T/out"
+/bin/bash "$P/scripts/xnulinux-boot.sh" stop > "$T/out.stop" 2>&1; kill -TERM $w 2>/dev/null; wait $w; s=$?
+check '--wait before --disk: the run is on that disk, is waited for, and ends with status 0 at a stop' eval '[ $s = 0 ] && has disk=/dev/mapper/xnusys'
+host; echo 'DISK=/from/the/conf' > "$R/etc/xnulinux.conf"; echo 'DISK=/from/mac.conf' >> "$R/var/tmp/mac.conf"
+DISK=/from/the/environment boot --disk /dev/mapper/said; s=$?; boot stop
+check "--disk is the disk, whatever /etc/xnulinux.conf, the disk's own configuration and the environment say" eval '[ $s = 0 ] && has disk=/dev/mapper/said'
+host; echo 'DISK=/from/the/conf' > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
+check '... and without it the configuration file still says' eval '[ $s = 0 ] && has disk=/from/the/conf'
+host; (cd "$R/var/tmp" && /bin/bash "$P/scripts/xnulinux-boot.sh" --disk here.img > "$T/out" 2>&1); s=$?; boot stop
+check "--disk with a relative path is the caller's file" eval '[ $s = 0 ] && has "disk=$R/var/tmp/here.img"'
+host; boot --wiat; s=$?
+check 'an argument it does not know is refused, not ignored' [ $s = 2 -a "$(grep -c 'unknown argument --wiat' "$T/out")" = 1 ]
+host; boot
+for more in extra --wait '--disk /dev/null'; do
+  boot stop $more; s=$?
+  check "stop with anything after it ($more) is refused, and the hosted system runs on" [ $s = 2 -a -d "$R/sys/module/xnu" -a "$(grep -c 'stop is said alone' "$T/out")" = 1 ]
+done
+for before in --wait '--disk /dev/null'; do
+  boot $before stop; s=$?
+  check "... as is stop after an option ($before)" [ $s = 2 -a -d "$R/sys/module/xnu" -a "$(grep -c 'stop is said alone' "$T/out")" = 1 ]
+done
+boot stop; s=$?
+check '... and stop alone stops it' [ $s = 0 -a ! -d "$R/sys/module/xnu" ]
 
 # ---- the installer
 host; : > "$T/sudo-asks"
