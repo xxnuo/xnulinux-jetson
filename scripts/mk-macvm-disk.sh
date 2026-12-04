@@ -107,6 +107,23 @@ nosaver = {"Label": "xnulinux.nosaver", "RunAtLoad": True, "LimitLoadToSessionTy
 os.makedirs(D + "/Library/LaunchAgents", exist_ok=True)
 p = D + "/Library/LaunchAgents/xnulinux.nosaver.plist"
 plistlib.dump(nosaver, open(p, "wb")); os.chown(p, 0, 0); os.chmod(p, 0o644)
+clip_src = os.path.join(os.getcwd(), "tools/hosted/xnu-clip-guest.pl")
+if os.path.isfile(clip_src):
+    import shutil
+    os.makedirs(D + "/usr/local/bin", exist_ok=True)
+    clip_dst = D + "/usr/local/bin/xnu-clip-guest.pl"
+    shutil.copyfile(clip_src, clip_dst); os.chown(clip_dst, 0, 0); os.chmod(clip_dst, 0o755)
+    clip_agent = {
+        "Label": "xnulinux.clip-sync",
+        "LimitLoadToSessionType": "Aqua",
+        "ProgramArguments": ["/usr/bin/perl", "/usr/local/bin/xnu-clip-guest.pl", "--connect", "192.168.77.1", "--port", "5989"],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 2,
+        "StandardErrorPath": "/tmp/xnu-clip-guest.log",
+    }
+    cp = D + "/Library/LaunchAgents/xnulinux.clip-sync.plist"
+    plistlib.dump(clip_agent, open(cp, "wb")); os.chown(cp, 0, 0); os.chmod(cp, 0o644)
 p = D + "/private/var/db/com.apple.xpc.launchd/disabled.plist"
 disabled = plistlib.load(open(p, "rb")) if os.path.exists(p) else {}
 disabled.update({label: True for label in os.environ["DISABLE"].split()})

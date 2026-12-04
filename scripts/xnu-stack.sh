@@ -11,7 +11,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DISPLAY_ENABLE=${DISPLAY_ENABLE:-1}
 SELKIES_ENABLE=${SELKIES_ENABLE:-1}
 TUNE_HOST=${TUNE_HOST:-1}
-CLIP_SYNC=${CLIP_SYNC:-0}
+CLIP_SYNC=${CLIP_SYNC:-1}
 CLIP_USER=${CLIP_USER:-${SELKIES_USER:-${VIEWER_USER:-nvidia}}}
 CLIP_FILE=${XNU_CLIP_FILE:-}
 SHARE_DIR=${SHARE_DIR:-}
@@ -34,7 +34,7 @@ Options:
   --no-boot Skip xnulinux-boot.sh start/stop (used by xnu-stack.service alongside xnulinux.service)
 
 Configuration: /etc/xnulinux.conf and environment overrides:
-  DISPLAY_ENABLE=1  SELKIES_ENABLE=1  TUNE_HOST=1  CLIP_SYNC=0  SHARE_DIR=  SHARE_PORT=8088
+  DISPLAY_ENABLE=1  SELKIES_ENABLE=1  TUNE_HOST=1  CLIP_SYNC=1  SHARE_DIR=  SHARE_PORT=8088
   GUEST_IP=192.168.77.2  XNU_SSH_PORT=  XNU_PORT_FORWARDS=  JETSON_CLOCKS=auto
 EOF
 }
@@ -95,15 +95,6 @@ cmd_start() {
     fi
   fi
 
-  if [ "$SELKIES_ENABLE" = 1 ] && [ -x "$REPO_ROOT/tools/hosted/xnu-selkies.sh" ]; then
-    HOSTCPUS="$host_cpus" bash "$REPO_ROOT/tools/hosted/xnu-selkies.sh" start
-  fi
-
-  if [ "$TUNE_HOST" = 1 ] && [ -x "$REPO_ROOT/scripts/xnu-tune-host.sh" ]; then
-    start_unit_if_needed xnu-tune-host -p CPUAffinity="$host_cpus" -p Restart=on-failure \
-      /bin/bash "$REPO_ROOT/scripts/xnu-tune-host.sh" --daemon
-  fi
-
   if [ "$CLIP_SYNC" = 1 ] && [ -f "$REPO_ROOT/tools/hosted/xnu-clip-sync.py" ]; then
     local clip_args=(--host --bind 192.168.77.1)
     [ -n "$CLIP_FILE" ] && clip_args+=(--clip-file "$CLIP_FILE")
@@ -112,6 +103,15 @@ cmd_start() {
       -E "DISPLAY=${DISPLAY_NUM:-:0}" \
       -p Restart=on-failure \
       /usr/bin/python3 "$REPO_ROOT/tools/hosted/xnu-clip-sync.py" "${clip_args[@]}"
+  fi
+
+  if [ "$SELKIES_ENABLE" = 1 ] && [ -x "$REPO_ROOT/tools/hosted/xnu-selkies.sh" ]; then
+    HOSTCPUS="$host_cpus" bash "$REPO_ROOT/tools/hosted/xnu-selkies.sh" start
+  fi
+
+  if [ "$TUNE_HOST" = 1 ] && [ -x "$REPO_ROOT/scripts/xnu-tune-host.sh" ]; then
+    start_unit_if_needed xnu-tune-host -p CPUAffinity="$host_cpus" -p Restart=on-failure \
+      /bin/bash "$REPO_ROOT/scripts/xnu-tune-host.sh" --daemon
   fi
 
   if [ -n "$SHARE_DIR" ] && [ -d "$SHARE_DIR" ] && [ -x "$REPO_ROOT/tools/hosted/xnu-share.sh" ]; then

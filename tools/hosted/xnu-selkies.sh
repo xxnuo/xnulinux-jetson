@@ -46,6 +46,12 @@ AUDIO_ENABLED="${AUDIO_ENABLED:-true}"
 AUDIO_BRIDGE="${AUDIO_BRIDGE:-1}"
 AUDIO_PORT="${AUDIO_PORT:-47130}"
 AUDIO_RECV="${AUDIO_RECV:-$SCRIPT_DIR/xnu-audio/xnu-audio-recv.py}"
+CLIPBOARD_ENABLED="${CLIPBOARD_ENABLED:-true}"
+BINARY_CLIPBOARD="${BINARY_CLIPBOARD:-true}"
+CLIP_BRIDGE="${CLIP_BRIDGE:-1}"
+CLIP_BIND="${CLIP_BIND:-192.168.77.1}"
+CLIP_PORT="${CLIP_PORT:-5989}"
+CLIP_SYNC_BIN="${CLIP_SYNC_BIN:-$SCRIPT_DIR/xnu-clip-sync.py}"
 UI_TITLE="${UI_TITLE:-xnulinux ($(hostname -s))}"
 RUN_SCRIPT="${RUN_SCRIPT:-/run/xnu-selkies-run.sh}"
 
@@ -67,7 +73,8 @@ Environment overrides:
   USE_PAINT_OVER=$USE_PAINT_OVER  PAINT_OVER_JPEG_QUALITY=$PAINT_OVER_JPEG_QUALITY
   VIDEO_PAINTOVER_CRF=$VIDEO_PAINTOVER_CRF  VIDEO_PAINTOVER_BURST=$VIDEO_PAINTOVER_BURST
   CONGESTION_CONTROL=$CONGESTION_CONTROL  HEADLESS_WIDTH=$HEADLESS_WIDTH  HEADLESS_HEIGHT=$HEADLESS_HEIGHT
-  AUDIO_BRIDGE=$AUDIO_BRIDGE  CERT_REGEN=$CERT_REGEN
+  AUDIO_BRIDGE=$AUDIO_BRIDGE  CLIP_BRIDGE=$CLIP_BRIDGE  CLIP_PORT=$CLIP_PORT  CERT_REGEN=$CERT_REGEN
+  CLIPBOARD_ENABLED=$CLIPBOARD_ENABLED  BINARY_CLIPBOARD=$BINARY_CLIPBOARD
 EOF
 }
 
@@ -418,11 +425,22 @@ AUDIO_ENABLED=$(printf '%q' "$AUDIO_ENABLED")
 AUDIO_BRIDGE=$(printf '%q' "$AUDIO_BRIDGE")
 AUDIO_PORT=$(printf '%q' "$AUDIO_PORT")
 AUDIO_RECV=$(printf '%q' "$AUDIO_RECV")
+CLIPBOARD_ENABLED=$(printf '%q' "$CLIPBOARD_ENABLED")
+BINARY_CLIPBOARD=$(printf '%q' "$BINARY_CLIPBOARD")
+CLIP_BRIDGE=$(printf '%q' "$CLIP_BRIDGE")
+CLIP_BIND=$(printf '%q' "$CLIP_BIND")
+CLIP_PORT=$(printf '%q' "$CLIP_PORT")
+CLIP_SYNC_BIN=$(printf '%q' "$CLIP_SYNC_BIN")
 UI_TITLE=$(printf '%q' "$UI_TITLE")
 EOF
 	sudo tee -a "$run_tmp" >/dev/null <<'EOF'
 audio_pid=""
+clip_pid=""
 cleanup() {
+	if [ -n "$clip_pid" ] && kill -0 "$clip_pid" 2>/dev/null; then
+		kill "$clip_pid" 2>/dev/null || true
+		wait "$clip_pid" 2>/dev/null || true
+	fi
 	if [ -n "$audio_pid" ] && kill -0 "$audio_pid" 2>/dev/null; then
 		kill "$audio_pid" 2>/dev/null || true
 		wait "$audio_pid" 2>/dev/null || true
@@ -434,6 +452,13 @@ if [ "$AUDIO_BRIDGE" = "1" ] && [ "$AUDIO_ENABLED" = "true" ] && [ -f "$AUDIO_RE
 	if ! ss -uln 2>/dev/null | grep -E ":${AUDIO_PORT}[[:space:]]" >/dev/null; then
 		python3 "$AUDIO_RECV" --port "$AUDIO_PORT" >/dev/null 2>&1 &
 		audio_pid=$!
+	fi
+fi
+
+if [ "$CLIP_BRIDGE" = "1" ] && [ "$CLIPBOARD_ENABLED" != "false" ] && [ -f "$CLIP_SYNC_BIN" ]; then
+	if ! ss -tln 2>/dev/null | grep -E ":${CLIP_PORT}[[:space:]]" >/dev/null; then
+		python3 "$CLIP_SYNC_BIN" --host --bind "$CLIP_BIND" --port "$CLIP_PORT" &
+		clip_pid=$!
 	fi
 fi
 
@@ -475,7 +500,8 @@ env ${SELKIES_ENV[@]+"${SELKIES_ENV[@]}"} "$SELKIES_BIN" \
 	--video-paintover-crf "$VIDEO_PAINTOVER_CRF" \
 	--video-paintover-burst-frames "$VIDEO_PAINTOVER_BURST" \
 	--congestion-control="$CONGESTION_CONTROL" \
-	--enable-clipboard=true \
+	--enable-clipboard="$CLIPBOARD_ENABLED" \
+	--enable-binary-clipboard="$BINARY_CLIPBOARD" \
 	--audio-enabled="$AUDIO_ENABLED" \
 	--audio-on-start="$AUDIO_ENABLED" \
 	--gamepad-enabled=false \
@@ -527,9 +553,9 @@ cmd_status() {
 		printf '  %-14s %s\n' "$u:" "$(systemctl is-active "$u" 2>/dev/null || true)"
 	done
 	echo "processes:"
-	ps -e -o pid,psr,pcpu,pmem,comm | awk 'NR==1 || /selkies|xnu-audio|pw-play|xnu-sdl-viewer/' | sed 's/^/  /'
+	ps -e -o pid,psr,pcpu,pmem,comm | awk 'NR==1 || /selkies|xnu-audio|xnu-clip|pw-play|xnu-sdl-viewer/' | sed 's/^/  /'
 	echo "listen:"
-	ss -tln 2>/dev/null | grep -E ":${PORT}[[:space:]]" | sed 's/^/  /' || echo "  (not listening on :$PORT)"
+	ss -tln 2>/dev/null | grep -E ":(${PORT}|${CLIP_PORT})[[:space:]]" | sed 's/^/  /' || echo "  (not listening on :$PORT)"
 	local proto="http" host_ip
 	[ "$ENABLE_HTTPS" = "true" ] && proto="https"
 	host_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
