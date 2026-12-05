@@ -68,6 +68,10 @@ if [ -r "$MOD_DIR/xnu.ko" ]; then
 fi
 if [ "$vermagic_ok" != 1 ]; then
   KBUILD="/lib/modules/$KREL/build"
+  if [ ! -f "$KBUILD/Makefile" ]; then
+    K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$KREL*/Makefile" -print -quit 2>/dev/null || true)
+    [ -n "$K_CAND" ] && KBUILD=$(dirname "$K_CAND")
+  fi
   if [ -f "$KBUILD/Makefile" ] && [ -d "$XNU_HOME/src/xnu-ko" ]; then
     echo "xnulinux-jetson: building kernel modules for $KREL from $XNU_HOME/src..."
     mkdir -p "$MOD_DIR"

@@ -321,12 +321,18 @@ cmd_doctor() {
   local fail=0
   echo "=== xnuctl doctor ==="
   echo "[ok] hardware=$XNU_HW kernel=$(uname -r)"
+  local krel kbuild
+  krel=$(uname -r)
+  kbuild="/lib/modules/$krel/build"
+  if [ ! -f "$kbuild/Makefile" ]; then
+    kbuild=$(dirname "$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$krel*/Makefile" -print -quit 2>/dev/null || true)" 2>/dev/null || true)
+  fi
   if vermagic_matches "$MODULE_DIR/xnu.ko" && { [ -d /sys/module/fki ] || vermagic_matches "$MODULE_DIR/fki.ko"; }; then
-    echo "[ok] prebuilt modules match $(uname -r)"
-  elif [ -f "/lib/modules/$(uname -r)/build/Makefile" ]; then
-    echo "[warn] prebuilt modules absent/mismatch; kernel headers available for fallback build"
+    echo "[ok] prebuilt modules match $krel"
+  elif [ -n "$kbuild" ] && [ -f "$kbuild/Makefile" ]; then
+    echo "[warn] prebuilt modules absent/mismatch; kernel headers available for fallback build ($kbuild)"
   else
-    echo "[fail] no matching prebuilt modules and no kernel headers for $(uname -r)"
+    echo "[fail] no matching prebuilt modules and no kernel headers for $krel"
     fail=1
   fi
   if [ "$XNU_HW" = "orin" ] && [ "$(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || true)" = "1" ]; then

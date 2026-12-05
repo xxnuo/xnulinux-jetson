@@ -161,6 +161,10 @@ else
     install -m 0644 "$MODULE_DIR/xnu.ko" "$XNU_ROOT/modules/$KREL/xnu.ko"
   else
     KBUILD=${KDIR:-/lib/modules/$KREL/build}
+    if [ ! -f "$KBUILD/Makefile" ]; then
+      K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$KREL*/Makefile" -print -quit 2>/dev/null || true)
+      [ -n "$K_CAND" ] && KBUILD=$(dirname "$K_CAND")
+    fi
     [ -f "$KBUILD/Makefile" ] || { echo "build-deb.sh: missing kernel build tree ($KBUILD)" >&2; exit 1; }
     MOD_BUILD="$WORK_ROOT/mods"
     mkdir -p "$MOD_BUILD/fki-ko" "$MOD_BUILD/xnu-ko" "$MOD_BUILD/xnu-patches"

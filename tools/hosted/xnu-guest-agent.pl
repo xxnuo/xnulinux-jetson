@@ -317,6 +317,22 @@ sub sync_once {
         unlink($s->{bakp}) if $s->{had_orig};
     }
 
+    if ($ROOT eq '' && -x '/usr/bin/codesign') {
+        my %bundles;
+        for my $item (@staged) {
+            my $dest = $item->{dest};
+            if ($dest =~ m{\.(?:dylib|so)$} || $dest =~ m{/Contents/MacOS/}) {
+                system('/usr/bin/codesign', '-s', '-', '--force', $dest);
+            }
+            if ($dest =~ m{^(/Library/(?:GPUBundles|Audio/Plug-Ins/HAL|Video/Plug-Ins)/[^/]+\.(?:bundle|driver))/}) {
+                $bundles{$1} = 1;
+            }
+        }
+        for my $b (sort keys %bundles) {
+            system('/usr/bin/codesign', '-s', '-', '--force', $b) if -d $b;
+        }
+    }
+
     eval { write_current_version($target_ver); };
 
     my %actions;
