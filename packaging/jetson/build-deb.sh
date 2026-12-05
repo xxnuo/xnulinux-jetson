@@ -110,9 +110,10 @@ if [ "$MOCK_ARTIFACTS" = 1 ]; then
   printf 'mock-kc\n' > "$XNU_ROOT/firmware/xnu/kc.bin"
   printf 'mock-tc\n' > "$XNU_ROOT/firmware/xnu/trustcache-mac.bin"
 else
-  HOSTED_BUILD="$WORK_ROOT/hosted"
-  mkdir -p "$HOSTED_BUILD"
+  HOSTED_BUILD="$WORK_ROOT/tools/hosted"
+  mkdir -p "$HOSTED_BUILD" "$WORK_ROOT/xnu-ko"
   cp -a "$REPO_ROOT/tools/hosted/." "$HOSTED_BUILD/"
+  cp -f "$REPO_ROOT/xnu-ko/xnu_disk_ctl.h" "$WORK_ROOT/xnu-ko/xnu_disk_ctl.h"
   make -s -C "$HOSTED_BUILD" clean >/dev/null 2>&1 || true
   make -s -C "$HOSTED_BUILD" xnu-sdl-viewer xnu-stream-server xnu-disk-ctl libxnu-thor-nvenc-shim.so
   install -m 0755 "$HOSTED_BUILD/xnu-sdl-viewer" "$XNU_ROOT/bin/xnu-sdl-viewer"
