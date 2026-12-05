@@ -6,12 +6,26 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-[ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf
+XNU_CONF=${XNU_CONF:-/etc/xnulinux.conf}
+[ -f "$XNU_CONF" ] && . "$XNU_CONF"
 
 DISPLAY_ENABLE=${DISPLAY_ENABLE:-1}
 SELKIES_ENABLE=${SELKIES_ENABLE:-1}
 TUNE_HOST=${TUNE_HOST:-1}
 CLIP_SYNC=${CLIP_SYNC:-1}
+GUEST_UPDATE_ENABLE=${GUEST_UPDATE_ENABLE:-0}
+GUEST_UPDATE_BIND=${GUEST_UPDATE_BIND:-192.168.77.1}
+GUEST_UPDATE_PORT=${GUEST_UPDATE_PORT:-5990}
+GUEST_UPDATE_PAYLOAD_DIR=${GUEST_UPDATE_PAYLOAD_DIR:-$REPO_ROOT/guest-payload}
+GUEST_UPDATE_STATUS_FILE=${GUEST_UPDATE_STATUS_FILE:-${XNU_RUN_DIR:-/run}/guest-update-status.json}
+GUEST_UPDATE_AUTO_REBOOT=${GUEST_UPDATE_AUTO_REBOOT:-0}
+XNU_BOOT_SH=${XNU_BOOT_SH:-$REPO_ROOT/scripts/xnulinux-boot.sh}
+XNU_DISPLAY_SH=${XNU_DISPLAY_SH:-$REPO_ROOT/tools/hosted/xnu-display.sh}
+XNU_SELKIES_SH=${XNU_SELKIES_SH:-$REPO_ROOT/tools/hosted/xnu-selkies.sh}
+XNU_TUNE_HOST_SH=${XNU_TUNE_HOST_SH:-$REPO_ROOT/scripts/xnu-tune-host.sh}
+XNU_CLIP_SYNC_PY=${XNU_CLIP_SYNC_PY:-$REPO_ROOT/tools/hosted/xnu-clip-sync.py}
+XNU_SHARE_SH=${XNU_SHARE_SH:-$REPO_ROOT/tools/hosted/xnu-share.sh}
+XNU_GUEST_UPDATER_PY=${XNU_GUEST_UPDATER_PY:-$REPO_ROOT/tools/hosted/xnu-guest-update-srv.py}
 CLIP_USER=${CLIP_USER:-${SELKIES_USER:-${VIEWER_USER:-nvidia}}}
 CLIP_FILE=${XNU_CLIP_FILE:-}
 SHARE_DIR=${SHARE_DIR:-}
@@ -81,49 +95,67 @@ start_unit_if_needed() {
 cmd_start() {
   cd "$REPO_ROOT"
   if [ "$NO_BOOT" = 0 ] && [ ! -d /sys/module/xnu ]; then
-    bash "$REPO_ROOT/scripts/xnulinux-boot.sh"
+    bash "$XNU_BOOT_SH"
   fi
 
   local host_cpus
   host_cpus=$(detect_host_cpus)
 
-  if [ "$DISPLAY_ENABLE" = 1 ] && [ -x "$REPO_ROOT/tools/hosted/xnu-display.sh" ]; then
+  if [ "$DISPLAY_ENABLE" = 1 ] && [ -x "$XNU_DISPLAY_SH" ]; then
     if wait_for_fb; then
-      HOSTCPUS="$host_cpus" bash "$REPO_ROOT/tools/hosted/xnu-display.sh" start
+      HOSTCPUS="$host_cpus" bash "$XNU_DISPLAY_SH" start
     else
       echo "xnu-stack: /dev/xnu-fb did not appear within ${FB_WAIT_SECS}s; skipping xnu-display" >&2
     fi
   fi
 
-  if [ "$CLIP_SYNC" = 1 ] && [ -f "$REPO_ROOT/tools/hosted/xnu-clip-sync.py" ]; then
+  if [ "$CLIP_SYNC" = 1 ] && [ -f "$XNU_CLIP_SYNC_PY" ]; then
     local clip_args=(--host --bind 192.168.77.1)
     [ -n "$CLIP_FILE" ] && clip_args+=(--clip-file "$CLIP_FILE")
     start_unit_if_needed xnu-clip-sync -p CPUAffinity="$host_cpus" \
       -p User="$CLIP_USER" -p Group="$CLIP_USER" \
       -E "DISPLAY=${DISPLAY_NUM:-:0}" \
       -p Restart=on-failure \
-      /usr/bin/python3 "$REPO_ROOT/tools/hosted/xnu-clip-sync.py" "${clip_args[@]}"
+      /usr/bin/python3 "$XNU_CLIP_SYNC_PY" "${clip_args[@]}"
   fi
 
-  if [ "$SELKIES_ENABLE" = 1 ] && [ -x "$REPO_ROOT/tools/hosted/xnu-selkies.sh" ]; then
-    HOSTCPUS="$host_cpus" bash "$REPO_ROOT/tools/hosted/xnu-selkies.sh" start
+  if [ "$GUEST_UPDATE_ENABLE" = 1 ] && [ -f "$XNU_GUEST_UPDATER_PY" ] && [ -f "$GUEST_UPDATE_PAYLOAD_DIR/manifest.json" ]; then
+    local upd_args=(
+      --bind "$GUEST_UPDATE_BIND"
+      --port "$GUEST_UPDATE_PORT"
+      --payload-dir "$GUEST_UPDATE_PAYLOAD_DIR"
+      --status-file "$GUEST_UPDATE_STATUS_FILE"
+    )
+    if [ "$GUEST_UPDATE_AUTO_REBOOT" = 1 ] && [ -n "${GUEST_UPDATE_REBOOT_CMD:-}" ]; then
+      upd_args+=(--auto-reboot-cmd "$GUEST_UPDATE_REBOOT_CMD" --reboot-marker-dir "${XNU_RUN_DIR:-/run}")
+    fi
+    start_unit_if_needed xnu-guest-updater -p CPUAffinity="$host_cpus" \
+      -p Restart=on-failure \
+      /usr/bin/python3 "$XNU_GUEST_UPDATER_PY" "${upd_args[@]}"
   fi
 
-  if [ "$TUNE_HOST" = 1 ] && [ -x "$REPO_ROOT/scripts/xnu-tune-host.sh" ]; then
+  if [ "$SELKIES_ENABLE" = 1 ] && [ -x "$XNU_SELKIES_SH" ]; then
+    HOSTCPUS="$host_cpus" bash "$XNU_SELKIES_SH" start
+  fi
+
+  if [ "$TUNE_HOST" = 1 ] && [ -x "$XNU_TUNE_HOST_SH" ]; then
+    local tune_env=()
+    [ -n "${JETSON_CLOCKS_STATE:-}" ] && tune_env+=(-E "JETSON_CLOCKS_STATE=$JETSON_CLOCKS_STATE")
     start_unit_if_needed xnu-tune-host -p CPUAffinity="$host_cpus" \
       -p Nice="${TUNE_HOST_NICE:-10}" -p CPUWeight="${TUNE_HOST_CPU_WEIGHT:-20}" \
       -p Restart=on-failure \
-      /bin/bash "$REPO_ROOT/scripts/xnu-tune-host.sh" --daemon
+      "${tune_env[@]}" \
+      /bin/bash "$XNU_TUNE_HOST_SH" --daemon
   fi
 
-  if [ -n "$SHARE_DIR" ] && [ -d "$SHARE_DIR" ] && [ -x "$REPO_ROOT/tools/hosted/xnu-share.sh" ]; then
+  if [ -n "$SHARE_DIR" ] && [ -d "$SHARE_DIR" ] && [ -x "$XNU_SHARE_SH" ]; then
     local share_args=(--bind 192.168.77.1 --port "$SHARE_PORT" --wait-net 15)
     [ "$SHARE_RO" = 1 ] && share_args+=(--ro)
     share_args+=("$SHARE_DIR")
     start_unit_if_needed xnu-share -p CPUAffinity="$host_cpus" \
       -p User="$CLIP_USER" -p Group="$CLIP_USER" \
       -p Restart=on-failure \
-      /bin/bash "$REPO_ROOT/tools/hosted/xnu-share.sh" "${share_args[@]}"
+      /bin/bash "$XNU_SHARE_SH" "${share_args[@]}"
   fi
 
   cmd_status
@@ -131,21 +163,21 @@ cmd_start() {
 
 cmd_stop() {
   cd "$REPO_ROOT"
-  for u in xnu-share xnu-clip-sync xnu-tune-host; do
+  for u in xnu-share xnu-clip-sync xnu-guest-updater xnu-tune-host; do
     if [ "$(systemctl is-active "$u" 2>/dev/null || true)" = "active" ]; then
       sudo systemctl stop "$u" 2>/dev/null || true
     fi
   done
-  if [ -x "$REPO_ROOT/tools/hosted/xnu-selkies.sh" ] &&
+  if [ -x "$XNU_SELKIES_SH" ] &&
      [ "$(systemctl is-active xnu-selkies 2>/dev/null || true)" = "active" ]; then
-    bash "$REPO_ROOT/tools/hosted/xnu-selkies.sh" stop
+    bash "$XNU_SELKIES_SH" stop
   fi
-  if [ -x "$REPO_ROOT/tools/hosted/xnu-display.sh" ] &&
+  if [ -x "$XNU_DISPLAY_SH" ] &&
      [ "$(systemctl is-active xnu-display 2>/dev/null || true)" = "active" ]; then
-    bash "$REPO_ROOT/tools/hosted/xnu-display.sh" stop
+    bash "$XNU_DISPLAY_SH" stop
   fi
   if [ "$NO_BOOT" = 0 ] && [ -d /sys/module/xnu ]; then
-    bash "$REPO_ROOT/scripts/xnulinux-boot.sh" stop
+    bash "$XNU_BOOT_SH" stop
   fi
   echo "xnu-stack: stopped"
 }
@@ -156,8 +188,8 @@ cmd_status() {
   if [ -d /sys/module/fki ]; then echo "  fki: loaded"; else echo "  fki: unloaded"; fi
   if [ -d /sys/module/xnu ]; then echo "  xnu: loaded"; else echo "  xnu: unloaded"; fi
   echo "services:"
-  for u in xnulinux xnudrmd xnu-display xnu-selkies xnu-tune-host xnu-clip-sync xnu-share; do
-    printf '  %-16s %s\n' "$u:" "$(systemctl is-active "$u" 2>/dev/null || true)"
+  for u in xnulinux xnudrmd xnu-display xnu-selkies xnu-tune-host xnu-clip-sync xnu-guest-updater xnu-share; do
+    printf '  %-18s %s\n' "$u:" "$(systemctl is-active "$u" 2>/dev/null || true)"
   done
   echo "network:"
   echo "  guest_ip: $GUEST_IP (macos.xnu.local)"
@@ -166,9 +198,9 @@ cmd_status() {
     host_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
     echo "  dev_ssh:  ssh -p ${XNU_SSH_PORT} <user>@${host_ip:-<host-ip>}"
   fi
-  if [ -x "$REPO_ROOT/scripts/xnu-tune-host.sh" ]; then
+  if [ -x "$XNU_TUNE_HOST_SH" ]; then
     echo "tuning:"
-    echo "  $(bash "$REPO_ROOT/scripts/xnu-tune-host.sh" --status 2>/dev/null || true)"
+    echo "  $(bash "$XNU_TUNE_HOST_SH" --status 2>/dev/null || true)"
   fi
 }
 

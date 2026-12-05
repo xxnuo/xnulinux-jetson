@@ -1,0 +1,4 @@
+selkies==2.2.1
+pixelflux==2.2.3
+aiohttp==3.14.5
+pillow==10.2.0

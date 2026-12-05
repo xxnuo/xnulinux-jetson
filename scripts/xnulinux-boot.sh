@@ -39,12 +39,31 @@ done
 # MAC_CONF=pd.conf DISK=pd.img)
 for v in DISK_ARG MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
-[ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf	# for stop as well: the sync is typed into this system's CONSOLE_IN
+XNU_CONF=${XNU_CONF:-/etc/xnulinux.conf}
+[ -f "$XNU_CONF" ] && . "$XNU_CONF"	# for stop as well: the sync is typed into this system's CONSOLE_IN
+if [ -n "${XNU_RUN_DIR:-}" ]; then
+  mkdir -p "$XNU_RUN_DIR" 2>/dev/null || sudo mkdir -p "$XNU_RUN_DIR" 2>/dev/null || true
+  chmod 0755 "$XNU_RUN_DIR" 2>/dev/null || sudo chmod 0755 "$XNU_RUN_DIR" 2>/dev/null || true
+  CONSOLE_IN=${CONSOLE_IN:-$XNU_RUN_DIR/console-in}
+  INPUT_IN=${INPUT_IN:-$XNU_RUN_DIR/xnu-input}
+  FB_DUMP=${FB_DUMP-$XNU_RUN_DIR/xnu-fb.raw}
+  INSMOD_LOG=${INSMOD_LOG:-$XNU_RUN_DIR/xnu-insmod.log}
+  WQ_ORIG=${WQ_ORIG:-$XNU_RUN_DIR/xnu-wq-cpumask.orig}
+  KTHREAD_AFFINITY_FILE=${KTHREAD_AFFINITY_FILE:-$XNU_RUN_DIR/xnu-kthread-affinity}
+  IRQ_AFFINITY_FILE=${IRQ_AFFINITY_FILE:-$XNU_RUN_DIR/xnu-irq-affinity}
+  JETSON_CLOCKS_STATE=${JETSON_CLOCKS_STATE:-$XNU_RUN_DIR/xnu-jetson-clocks.conf}
+fi
+XNU_KO=${XNU_KO:-xnu-ko/xnu.ko}
+FKI_KO=${FKI_KO:-fki-ko/fki.ko}
+MODULE_SRC_DIR=${MODULE_SRC_DIR:-$PWD}
+VM_NET_UP_SH=${VM_NET_UP_SH:-scripts/vm-net-up.sh}
+FIRMWARE_PATH_SYSFS=${FIRMWARE_PATH_SYSFS:-/sys/module/firmware_class/parameters/path}
 INSMOD_LOG=${INSMOD_LOG:-/var/tmp/xnu-insmod.log}
 LOG_DIR=${LOG_DIR:-/var/log/xnulinux}
 WQ_CPUMASK=/sys/devices/virtual/workqueue/cpumask
-WQ_ORIG=/var/tmp/xnu-wq-cpumask.orig
+WQ_ORIG=${WQ_ORIG:-/var/tmp/xnu-wq-cpumask.orig}
 KTHREAD_AFFINITY_FILE=${KTHREAD_AFFINITY_FILE:-/run/xnu-kthread-affinity}
+IRQ_AFFINITY_FILE=${IRQ_AFFINITY_FILE:-/run/xnu-irq-affinity}
 PROC_ROOT=${PROC_ROOT:-/proc}
 MEMINFO_FILE=${MEMINFO_FILE:-/proc/meminfo}
 DT_COMPAT_FILE=${DT_COMPAT_FILE:-/proc/device-tree/compatible}
@@ -91,9 +110,9 @@ restore_jetson_clocks() {
   fi
 }
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
-  local f v; [ -s /run/xnu-irq-affinity ] || return 0
-  while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
-  sudo rm -f /run/xnu-irq-affinity
+  local f v; [ -s "$IRQ_AFFINITY_FILE" ] || return 0
+  while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < "$IRQ_AFFINITY_FILE"
+  sudo rm -f "$IRQ_AFFINITY_FILE"
 }
 kthreads_back() {
   local pid comm orig_cpus cur_comm
@@ -162,6 +181,9 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
   if [ ! -d /sys/module/xnu ]; then
     sudo systemctl stop xnudrmd 2>/dev/null || true
     restore_host_cpus
+    if [ "${NET_CLEANUP_ON_STOP:-0}" = 1 ] && [ -f "$VM_NET_UP_SH" ]; then
+      bash "$VM_NET_UP_SH" down || true
+    fi
     echo "no hosted system is running"; exit 0
   fi
   # Flush guest APFS dirty buffers before halting XNU; optional graceful halt when STOP_GRACEFUL_HALT=1.
@@ -172,17 +194,17 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
     printf 'halt\n' >> "${CONSOLE_IN:-/var/tmp/console-in}" 2>/dev/null ||
       printf 'halt\n' | sudo tee -a "${CONSOLE_IN:-/var/tmp/console-in}" >/dev/null 2>&1 || true
     for _ in $(seq 1 "${STOP_HALT_WAIT:-15}"); do
-      pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
+      pgrep -f "insmod $XNU_KO" >/dev/null || break
       sleep 1
     done
   fi
-  if pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; then
+  if pgrep -f "insmod $XNU_KO" >/dev/null; then
     echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
     # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
-    for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
+    for _ in $(seq 1 600); do pgrep -f "insmod $XNU_KO" >/dev/null || break; sleep 0.2; done
   fi
   # Stop active companion services that may hold /dev/xnu-fb open so rmmod xnu never fails on host reboot.
-  for _u in xnu-selkies xnu-display xnu-clip-sync xnu-share xnu-tune-host; do
+  for _u in xnu-guest-updater xnu-selkies xnu-display xnu-clip-sync xnu-share xnu-tune-host; do
     if [ "$(systemctl is-active "$_u" 2>/dev/null || true)" = "active" ]; then
       sudo systemctl stop "$_u" 2>/dev/null || true
     fi
@@ -191,6 +213,9 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
   restore_host_cpus
+  if [ "${NET_CLEANUP_ON_STOP:-0}" = 1 ] && [ -f "$VM_NET_UP_SH" ]; then
+    bash "$VM_NET_UP_SH" down || true
+  fi
   sync
   echo "hosted system stopped"
   exit
@@ -332,27 +357,78 @@ resolve_fb_hz
 [ -n "${FB_HZ:-}" ] && BOOTARGS="$BOOTARGS droidvm-display-hz=$FB_HZ"
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
-
-K=${KDIR:-/lib/modules/$(uname -r)/build}
-if [ ! -f "$K/Makefile" ]; then
-  K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$(uname -r)*/Makefile" -print -quit 2>/dev/null || true)
-  [ -n "$K_CAND" ] && K=$(dirname "$K_CAND")
-fi
-[ -f "$K/Makefile" ] || { echo "missing kernel build tree ($K)" >&2; exit 1; }
-build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
-  local log ko; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
-    { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
-  ko=$1/${1%-ko}.ko
-  if [ -x "$K/scripts/sign-file" ] && [ -r "$K/certs/signing_key.pem" ] && [ -r "$K/certs/signing_key.x509" ]; then
-    "$K/scripts/sign-file" sha512 "$K/certs/signing_key.pem" "$K/certs/signing_key.x509" "$ko"
+check_orin_nvme_irq() {
+  if [ -r "$DT_COMPAT_FILE" ] && tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qx 'nvidia,tegra234'; then
+    if [ "$(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || true)" = "1" ]; then
+      if [ "${NVME_IRQ_STRICT:-0}" = 1 ]; then
+        echo "error: Orin (tegra234) still has nvme.use_threaded_interrupts=1 active; reboot to apply extlinux.conf changes (or run with --ignore-nvme-irq)" >&2
+        return 1
+      fi
+      echo "warning: Orin (tegra234) has nvme.use_threaded_interrupts=1 (causes 30s NVMe I/O timeouts under XNU); set nvme.use_threaded_interrupts=0 in /boot/extlinux/extlinux.conf and reboot" >&2
+    fi
   fi
 }
-FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
-if [ -n "$FKI_BUILTIN" ]; then
-  build xnu-ko
+check_orin_nvme_irq
+
+KREL=$(uname -r)
+vermagic_matches() {
+  local ko=$1 vm
+  [ -r "$ko" ] || return 1
+  vm=$(modinfo -F vermagic "$ko" 2>/dev/null || true)
+  case "$vm" in
+    "$KREL "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+USE_PREBUILT_MODS=0
+FKI_BUILTIN=
+if [ -n "${MODULE_DIR:-}" ] && vermagic_matches "$MODULE_DIR/xnu.ko"; then
+  if [ -d /sys/module/fki ] && [ ! -r /sys/module/fki/srcversion ]; then
+    FKI_BUILTIN=1
+    USE_PREBUILT_MODS=1
+  elif vermagic_matches "$MODULE_DIR/fki.ko"; then
+    USE_PREBUILT_MODS=1
+  fi
+fi
+if [ "$USE_PREBUILT_MODS" = 1 ]; then
+  XNU_KO=$MODULE_DIR/xnu.ko
+  FKI_KO=$MODULE_DIR/fki.ko
 else
-  build fki-ko
-  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+  K=${KDIR:-/lib/modules/$KREL/build}
+  if [ ! -f "$K/Makefile" ]; then
+    K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$KREL*/Makefile" -print -quit 2>/dev/null || true)
+    [ -n "$K_CAND" ] && K=$(dirname "$K_CAND")
+  fi
+  [ -f "$K/Makefile" ] || { echo "missing kernel build tree ($K)" >&2; exit 1; }
+  build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
+    local log ko; log=$(make -s -C "$K" M="$MODULE_SRC_DIR/$1" ${2:-} modules 2>&1) ||
+      { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
+    ko=$MODULE_SRC_DIR/$1/${1%-ko}.ko
+    if [ -x "$K/scripts/sign-file" ] && [ -r "$K/certs/signing_key.pem" ] && [ -r "$K/certs/signing_key.x509" ]; then
+      "$K/scripts/sign-file" sha512 "$K/certs/signing_key.pem" "$K/certs/signing_key.x509" "$ko"
+    fi
+  }
+  FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+  if [ -n "$FKI_BUILTIN" ]; then
+    build xnu-ko
+    if [ "$MODULE_SRC_DIR" != "$PWD" ]; then
+      XNU_KO=$MODULE_SRC_DIR/xnu-ko/xnu.ko
+    fi
+  else
+    build fki-ko
+    build xnu-ko "KBUILD_EXTRA_SYMBOLS=$MODULE_SRC_DIR/fki-ko/Module.symvers"
+    if [ "$MODULE_SRC_DIR" != "$PWD" ]; then
+      FKI_KO=$MODULE_SRC_DIR/fki-ko/fki.ko
+      XNU_KO=$MODULE_SRC_DIR/xnu-ko/xnu.ko
+    fi
+  fi
+  if [ -n "${MODULE_DIR:-}" ]; then
+    sudo mkdir -p "$MODULE_DIR" 2>/dev/null || mkdir -p "$MODULE_DIR" 2>/dev/null || true
+    if [ -w "$MODULE_DIR" ]; then
+      [ -n "$FKI_BUILTIN" ] || cp -f "$FKI_KO" "$MODULE_DIR/fki.ko" 2>/dev/null || true
+      cp -f "$XNU_KO" "$MODULE_DIR/xnu.ko" 2>/dev/null || true
+    fi
+  fi
 fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
@@ -390,7 +466,7 @@ if [ -z "$FKI_BUILTIN" ]; then
   else
     CARVE="carve_base=$WANT_BASE carve_mb=$WANT_MB${WANT_CPULIST:+ cpu_list=$WANT_CPULIST}"
   fi
-  SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
+  SRCVERSION=$(modinfo -F srcversion "$FKI_KO")
   FKI_RELOAD=0
   if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ] ||
      [ "$((CUR_BASE))" != "$((WANT_BASE))" ] || [ "$((CUR_MB))" != "$((WANT_MB))" ] || [ "$CUR_CPULIST" != "$WANT_CPULIST" ]; then
@@ -417,7 +493,7 @@ if [ -z "$FKI_BUILTIN" ]; then
   if [ "$FKI_RELOAD" = 1 ]; then
     sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
     sudo rmmod fki 2>/dev/null || true
-    sudo insmod fki-ko/fki.ko $CARVE $KALLSYMS_ARG ${FKI_ARGS:-}
+    sudo insmod "$FKI_KO" $CARVE $KALLSYMS_ARG ${FKI_ARGS:-}
   fi
 fi
 if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" = 0 ]; then
@@ -470,7 +546,7 @@ if [ "$NET" != off ]; then
     GUEST_IP="${GUEST_IP:-192.168.77.2}" \
     XNU_SSH_PORT="${XNU_SSH_PORT:-}" \
     XNU_PORT_FORWARDS="${XNU_PORT_FORWARDS:-}" \
-    bash scripts/vm-net-up.sh
+    bash "$VM_NET_UP_SH"
 fi
 apply_jetson_clocks
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
@@ -490,7 +566,7 @@ for c in l: m &= ~(1 << c)
 h = format(m, 'x')	# Linux reads a CPU mask in comma-separated groups of 32 bits
 print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   # what they were, for the stop or the end of the run to give back (kept when a start finds it there: the values are the first start's)
-  [ -s /run/xnu-irq-affinity ] || for f in /proc/irq/default_smp_affinity /proc/irq/*/smp_affinity; do echo "$f $(cat "$f" 2>/dev/null)"; done | sudo tee /run/xnu-irq-affinity >/dev/null
+  [ -s "$IRQ_AFFINITY_FILE" ] || for f in /proc/irq/default_smp_affinity /proc/irq/*/smp_affinity; do echo "$f $(cat "$f" 2>/dev/null)"; done | sudo tee "$IRQ_AFFINITY_FILE" >/dev/null
   echo "$MASK" | sudo tee /proc/irq/default_smp_affinity >/dev/null 2>&1 || true
   for f in /proc/irq/*/smp_affinity; do echo "$MASK" | sudo tee "$f" >/dev/null 2>&1 || true; done
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
@@ -567,8 +643,13 @@ if [ "$GPU" = remote ]; then
       GPU_MODEL=${GPU_MODEL:-$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)} ;;
   esac
 elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
-  make -s -C gpu/xnu-drm >/dev/null
-  sudo mkdir -p /var/cache/xnudrmd-shaders /var/cache/xnudrmd-mesa
+  XNUDRMD_EXEC=${XNUDRMD_BIN:-$PWD/gpu/xnu-drm/xnudrmd}
+  if [ -z "${XNUDRMD_BIN:-}" ] || [ ! -x "$XNUDRMD_BIN" ]; then
+    make -s -C gpu/xnu-drm >/dev/null
+  fi
+  SHADER_CACHE_DIR=${SHADER_CACHE_DIR:-/var/cache/xnudrmd-shaders}
+  MESA_CACHE_DIR=${MESA_CACHE_DIR:-/var/cache/xnudrmd-mesa}
+  sudo mkdir -p "$SHADER_CACHE_DIR" "$MESA_CACHE_DIR"
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
   sudo systemd-run -q --unit xnudrmd --collect ${DRM_CPUS:+-p CPUAffinity="$DRM_CPUS"} \
     -p CPUWeight="$DRM_CPU_WEIGHT" \
@@ -576,11 +657,11 @@ elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
     -E XNUDRMD_RENDER_SERVER_NICE="$XNUDRMD_RENDER_SERVER_NICE" \
     -E __GL_SHADER_DISK_CACHE=1 \
     -E __GL_SHADER_DISK_CACHE_SIZE=2147483648 \
-    -E __GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd-shaders \
+    -E __GL_SHADER_DISK_CACHE_PATH="$SHADER_CACHE_DIR" \
     -E __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 \
-    -E MESA_SHADER_CACHE_DIR=/var/cache/xnudrmd-mesa \
+    -E MESA_SHADER_CACHE_DIR="$MESA_CACHE_DIR" \
     -E MESA_SHADER_CACHE_MAX_SIZE=2G \
-    "$PWD/gpu/xnu-drm/xnudrmd"
+    "$XNUDRMD_EXEC"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 100); do
@@ -668,21 +749,27 @@ check_disk_free_space() {
   fi
 }
 check_disk_free_space "$DISK" "$DISK_MIN_FREE_GB" || true
-check_orin_nvme_irq() {
-  if [ -r "$DT_COMPAT_FILE" ] && tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qx 'nvidia,tegra234'; then
-    if [ "$(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || true)" = "1" ]; then
-      echo "warning: Orin (tegra234) has nvme.use_threaded_interrupts=1 (causes 30s NVMe I/O timeouts under XNU); set nvme.use_threaded_interrupts=0 in /boot/extlinux/extlinux.conf and reboot" >&2
-    fi
+FIRMWARE_ORIG_PATH=
+FIRMWARE_MODIFIED=0
+restore_firmware_path() {
+  if [ "$FIRMWARE_MODIFIED" = 1 ] && [ -e "$FIRMWARE_PATH_SYSFS" ]; then
+    printf '%s' "$FIRMWARE_ORIG_PATH" | sudo tee "$FIRMWARE_PATH_SYSFS" >/dev/null 2>&1 || true
+    FIRMWARE_MODIFIED=0
   fi
 }
-check_orin_nvme_irq || true
+if [ -n "${FIRMWARE_DIR:-}" ] && [ -e "$FIRMWARE_PATH_SYSFS" ]; then
+  FIRMWARE_ORIG_PATH=$(cat "$FIRMWARE_PATH_SYSFS" 2>/dev/null || true)
+  printf '%s' "$FIRMWARE_DIR" | sudo tee "$FIRMWARE_PATH_SYSFS" >/dev/null
+  FIRMWARE_MODIFIED=1
+  trap restore_firmware_path EXIT
+fi
 reset_tmp_file "$INSMOD_LOG"
 # mode=3: the kernel collection; the run lasts until the hosted system halts.
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
 if [ "$SPARSE_MEM" = 1 ]; then
   sudo dmesg -C
-  sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
+  sudo setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${SPARSE_ARGS[@]}" "${DISK_ARGS[@]}" ${VM16K:-} ${XNU_ARGS:-} \
     > "$INSMOD_LOG" 2>&1 < /dev/null &
@@ -691,13 +778,14 @@ else
   for try in 1 2 3 4 5 6 7 8 9; do
     sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
     sudo dmesg -C
-    sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
+    sudo setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
       ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
       console_in="$CONSOLE_IN" input_in="$INPUT_IN" ${FB_DUMP:+fb_dump="$FB_DUMP"} ${FB_WIDTH:+fb_width="$FB_WIDTH"} ${FB_HEIGHT:+fb_height="$FB_HEIGHT"} keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${DISK_ARGS[@]}" ${VM16K:-} ${XNU_ARGS:-} \
       > "$INSMOD_LOG" 2>&1 < /dev/null &
     sleep 5
     if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
       sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
+      restore_firmware_path
       restore_host_cpus
       sudo systemctl stop xnudrmd 2>/dev/null || true
       exit 1
@@ -705,6 +793,7 @@ else
     sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
     if [ $try = 9 ]; then
       echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
+      restore_firmware_path
       restore_host_cpus
       sudo systemctl stop xnudrmd 2>/dev/null || true
       exit 1
@@ -712,8 +801,10 @@ else
     echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
   done
 fi
+restore_firmware_path
+trap - EXIT
 # insmod gone and no xnu.ko: it did not load (no disk or collection, a parameter out of range)
-if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then
+if ! pgrep -f "insmod $XNU_KO" >/dev/null && [ ! -d /sys/module/xnu ]; then
   # with what xnu.ko itself said last: insmod only has the error number's words, and for a file xnu.ko did not find (the
   # collection, the trust cache, the disk: -2) those are "Unknown symbol in module"
   echo "xnu.ko did not load: $(cat "$INSMOD_LOG")" >&2
@@ -765,6 +856,6 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   echo "the run ended: $LOG" >&2; return 3
 }
 # systemctl stop: ExecStop (xnulinux-boot.sh stop) ends the run, then systemd sends this script SIGTERM
-trap 'while pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; do sleep 1; done; collect stopped; exit $?' TERM
-while pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; do sleep 2 & wait $!; done
+trap 'while pgrep -f "insmod $XNU_KO" >/dev/null; do sleep 1; done; collect stopped; exit $?' TERM
+while pgrep -f "insmod $XNU_KO" >/dev/null; do sleep 2 & wait $!; done
 collect; exit $?

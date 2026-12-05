@@ -4,6 +4,39 @@
 # frames; Linux routes and NATs 192.168.77.0/24 out of its own uplink, and dnsmasq (when installed) answers DHCP and
 # DNS on xnu0. The hosted system: en0 192.168.77.2/24, router and DNS 192.168.77.1.
 set -u
+DNSMASQ_PID_FILE=${DNSMASQ_PID_FILE:-/run/dnsmasq-xnu0.pid}
+XNU_IPTABLES_CHAINS=${XNU_IPTABLES_CHAINS:-0}
+
+cleanup_iptables_chains() {
+  sudo iptables -t nat -D POSTROUTING -j XNULINUX_NAT 2>/dev/null || true
+  sudo iptables -t nat -F XNULINUX_NAT 2>/dev/null || true
+  sudo iptables -t nat -X XNULINUX_NAT 2>/dev/null || true
+  sudo iptables -t nat -D PREROUTING -j XNULINUX_PREROUTING 2>/dev/null || true
+  sudo iptables -t nat -F XNULINUX_PREROUTING 2>/dev/null || true
+  sudo iptables -t nat -X XNULINUX_PREROUTING 2>/dev/null || true
+  sudo iptables -D FORWARD -j XNULINUX_FWD 2>/dev/null || true
+  sudo iptables -F XNULINUX_FWD 2>/dev/null || true
+  sudo iptables -X XNULINUX_FWD 2>/dev/null || true
+  sudo iptables -t mangle -D FORWARD -j XNULINUX_MANGLE 2>/dev/null || true
+  sudo iptables -t mangle -F XNULINUX_MANGLE 2>/dev/null || true
+  sudo iptables -t mangle -X XNULINUX_MANGLE 2>/dev/null || true
+}
+
+if [ "${1:-}" = down ]; then
+  if [ -r "$DNSMASQ_PID_FILE" ]; then
+    dpid=$(cat "$DNSMASQ_PID_FILE" 2>/dev/null || true)
+    [ -n "$dpid" ] && sudo kill "$dpid" 2>/dev/null || true
+    sudo rm -f "$DNSMASQ_PID_FILE" 2>/dev/null || rm -f "$DNSMASQ_PID_FILE" 2>/dev/null || true
+  fi
+  sudo pkill -f 'dnsmasq.*xnu0' 2>/dev/null || true
+  cleanup_iptables_chains
+  if ip link show xnu0 >/dev/null 2>&1; then
+    sudo ip addr del 192.168.77.1/24 dev xnu0 2>/dev/null || true
+  fi
+  echo "vm-net-up: down"
+  exit 0
+fi
+
 ip link show xnu0 >/dev/null 2>&1 || { echo "vm-net-up: no xnu0 (fki.ko without the link)"; exit 0; }
 # Keep NetworkManager from running DHCP on xnu0 and flushing 192.168.77.1/24 after timeout
 if command -v nmcli >/dev/null 2>&1; then
@@ -18,18 +51,45 @@ sudo sysctl -q -w net.ipv4.ip_forward=1
 # the default route's interface: the word after "dev", wherever it is ("default dev wg0 scope link" has no gateway before
 # it, and a multipath route names its interfaces on the next-hop lines)
 up=$(ip route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
-if [ -n "$up" ]; then
-  sudo iptables -t nat -C POSTROUTING -s 192.168.77.0/24 -o "$up" -j MASQUERADE 2>/dev/null ||
-    sudo iptables -t nat -A POSTROUTING -s 192.168.77.0/24 -o "$up" -j MASQUERADE
+if [ "$XNU_IPTABLES_CHAINS" = 1 ]; then
+  sudo iptables -t nat -N XNULINUX_NAT 2>/dev/null || true
+  sudo iptables -t nat -F XNULINUX_NAT
+  sudo iptables -t nat -C POSTROUTING -j XNULINUX_NAT 2>/dev/null ||
+    sudo iptables -t nat -A POSTROUTING -j XNULINUX_NAT
+  sudo iptables -t nat -N XNULINUX_PREROUTING 2>/dev/null || true
+  sudo iptables -t nat -F XNULINUX_PREROUTING
+  sudo iptables -t nat -C PREROUTING -j XNULINUX_PREROUTING 2>/dev/null ||
+    sudo iptables -t nat -A PREROUTING -j XNULINUX_PREROUTING
+  sudo iptables -N XNULINUX_FWD 2>/dev/null || true
+  sudo iptables -F XNULINUX_FWD
+  sudo iptables -C FORWARD -j XNULINUX_FWD 2>/dev/null ||
+    sudo iptables -I FORWARD -j XNULINUX_FWD
+  sudo iptables -t mangle -N XNULINUX_MANGLE 2>/dev/null || true
+  sudo iptables -t mangle -F XNULINUX_MANGLE
+  sudo iptables -t mangle -C FORWARD -j XNULINUX_MANGLE 2>/dev/null ||
+    sudo iptables -t mangle -A FORWARD -j XNULINUX_MANGLE
+  NAT_CHAIN=XNULINUX_NAT
+  PRE_CHAIN=XNULINUX_PREROUTING
+  FWD_CHAIN=XNULINUX_FWD
+  MANGLE_CHAIN=XNULINUX_MANGLE
+else
+  NAT_CHAIN=POSTROUTING
+  PRE_CHAIN=PREROUTING
+  FWD_CHAIN=FORWARD
+  MANGLE_CHAIN=FORWARD
 fi
-sudo iptables -C FORWARD -i xnu0 -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD -i xnu0 -j ACCEPT
-sudo iptables -C FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
-  sudo iptables -I FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT
+if [ -n "$up" ]; then
+  sudo iptables -t nat -C "$NAT_CHAIN" -s 192.168.77.0/24 -o "$up" -j MASQUERADE 2>/dev/null ||
+    sudo iptables -t nat -A "$NAT_CHAIN" -s 192.168.77.0/24 -o "$up" -j MASQUERADE
+fi
+sudo iptables -C "$FWD_CHAIN" -i xnu0 -j ACCEPT 2>/dev/null || sudo iptables -I "$FWD_CHAIN" -i xnu0 -j ACCEPT
+sudo iptables -C "$FWD_CHAIN" -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
+  sudo iptables -I "$FWD_CHAIN" -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT
 # The way out can have a smaller MTU than en0's 1500 (Google Cloud: 1460). Without this the hosted system announces an MSS
 # of 1460, the far end's full-size segments do not fit, and a TLS handshake with a large reply (github.com, npm) never ends.
 # Some kernels (e.g. stock Jetson Tegra without CONFIG_NETFILTER_XT_TARGET_TCPMSS) lack xt_TCPMSS: skip quietly there.
-if ! sudo iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
-  sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+if ! sudo iptables -t mangle -C "$MANGLE_CHAIN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
+  sudo iptables -t mangle -A "$MANGLE_CHAIN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 fi
 # An uplink with hardware GRO (gVNIC on Google Cloud) hands Linux packets it has marked for segmentation. xnu0 takes one
 # frame at a time, so Linux segments them again on the way to it, and for some of them __skb_gso_segment returns -EINVAL:
@@ -69,10 +129,10 @@ for spec in "${FWD_SPECS[@]}"; do
   gport="${ports#*:}"
   if [[ "$hport" =~ ^[0-9]+$ ]] && [[ "$gport" =~ ^[0-9]+$ ]] &&
      [ "$hport" -ge 1 ] && [ "$hport" -le 65535 ] && [ "$gport" -ge 1 ] && [ "$gport" -le 65535 ]; then
-    sudo iptables -t nat -C PREROUTING ! -i xnu0 -p "$proto" --dport "$hport" -j DNAT --to-destination "${GUEST_IP}:${gport}" 2>/dev/null ||
-      sudo iptables -t nat -A PREROUTING ! -i xnu0 -p "$proto" --dport "$hport" -j DNAT --to-destination "${GUEST_IP}:${gport}"
-    sudo iptables -C FORWARD -o xnu0 -d "$GUEST_IP" -p "$proto" --dport "$gport" -j ACCEPT 2>/dev/null ||
-      sudo iptables -I FORWARD -o xnu0 -d "$GUEST_IP" -p "$proto" --dport "$gport" -j ACCEPT
+    sudo iptables -t nat -C "$PRE_CHAIN" ! -i xnu0 -p "$proto" --dport "$hport" -j DNAT --to-destination "${GUEST_IP}:${gport}" 2>/dev/null ||
+      sudo iptables -t nat -A "$PRE_CHAIN" ! -i xnu0 -p "$proto" --dport "$hport" -j DNAT --to-destination "${GUEST_IP}:${gport}"
+    sudo iptables -C "$FWD_CHAIN" -o xnu0 -d "$GUEST_IP" -p "$proto" --dport "$gport" -j ACCEPT 2>/dev/null ||
+      sudo iptables -I "$FWD_CHAIN" -o xnu0 -d "$GUEST_IP" -p "$proto" --dport "$gport" -j ACCEPT
     FWD_APPLIED+=("${hport}->${gport}/${proto}")
   fi
 done
@@ -92,7 +152,7 @@ if command -v dnsmasq >/dev/null; then
   DNSMASQ_ARGS=(
     --interface=xnu0 --bind-interfaces --except-interface=lo
     --dhcp-option=3,192.168.77.1 --dhcp-option=6,192.168.77.1
-    --pid-file=/run/dnsmasq-xnu0.pid
+    --pid-file="$DNSMASQ_PID_FILE"
   )
   if [ -n "$XNU_MAC" ]; then
     # Pin hosted macOS MAC to deterministic GUEST_IP and reserve .2-.9 outside dynamic range.

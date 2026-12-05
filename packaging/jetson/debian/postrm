@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+
+XNU_HOME=/opt/xnulinux
+export XNU_HOME
+
+case "${1:-}" in
+  remove)
+    rm -f /usr/local/bin/xnuctl /etc/systemd/system/xnulinux.service
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    echo "xnulinux-jetson: removed runtime (user data preserved in $XNU_HOME/data and $XNU_HOME/etc/config.env)"
+    ;;
+  purge)
+    if [ -x "$XNU_HOME/bin/xnuctl" ]; then
+      "$XNU_HOME/bin/xnuctl" boot-tune restore || true
+    fi
+    rm -f /usr/local/bin/xnuctl /etc/systemd/system/xnulinux.service
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -rf "$XNU_HOME"
+    echo "xnulinux-jetson: purged all files and restored boot settings"
+    ;;
+esac
+exit 0

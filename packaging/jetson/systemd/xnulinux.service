@@ -1,0 +1,15 @@
+[Unit]
+Description=xnulinux hosted macOS stack
+After=network-online.target systemd-udev-settle.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/xnulinux/bin/xnuctl up --systemd
+ExecStop=/opt/xnulinux/bin/xnuctl down
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

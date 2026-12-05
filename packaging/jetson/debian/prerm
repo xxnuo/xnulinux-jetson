@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+XNU_HOME=/opt/xnulinux
+export XNU_HOME
+
+case "${1:-}" in
+  remove|purge|upgrade|deconfigure)
+    if [ -x "$XNU_HOME/bin/xnuctl" ]; then
+      "$XNU_HOME/bin/xnuctl" down >/dev/null 2>&1 || true
+    fi
+    if [ "${1:-}" = "remove" ] || [ "${1:-}" = "purge" ]; then
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now xnulinux.service >/dev/null 2>&1 || true
+      fi
+    fi
+    ;;
+esac
+exit 0

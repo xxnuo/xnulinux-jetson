@@ -23,7 +23,8 @@ DISPLAY_CPUS="${DISPLAY_CPUS:-$HOSTCPUS}"
 DISPLAY_NICE="${DISPLAY_NICE:--2}"
 DISPLAY_CPU_WEIGHT="${DISPLAY_CPU_WEIGHT:-150}"
 VIEWER_USER="${VIEWER_USER:-nvidia}"
-XINITRC="/run/xnu-display-xinitrc"
+XINITRC="${XINITRC:-/run/xnu-display-xinitrc}"
+XNU_BOOT_SH="${XNU_BOOT_SH:-$SCRIPT_DIR/../../scripts/xnulinux-boot.sh}"
 
 usage() {
 	cat <<EOF
@@ -240,7 +241,7 @@ cmd_stop_all() {
 	sudo systemctl stop xnu-display 2>/dev/null || true
 	sudo systemctl stop xnu-stream 2>/dev/null || true
 	sudo rm -f "$XINITRC"
-	bash "$SCRIPT_DIR/../../scripts/xnulinux-boot.sh" stop
+	bash "$XNU_BOOT_SH" stop
 	sudo systemctl start gdm3 2>/dev/null || true
 	echo "xnu-display stopped, hosted macOS stopped, gdm3 restored"
 }
