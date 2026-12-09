@@ -1673,7 +1673,7 @@ static int c_sparse_populate_release_and_cleanup(void)
 	sp_urgent_waiters = 0;
 	memd_thread = 0;
 
-	/* Alloc failure + urgent waiter: bumps balloon target when buddy alloc fails */
+	/* Alloc failure + urgent waiter: bumps balloon target and sets urgent_reclaim */
 	host_mem_avail = 16ULL << 30;
 	sparse_pool_chunks = 0;
 	xnu_memd_tick(0);
@@ -1681,13 +1681,91 @@ static int c_sparse_populate_release_and_cleanup(void)
 	host_chunk_fail_sleep = 1;
 	sp_urgent_waiters = 1;
 	sp_alloc_backoff_until = 0;
+	sp_alloc_fail_streak = 0;
+	sp_frag_until = 0;
 	prev_target = sparse_hdr->balloon_target_chunks;
 	xnu_memd_tick(0);
 	CK(sp_pool_count == 0 && sparse_hdr->balloon_target_chunks > prev_target,
 	   "alloc failure with urgent waiter should bump balloon_target_chunks");
+	CK(sparse_hdr->urgent_reclaim == 1,
+	   "alloc failure with urgent waiter should set urgent_reclaim=1");
 	host_chunk_fail_sleep = 0;
 	sp_urgent_waiters = 0;
 	sp_alloc_backoff_until = 0;
+	sp_alloc_fail_streak = 0;
+	sp_frag_until = 0;
+	sparse_pool_chunks = 4;
+	xnu_memd_tick(0);
+	CK(sparse_hdr->urgent_reclaim == 0,
+	   "urgent_reclaim should clear once sp_urgent_waiters==0");
+
+	/* Hysteresis band [mem_reserve_mb, mem_reserve_mb + 512) retains pool and disables scavenge */
+	host_mem_avail = (u64_t)(mem_reserve_mb + 128) << 20;
+	xnu_memd_tick(1);
+	CK(sp_pool_count == 4, "hysteresis band drained pool to %d != 4", sp_pool_count);
+	CK(sparse_hdr->scavenge_enabled == 0, "hysteresis band should disable guest scavenge");
+
+	/* Proactive frag guard: non-urgent order-9 failure bumps balloon, blocks deflate, keeps pool */
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err) == 0 && err == 0,
+	   "populate xpa before frag guard test failed err=%lld", err);
+	sparse_pool_chunks = 2;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 2, "pool did not shrink to 2");
+	sparse_pool_chunks = 6;
+	host_mem_avail = 16ULL << 30;
+	host_chunk_fail_sleep = 1;
+	sp_alloc_backoff_until = 0;
+	sparse_hdr->guest_want_deflate = 0;
+	sparse_hdr->balloon_target_chunks = 64;
+	prev_target = sparse_hdr->balloon_target_chunks;
+	xnu_memd_tick(1);
+	CK(sp_pool_count == 2 && sparse_hdr->balloon_target_chunks > prev_target,
+	   "proactive frag guard did not bump balloon_target_chunks");
+	CK(sparse_hdr->scavenge_enabled == 0 && sparse_hdr->urgent_reclaim == 0,
+	   "frag guard should disable scavenge and keep urgent_reclaim=0");
+	sparse_hdr->guest_want_deflate = 1;
+	prev_target = sparse_hdr->balloon_target_chunks;
+	xnu_memd_tick(1);
+	CK(sparse_hdr->balloon_target_chunks >= prev_target,
+	   "frag guard did not block balloon deflation on surplus");
+	memd_thread = &held;
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa, (unsigned long)&err) == 0 && err == 0,
+	   "frag recycle MEM_RELEASE failed err=%lld", err);
+	int held_frag = host_chunk_held;
+	sparse_pool_chunks = 2;
+	xnu_memd_tick(0);
+	CK(sp_free_count == 0 && sp_pool_count == 3 && host_chunk_held == held_frag,
+	   "frag guard freed recycled chunk instead of keeping it in sp_pool");
+	memd_thread = 0;
+	host_chunk_fail_sleep = 0;
+	sp_alloc_backoff_until = 0;
+	sp_alloc_fail_streak = 0;
+	sp_frag_until = 0;
+	sparse_pool_chunks = 4;
+
+	/* Direct sp_free_ring recycle by MEM_POPULATE_POLL waiter without xnu_memd_tick */
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa3, (unsigned long)&err) == 0 && err == 0,
+	   "populate xpa3 before direct free-ring poll test failed err=%lld", err);
+	sparse_pool_chunks = 0;
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 0, "pool did not drain to 0 before direct free-ring poll test");
+	memd_thread = &held;
+	err = -1;
+	CK(xnu_hook_body(LINUX64_CALL_MEM_RELEASE, (unsigned long)xpa3, (unsigned long)&err) == 0 && err == 0,
+	   "direct free-ring MEM_RELEASE failed err=%lld", err);
+	CK(sp_free_count == 1, "expected 1 chunk in sp_free_ring");
+	host_chunk_fail_atomic = 1;
+	unsigned long recycles_direct = mem_pool_recycles;
+	struct linux64_mem_populate_req direct_poll = {0};
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE_POLL, (unsigned long)xpa3, (unsigned long)&direct_poll);
+	CK(direct_poll.result == 0 && sp_free_count == 0 && mem_pool_recycles == recycles_direct + 1 &&
+	   sp_urgent_waiters == 0 && sparse_x2h[idx + 2] != 0,
+	   "poll waiter did not recycle directly from sp_free_ring");
+	host_chunk_fail_atomic = 0;
+	memd_thread = 0;
 	sparse_pool_chunks = 4;
 
 	/* A slow host allocation must return to XNU before its IPI timeout, retaining urgency and the total deadline. */

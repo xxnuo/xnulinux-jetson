@@ -190,7 +190,7 @@ index 8bebebb..6ab758c 100644
  #endif /* defined(__arm64__) */
  
  /*
-@@ -12113,3 +12114,793 @@ vm_retire_boot_pages(void)
+@@ -12113,3 +12114,801 @@ vm_retire_boot_pages(void)
   */
  uint64_t ecc_panic_physical_address = 0;
  
@@ -198,7 +198,7 @@ index 8bebebb..6ab758c 100644
 + * LINUX64 (xnulinux): Bidirectional sparse-memory reclamation engine (XnuBalloon).
 + *
 + * Active only when hosted with sparse_mem=1 (linux64_sparse_mem != 0).
-+ *   Phase A: Zero-pressure free-chunk scavenging (releases 2 MiB chunks idle >= 4 s
++ *   Phase A: Zero-pressure free-chunk scavenging (releases 2 MiB chunks idle >= 30 s
 + *            back to Linux without touching page bodies, keeping XNU free_count intact)
 + *            and fast free-chunk ballooning when balloon_held_chunks < balloon_target_chunks.
 + *   Phase B: Active relocation reclamation under Linux pressure (mirrors
@@ -212,7 +212,7 @@ index 8bebebb..6ab758c 100644
 +#if defined(__arm64__) && XNU_VM_HAS_LINEAR_PAGES_ARRAY
 +
 +#define LINUX64_BALLOON_TICK_MS              250U
-+#define LINUX64_BALLOON_SCAVENGE_IDLE_TICKS  16U    /* 16 * 250 ms = 4 s */
++#define LINUX64_BALLOON_SCAVENGE_IDLE_TICKS  120U   /* 120 * 250 ms = 30 s */
 +#define LINUX64_BALLOON_ACTIVE_SLEEP_MS      50U
 +#define LINUX64_BALLOON_STALL_SLEEP_MS       250U
 +#define LINUX64_BALLOON_IDLE_SLEEP_MS        500U
@@ -743,13 +743,15 @@ index 8bebebb..6ab758c 100644
 +	struct linux64_sparse_hdr *hdr,
 +	const volatile uint64_t *xpa_to_hpa,
 +	uint32_t target,
-+	uint32_t chunk_pages)
++	uint32_t chunk_pages,
++	bool urgent_reclaim)
 +{
 +	const uint32_t tiers[3] = { 0U, chunk_pages / 4U, chunk_pages };
++	unsigned int max_tiers = urgent_reclaim ? 1U : 3U;
 +	uint32_t reclaimed = 0;
 +
 +	for (unsigned int t = 0;
-+	    t < 3 && linux64_balloon_held_count < target &&
++	    t < max_tiers && linux64_balloon_held_count < target &&
 +	    reclaimed < LINUX64_BALLOON_PHASE_B_BATCH;
 +	    t++) {
 +		uint32_t max_sub = tiers[t];
@@ -845,6 +847,7 @@ index 8bebebb..6ab758c 100644
 +	for (;;) {
 +		uint32_t now_tick = linux64_balloon_now_tick();
 +		uint32_t target = os_atomic_load(&hdr->balloon_target_chunks, acquire);
++		bool urgent = (os_atomic_load(&hdr->urgent_reclaim, acquire) != 0);
 +		if (target > max_hold) {
 +			target = max_hold;
 +		}
@@ -867,11 +870,12 @@ index 8bebebb..6ab758c 100644
 +			uint32_t phase_a = linux64_balloon_phase_a(hdr, xpa_to_hpa,
 +			    target, chunk_pages, now_tick, &hit_inflate_batch);
 +
-+			/* Refresh target after Phase A. */
++			/* Refresh target and urgency after Phase A. */
 +			target = os_atomic_load(&hdr->balloon_target_chunks, acquire);
 +			if (target > max_hold) {
 +				target = max_hold;
 +			}
++			urgent = (os_atomic_load(&hdr->urgent_reclaim, acquire) != 0);
 +
 +			if (linux64_balloon_held_count < target) {
 +				if (hit_inflate_batch) {
@@ -880,27 +884,31 @@ index 8bebebb..6ab758c 100644
 +				} else {
 +					/* Phase B: Active relocation under Linux pressure. */
 +					uint32_t phase_b = linux64_balloon_phase_b(hdr, xpa_to_hpa,
-+					    target, chunk_pages);
++					    target, chunk_pages, urgent);
 +
 +					if (phase_a > 0 || phase_b > 0) {
 +						sleep_ms = LINUX64_BALLOON_ACTIVE_SLEEP_MS;
 +					} else {
 +						/* Stalled: politely ask buffer cache & zones to trim (rate-limited). */
++						uint32_t gc_interval = urgent ? 1U : LINUX64_BALLOON_GC_INTERVAL_TICKS;
 +						if (last_gc_tick == 0 ||
-+						    (uint32_t)(now_tick - last_gc_tick) >=
-+						    LINUX64_BALLOON_GC_INTERVAL_TICKS) {
++						    (uint32_t)(now_tick - last_gc_tick) >= gc_interval) {
 +							last_gc_tick = now_tick;
 +							if (consider_buffer_cache_collect != NULL) {
 +								(void)(*consider_buffer_cache_collect)(1);
 +							}
 +							zone_gc(ZONE_GC_TRIM);
 +						}
-+						sleep_ms = LINUX64_BALLOON_STALL_SLEEP_MS;
++						sleep_ms = urgent ? LINUX64_BALLOON_ACTIVE_SLEEP_MS :
++						    LINUX64_BALLOON_STALL_SLEEP_MS;
 +					}
 +				}
 +			}
 +		}
 +
++		if (urgent && sleep_ms > LINUX64_BALLOON_ACTIVE_SLEEP_MS) {
++			sleep_ms = LINUX64_BALLOON_ACTIVE_SLEEP_MS;
++		}
 +		want_deflate = (linux64_balloon_held_count > 0 &&
 +		    vm_page_free_count < vm_page_free_target) ? 1U : 0U;
 +		os_atomic_store(&hdr->guest_want_deflate, want_deflate, release);

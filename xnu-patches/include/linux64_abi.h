@@ -138,7 +138,8 @@ struct linux64_sparse_hdr {
 	volatile unsigned long long mem_physmap_faults;
 	volatile unsigned long long mem_pool_hits;
 	volatile unsigned long long mem_pool_misses;
-	unsigned char _pad[4096 - 168];
+	volatile unsigned int urgent_reclaim;	/* host -> guest: 1 when urgent waiter needs deadlock-free reclaim */
+	unsigned char _pad[4096 - 172];
 };
 
 #ifdef __cplusplus

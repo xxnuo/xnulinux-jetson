@@ -785,7 +785,7 @@ int fki_chunk2m_alloc(fki_u64 *pa_out, void **va_out, void **handle_out, int ato
 		a.gfp = __GFP_MOVABLE | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN;
 		fki_arch_linux_runs(fki_chunk2m_alloc_atomic_body, &a);
 	} else {
-		a.gfp = GFP_KERNEL | __GFP_MOVABLE | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN | __GFP_RETRY_MAYFAIL;
+		a.gfp = GFP_KERNEL | __GFP_MOVABLE | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY;
 		if (in_foreign) {
 			fki_linux_runs_ext(fki_chunk2m_alloc_sleep_body, &a);
 		} else {

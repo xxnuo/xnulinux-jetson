@@ -446,11 +446,13 @@ module_param(vm16k, int, 0444);
 #define XNU_MEM_MAX ((131072ULL << 20) + (512ULL << 20))
 
 /* ---- Scheme B: 2 MiB sparse XPA <-> HPA demand allocator + xnu-memd ---- */
-#define SPARSE_POOL_MAX 128
+#define SPARSE_POOL_MAX 512
 #define SPARSE_FREE_RING_MAX 512
 #define SPARSE_MIN_GUEST_CHUNKS 768U	/* keep >= 1536 MiB available to macOS */
 #define SPARSE_EMERGENCY_FLOOR_MB 1024ULL
 #define SPARSE_HYSTERESIS_MB 512ULL
+#define SPARSE_POOL_FLOOR_CHUNKS 32
+#define SPARSE_FRAG_GUARD_SECS 30ULL
 
 struct sparse_pool_ent {
 	fki_u64 hpa;
@@ -477,6 +479,8 @@ static int sp_free_count;
 static int sp_urgent_waiters;
 static int sp_memd_oom;
 static u64_t sp_alloc_backoff_until;
+static unsigned int sp_alloc_fail_streak;
+static u64_t sp_frag_until;
 static void *memd_thread;
 static volatile unsigned long memd_wake_flag;
 static unsigned int sp_surplus_ticks;
@@ -647,6 +651,48 @@ static void sparse_emergency_bump_balloon(u64_t avail_mb)
 	sparse_wake_memd();
 }
 
+static inline int sparse_frag_active(void)
+{
+	return sp_frag_until != 0 && fki_counter() < sp_frag_until;
+}
+
+static long sparse_commit_chunk(u32_t idx, fki_u64 hpa, void *cva, void *handle);
+
+static int sparse_try_recycle_free_ring(u32_t idx, int dec_urgent)
+{
+	for (;;) {
+		unsigned long flags;
+		struct sparse_pool_ent fe = { 0 };
+
+		sparse_lock_irqsave(flags);
+		if (sparse_x2h[idx] != 0) {
+			if (dec_urgent && sp_urgent_waiters > 0)
+				sp_urgent_waiters--;
+			sparse_unlock_irqrestore(flags);
+			return 1;
+		}
+		if (sp_free_count > 0)
+			fe = sp_free_ring[--sp_free_count];
+		sparse_unlock_irqrestore(flags);
+		if (!fe.handle)
+			return 0;
+		if (fe.va && fe.hpa && !(fe.hpa & LINUX64_SPARSE_CHUNK_MASK) &&
+		    sparse_hpa_in_bounds(fe.hpa, 0)) {
+			sparse_zero_chunk(fe.va);
+			sparse_lock_irqsave(flags);
+			mem_pool_recycles++;
+			WRITE_ONCE(sp_memd_oom, 0);
+			if (dec_urgent && sp_urgent_waiters > 0)
+				sp_urgent_waiters--;
+			sparse_unlock_irqrestore(flags);
+			if (sparse_commit_chunk(idx, fe.hpa, fe.va, fe.handle) == 0)
+				return 1;
+			return 0;
+		}
+		fki_chunk2m_free(fe.handle, 1);
+	}
+}
+
 static long sparse_commit_chunk(u32_t idx, fki_u64 hpa, void *cva, void *handle)
 {
 	unsigned long flags;
@@ -722,6 +768,16 @@ static long xnu_sparse_populate_chunk(u32_t idx, u64_t *retry_deadline)
 			sparse_wake_memd();
 		return 0;
 	}
+	if (sp_free_count > 0) {
+		sparse_unlock_irqrestore(flags);
+		if (sparse_try_recycle_free_ring(idx, 0))
+			return 0;
+		sparse_lock_irqsave(flags);
+		if (sparse_x2h[idx] != 0) {
+			sparse_unlock_irqrestore(flags);
+			return 0;
+		}
+	}
 	mem_pool_misses++;
 	if (sparse_hdr)
 		WRITE_ONCE(sparse_hdr->mem_pool_misses, mem_pool_misses);
@@ -778,6 +834,8 @@ static long xnu_sparse_populate_chunk(u32_t idx, u64_t *retry_deadline)
 			sp_urgent_waiters++;
 		WRITE_ONCE(sp_memd_oom, 0);
 		sparse_unlock_irqrestore(flags);
+		if (sparse_hdr && (READ_ONCE(sp_alloc_fail_streak) > 0 || sparse_frag_active()))
+			WRITE_ONCE(sparse_hdr->urgent_reclaim, 1U);
 		sparse_wake_memd();
 
 		for (;;) {
@@ -797,6 +855,12 @@ static long xnu_sparse_populate_chunk(u32_t idx, u64_t *retry_deadline)
 				sparse_unlock_irqrestore(flags);
 				sparse_wake_memd();
 				return 0;
+			}
+			if (sp_free_count > 0) {
+				sparse_unlock_irqrestore(flags);
+				if (sparse_try_recycle_free_ring(idx, !retry_deadline))
+					return 0;
+				continue;
 			}
 			sparse_unlock_irqrestore(flags);
 
@@ -964,6 +1028,21 @@ static void xnu_memd_pool_adjust(int alloc_cap, int drain_cap, int urgent, u64_t
 		fki_chunk2m_free(handle, 0);
 	}
 
+	if (urgent && (READ_ONCE(sp_alloc_fail_streak) > 0 || alloc_cap == 0)) {
+		int empty;
+
+		sparse_lock_irqsave(flags);
+		empty = (sp_pool_count == 0);
+		if (empty)
+			WRITE_ONCE(sp_memd_oom, 1);
+		sparse_unlock_irqrestore(flags);
+		if (empty) {
+			if (sparse_hdr)
+				WRITE_ONCE(sparse_hdr->urgent_reclaim, 1U);
+			sparse_emergency_bump_balloon(avail_mb);
+		}
+	}
+
 	/* Refill up to alloc_cap chunks on the non-XNU host CPU (outside sparse_lock) */
 	for (int added = 0; added < 64; added++) {
 		int cur;
@@ -981,17 +1060,42 @@ static void xnu_memd_pool_adjust(int alloc_cap, int drain_cap, int urgent, u64_t
 		}
 		if (fki_chunk2m_alloc(&hpa, &cva, &handle, 0) != 0) {
 			u64_t freq = fki_counter_frequency();
-			sp_alloc_backoff_until = freq >= 20ULL ? fki_counter() + freq / 20ULL : 0;
+			u64_t base = freq >= 10ULL ? freq / 10ULL : 1ULL;
+			u64_t max_delay = freq * 3ULL;
+			u64_t delay;
+
+			if (sp_alloc_fail_streak < 6U)
+				sp_alloc_fail_streak++;
+			delay = base << (sp_alloc_fail_streak - 1U);
+			if (max_delay && delay > max_delay)
+				delay = max_delay;
+			sp_alloc_backoff_until = delay ? fki_counter() + delay : 0;
+			sp_frag_until = freq ? fki_counter() + freq * SPARSE_FRAG_GUARD_SECS : 0;
+			if (sparse_hdr)
+				WRITE_ONCE(sparse_hdr->scavenge_enabled, 0U);
 			alloc_failed = 1;
 			break;
 		}
 		if ((hpa & LINUX64_SPARSE_CHUNK_MASK) || !sparse_hpa_in_bounds(hpa, 0)) {
 			u64_t freq = fki_counter_frequency();
+			u64_t base = freq >= 10ULL ? freq / 10ULL : 1ULL;
+			u64_t max_delay = freq * 3ULL;
+			u64_t delay;
+
 			fki_chunk2m_free(handle, 0);
-			sp_alloc_backoff_until = freq >= 20ULL ? fki_counter() + freq / 20ULL : 0;
+			if (sp_alloc_fail_streak < 6U)
+				sp_alloc_fail_streak++;
+			delay = base << (sp_alloc_fail_streak - 1U);
+			if (max_delay && delay > max_delay)
+				delay = max_delay;
+			sp_alloc_backoff_until = delay ? fki_counter() + delay : 0;
+			sp_frag_until = freq ? fki_counter() + freq * SPARSE_FRAG_GUARD_SECS : 0;
+			if (sparse_hdr)
+				WRITE_ONCE(sparse_hdr->scavenge_enabled, 0U);
 			alloc_failed = 1;
 			break;
 		}
+		sp_alloc_fail_streak = 0;
 		sp_alloc_backoff_until = 0;
 		sparse_lock_irqsave(flags);
 		if (sp_pool_count < alloc_cap && sp_pool_count < SPARSE_POOL_MAX) {
@@ -1009,24 +1113,67 @@ static void xnu_memd_pool_adjust(int alloc_cap, int drain_cap, int urgent, u64_t
 		}
 	}
 
-	if (urgent && (alloc_failed || alloc_cap == 0)) {
-		int empty;
+	{
+		int cur_pool;
 
 		sparse_lock_irqsave(flags);
-		empty = (sp_pool_count == 0);
-		if (empty)
+		cur_pool = sp_pool_count;
+		if (urgent && (alloc_failed || alloc_cap == 0) && cur_pool == 0)
 			WRITE_ONCE(sp_memd_oom, 1);
 		sparse_unlock_irqrestore(flags);
-		if (empty)
+
+		if (urgent && (alloc_failed || alloc_cap == 0) && cur_pool == 0) {
+			if (sparse_hdr)
+				WRITE_ONCE(sparse_hdr->urgent_reclaim, 1U);
 			sparse_emergency_bump_balloon(avail_mb);
+		} else {
+			if (sparse_hdr)
+				WRITE_ONCE(sparse_hdr->urgent_reclaim, 0U);
+			if (alloc_failed && alloc_cap > 0 && cur_pool <= (alloc_cap >> 1))
+				sparse_emergency_bump_balloon(avail_mb);
+		}
 	}
+}
+
+static void sparse_compute_pool_caps(fki_u64 total_b, u64_t avail_mb, int resv,
+				     int pool_want, int urgent, int frag,
+				     int *alloc_cap_out, int *recycle_cap_out)
+{
+	int eff_pool_want = pool_want;
+	int alloc_cap, recycle_cap;
+
+	if (total_b > 0 && avail_mb < (u64_t)resv)
+		eff_pool_want = 0;
+
+	alloc_cap = eff_pool_want;
+	if (urgent > 0 && alloc_cap < urgent)
+		alloc_cap = urgent;
+	if (alloc_cap > SPARSE_POOL_MAX)
+		alloc_cap = SPARSE_POOL_MAX;
+
+	recycle_cap = alloc_cap;
+	if (frag && (total_b == 0 || avail_mb >= (u64_t)resv)) {
+		recycle_cap = SPARSE_POOL_MAX;
+	} else if (frag && avail_mb >= SPARSE_EMERGENCY_FLOOR_MB && (pool_want > 0 || urgent > 0)) {
+		int floor_cap = urgent > SPARSE_POOL_FLOOR_CHUNKS ? urgent : SPARSE_POOL_FLOOR_CHUNKS;
+		if (recycle_cap < floor_cap)
+			recycle_cap = floor_cap;
+	}
+	if (recycle_cap > SPARSE_POOL_MAX)
+		recycle_cap = SPARSE_POOL_MAX;
+
+	if (total_b > 0 && avail_mb < SPARSE_EMERGENCY_FLOOR_MB)
+		alloc_cap = 0;
+
+	*alloc_cap_out = alloc_cap;
+	*recycle_cap_out = recycle_cap;
 }
 
 static void xnu_memd_tick(int do_pressure)
 {
 	fki_u64 total_b = 0, avail_b = 0;
 	u64_t avail_mb = 0;
-	int resv, manual_mb, scavenge, pool_want, eff_pool_want, urgent;
+	int resv, manual_mb, scavenge, pool_want, urgent, frag;
 	int recycle_cap, alloc_cap, freed_any;
 
 	if (!sparse_active || !sparse_hdr)
@@ -1046,45 +1193,31 @@ static void xnu_memd_tick(int do_pressure)
 	if (pool_want > SPARSE_POOL_MAX)
 		pool_want = SPARSE_POOL_MAX;
 
-	eff_pool_want = pool_want;
-	if (total_b > 0 && avail_mb < (u64_t)resv + SPARSE_HYSTERESIS_MB)
-		eff_pool_want = 0;
-
+	frag = sparse_frag_active();
 	urgent = READ_ONCE(sp_urgent_waiters);
-	recycle_cap = eff_pool_want;
-	if (urgent > 0 && recycle_cap < urgent)
-		recycle_cap = urgent;
-	if (recycle_cap > SPARSE_POOL_MAX)
-		recycle_cap = SPARSE_POOL_MAX;
+	sparse_compute_pool_caps(total_b, avail_mb, resv, pool_want, urgent, frag,
+				 &alloc_cap, &recycle_cap);
 
 	/* Recycle released chunks directly into sp_pool (zero Linux memory cost), freeing any excess to buddy */
 	freed_any = xnu_memd_drain_free_ring(recycle_cap);
 	if (freed_any) {
 		fki_mem_info(&total_b, &avail_b);
 		avail_mb = avail_b >> 20;
-		eff_pool_want = pool_want;
-		if (total_b > 0 && avail_mb < (u64_t)resv + SPARSE_HYSTERESIS_MB)
-			eff_pool_want = 0;
+		frag = sparse_frag_active();
 		urgent = READ_ONCE(sp_urgent_waiters);
-		recycle_cap = eff_pool_want;
-		if (urgent > 0 && recycle_cap < urgent)
-			recycle_cap = urgent;
-		if (recycle_cap > SPARSE_POOL_MAX)
-			recycle_cap = SPARSE_POOL_MAX;
+		sparse_compute_pool_caps(total_b, avail_mb, resv, pool_want, urgent, frag,
+					 &alloc_cap, &recycle_cap);
 	}
 
-	/* Respect 1024 MiB emergency floor for Linux buddy allocation while still permitting free-ring recycling */
-	if (total_b > 0 && avail_mb < SPARSE_EMERGENCY_FLOOR_MB)
-		alloc_cap = 0;
-	else
-		alloc_cap = recycle_cap;
-
 	if (do_pressure) {
+		int frag_now = sparse_frag_active();
 		u32_t max_b = sparse_max_balloon_chunks();
 		u32_t held = READ_ONCE(sparse_hdr->balloon_held_chunks);
 		u32_t want_deflate = READ_ONCE(sparse_hdr->guest_want_deflate);
+		unsigned int eff_scavenge = (scavenge && !frag_now &&
+		    (total_b == 0 || avail_mb >= (u64_t)resv + SPARSE_HYSTERESIS_MB)) ? 1U : 0U;
 
-		WRITE_ONCE(sparse_hdr->scavenge_enabled, (unsigned int)scavenge);
+		WRITE_ONCE(sparse_hdr->scavenge_enabled, eff_scavenge);
 		WRITE_ONCE(mem_balloon_mb, (unsigned long)held << 1);
 		WRITE_ONCE(mem_populated_mb, (unsigned long)(READ_ONCE(sp_populated_chunks) << 1));
 
@@ -1116,7 +1249,7 @@ static void xnu_memd_tick(int do_pressure)
 					next = cap;
 				WRITE_ONCE(sparse_hdr->balloon_target_chunks, next);
 				sp_surplus_ticks = 0;
-			} else if (avail_mb > (u64_t)resv + SPARSE_HYSTERESIS_MB && (cur > 0 || held > 0)) {
+			} else if (!frag_now && avail_mb > (u64_t)resv + SPARSE_HYSTERESIS_MB && (cur > 0 || held > 0)) {
 				sp_surplus_ticks++;
 				if (want_deflate || sp_surplus_ticks >= 4U) {
 					u64_t surplus_mb = avail_mb - ((u64_t)resv + SPARSE_HYSTERESIS_MB);
@@ -1325,6 +1458,8 @@ static void sparse_free_all(void)
 	sp_urgent_waiters = 0;
 	sp_memd_oom = 0;
 	sp_alloc_backoff_until = 0;
+	sp_alloc_fail_streak = 0;
+	sp_frag_until = 0;
 	for (int i = 0; i < sp_pool_count; i++) {
 		if (sp_pool[i].handle)
 			fki_chunk2m_free(sp_pool[i].handle, 0);
