@@ -1,0 +1,578 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Unified deployment, runtime, and cleanup CLI for xnulinux on Jetson Orin (X3) and Thor (X5).
+set -euo pipefail
+
+XNU_HOME=${XNU_HOME:-/opt/xnulinux}
+DT_COMPAT_FILE=${DT_COMPAT_FILE:-/proc/device-tree/compatible}
+NVME_THREADED_IRQ_FILE=${NVME_THREADED_IRQ_FILE:-/sys/module/nvme/parameters/use_threaded_interrupts}
+EXTLINUX_PATHS=${EXTLINUX_PATHS:-/boot/extlinux/extlinux.conf /factory/boot/extlinux/extlinux.conf}
+XNU_MIN_INIT_FREE_GB=${XNU_MIN_INIT_FREE_GB:-25}
+
+run_root() {
+  if [ "$(id -u)" = 0 ]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+detect_hw() {
+  if [ -r "$DT_COMPAT_FILE" ]; then
+    local compat
+    compat=$(tr '\0' '\n' < "$DT_COMPAT_FILE" 2>/dev/null || true)
+    if printf '%s\n' "$compat" | grep -qx 'nvidia,tegra234'; then
+      echo "orin"
+      return 0
+    fi
+    if printf '%s\n' "$compat" | grep -qx 'nvidia,tegra264'; then
+      echo "thor"
+      return 0
+    fi
+  fi
+  echo "generic"
+}
+
+export_runtime_env() {
+  local hw
+  hw=$(detect_hw)
+  XNU_HW=$hw
+  export XNU_HW XNU_HOME
+
+  if [ -f "$XNU_HOME/etc/profiles/${hw}.conf" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$XNU_HOME/etc/profiles/${hw}.conf"
+    set +a
+  fi
+  if [ -f "$XNU_HOME/etc/config.env" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$XNU_HOME/etc/config.env"
+    set +a
+  fi
+
+  export XNU_CONF="${XNU_CONF:-$XNU_HOME/etc/config.env}"
+  export XNU_RUN_DIR="${XNU_RUN_DIR:-$XNU_HOME/run}"
+  export LOG_DIR="${LOG_DIR:-$XNU_HOME/logs}"
+  export DISK="${DISK:-$XNU_HOME/data/mac.img}"
+  export MAC_CONF="${MAC_CONF:-$XNU_HOME/data/mac.conf}"
+  export KEYSTORE="${KEYSTORE:-$XNU_HOME/data/xnu-keystore.bin}"
+  export IDENTITY_FILE="${IDENTITY_FILE:-$XNU_HOME/data/xnu-identity.conf}"
+  export FIRMWARE_DIR="${FIRMWARE_DIR:-$XNU_HOME/firmware}"
+  export IMAGE="${IMAGE:-xnu/kc.bin}"
+  export TRUSTCACHE="${TRUSTCACHE-xnu/trustcache-mac.bin}"
+  export MODULE_DIR="${MODULE_DIR:-$XNU_HOME/modules/$(uname -r)}"
+  export MODULE_SRC_DIR="${MODULE_SRC_DIR:-$XNU_HOME/src}"
+  export XNUDRMD_BIN="${XNUDRMD_BIN:-$XNU_HOME/bin/xnudrmd}"
+  export VIEWER="${VIEWER:-$XNU_HOME/bin/xnu-sdl-viewer}"
+  export XNU_DISK_CTL="${XNU_DISK_CTL:-$XNU_HOME/bin/xnu-disk-ctl}"
+  export NVENC_SHIM="${NVENC_SHIM:-$XNU_HOME/lib/libxnu-thor-nvenc-shim.so}"
+  export SELKIES_VENV="${SELKIES_VENV:-$XNU_HOME/venvs/selkies}"
+  export SELKIES_BIN="${SELKIES_BIN:-$SELKIES_VENV/bin/selkies}"
+  export CERT_DIR="${CERT_DIR:-$XNU_HOME/etc/selkies-certs}"
+  export XINITRC="${XINITRC:-$XNU_RUN_DIR/xnu-display-xinitrc}"
+  export RUN_SCRIPT="${RUN_SCRIPT:-$XNU_RUN_DIR/xnu-selkies-run.sh}"
+  export DNSMASQ_PID_FILE="${DNSMASQ_PID_FILE:-$XNU_RUN_DIR/dnsmasq-xnu0.pid}"
+  export SHADER_CACHE_DIR="${SHADER_CACHE_DIR:-$XNU_RUN_DIR/cache/xnudrmd-shaders}"
+  export MESA_CACHE_DIR="${MESA_CACHE_DIR:-$XNU_RUN_DIR/cache/xnudrmd-mesa}"
+  export CONSOLE_IN="${CONSOLE_IN:-$XNU_RUN_DIR/console-in}"
+  export INPUT_IN="${INPUT_IN:-$XNU_RUN_DIR/xnu-input}"
+  export FB_DUMP="${FB_DUMP-$XNU_RUN_DIR/xnu-fb.raw}"
+  export INSMOD_LOG="${INSMOD_LOG:-$XNU_RUN_DIR/xnu-insmod.log}"
+  export WQ_ORIG="${WQ_ORIG:-$XNU_RUN_DIR/xnu-wq-cpumask.orig}"
+  export KTHREAD_AFFINITY_FILE="${KTHREAD_AFFINITY_FILE:-$XNU_RUN_DIR/xnu-kthread-affinity}"
+  export IRQ_AFFINITY_FILE="${IRQ_AFFINITY_FILE:-$XNU_RUN_DIR/xnu-irq-affinity}"
+  export JETSON_CLOCKS_STATE="${JETSON_CLOCKS_STATE:-$XNU_RUN_DIR/xnu-jetson-clocks.conf}"
+  export XNU_IPTABLES_CHAINS="${XNU_IPTABLES_CHAINS:-1}"
+  export NET_CLEANUP_ON_STOP="${NET_CLEANUP_ON_STOP:-1}"
+  export VM_NET_UP_SH="${VM_NET_UP_SH:-$XNU_HOME/scripts/vm-net-up.sh}"
+  export XNU_BOOT_SH="${XNU_BOOT_SH:-$XNU_HOME/scripts/xnulinux-boot.sh}"
+  export XNU_DISPLAY_SH="${XNU_DISPLAY_SH:-$XNU_HOME/scripts/xnu-display.sh}"
+  export XNU_SELKIES_SH="${XNU_SELKIES_SH:-$XNU_HOME/scripts/xnu-selkies.sh}"
+  export XNU_TUNE_HOST_SH="${XNU_TUNE_HOST_SH:-$XNU_HOME/scripts/xnu-tune-host.sh}"
+  export XNU_CLIP_SYNC_PY="${XNU_CLIP_SYNC_PY:-$XNU_HOME/bin/xnu-clip-sync.py}"
+  export XNU_SHARE_SH="${XNU_SHARE_SH:-$XNU_HOME/scripts/xnu-share.sh}"
+  export XNU_GUEST_UPDATER_PY="${XNU_GUEST_UPDATER_PY:-$XNU_HOME/bin/xnu-guest-update-srv.py}"
+  export GUEST_UPDATE_PAYLOAD_DIR="${GUEST_UPDATE_PAYLOAD_DIR:-$XNU_HOME/guest-payload}"
+  export GUEST_UPDATE_STATUS_FILE="${GUEST_UPDATE_STATUS_FILE:-$XNU_RUN_DIR/guest-update-status.json}"
+  export GUEST_UPDATE_REBOOT_CMD="${GUEST_UPDATE_REBOOT_CMD:-$XNU_HOME/bin/xnuctl restart}"
+  export AUDIO_RECV="${AUDIO_RECV:-$XNU_HOME/bin/xnu-audio-recv.py}"
+  export CLIP_SYNC_BIN="${CLIP_SYNC_BIN:-$XNU_HOME/bin/xnu-clip-sync.py}"
+  export CLIP_USER="${CLIP_USER:-${SELKIES_USER:-${VIEWER_USER:-$(id -un)}}}"
+  export SELKIES_USER="${SELKIES_USER:-$CLIP_USER}"
+  export VIEWER_USER="${VIEWER_USER:-$CLIP_USER}"
+}
+
+ensure_runtime_dirs() {
+  run_root mkdir -p "$XNU_HOME/data" "$XNU_HOME/etc" "$XNU_HOME/run" "$XNU_HOME/logs" \
+    "$XNU_RUN_DIR/cache/xnudrmd-shaders" "$XNU_RUN_DIR/cache/xnudrmd-mesa" "$CERT_DIR"
+  run_root chmod 0755 "$XNU_HOME/run" "$XNU_HOME/logs" "$XNU_HOME/data"
+}
+
+vermagic_matches() {
+  local ko=$1 krel
+  krel=$(uname -r)
+  [ -r "$ko" ] || return 1
+  case "$(modinfo -F vermagic "$ko" 2>/dev/null || true)" in
+    "$krel "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage: xnuctl <command> [options]
+
+Commands:
+  init --file <mac.img.zst> [--mac-conf <path>] [--sha256 <hex>] [--force]
+                                Import compressed macOS system disk image
+  up [--systemd] [--ignore-nvme-irq]
+                                Start the full hosted macOS stack
+  down                          Cleanly stop the hosted macOS stack and network rules
+  restart                       Stop and start the hosted macOS stack
+  status                        Show hardware, services, URL, disk, and guest update state
+  doctor                        Verify host prerequisites, modules, GPU, and disk readiness
+  viewer                        Launch local xnu-sdl-viewer window
+  share <dir> [--ro] | share stop
+                                Share host directory with macOS via WebDAV
+  upgrade-guest [--wait [secs]] [--reboot]
+                                Inspect or wait for silent guest hot-update status
+  reset --file <mac.img.zst> [--reset-identity] [--force]
+                                Re-import clean macOS disk image
+  boot-tune <apply|restore|status>
+                                Configure or restore Orin NVMe extlinux boot parameter
+  uninstall [--purge]           Remove xnulinux-jetson (--purge also removes data & restores boot)
+EOF
+}
+
+import_disk_image() {
+  local src_file="" mac_conf_arg="" expected_sha="" force=0 keep_existing_conf=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) src_file=${2:-}; shift 2 ;;
+      --mac-conf) mac_conf_arg=${2:-}; shift 2 ;;
+      --sha256) expected_sha=${2:-}; shift 2 ;;
+      --force) force=1; shift ;;
+      --keep-conf) keep_existing_conf=1; shift ;;
+      *) echo "xnuctl init: unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+  [ -n "$src_file" ] || { echo "xnuctl: --file <path> is required" >&2; exit 2; }
+  [ -r "$src_file" ] || { echo "xnuctl: image file not found: $src_file" >&2; exit 1; }
+  command -v zstd >/dev/null 2>&1 || { echo "xnuctl: zstd is required" >&2; exit 1; }
+
+  export_runtime_env
+  ensure_runtime_dirs
+
+  if [ -e "$DISK" ] && [ "$force" != 1 ]; then
+    echo "xnuctl: $DISK already exists (pass --force to overwrite)" >&2
+    exit 1
+  fi
+  if [ -d /sys/module/xnu ]; then
+    echo "xnuctl: hosted macOS is running; run 'xnuctl down' first" >&2
+    exit 1
+  fi
+
+  local src_dir src_base sum_file avail_bytes free_gb min_bytes
+  src_dir=$(cd "$(dirname "$src_file")" && pwd)
+  src_base=$(basename "$src_file")
+  sum_file="$src_dir/SHA256SUMS"
+  if [ -z "$expected_sha" ] && [ -r "$sum_file" ]; then
+    expected_sha=$(awk -v b="$src_base" '$1 ~ /^[0-9a-fA-F]{64}$/ && ($2 == b || $2 == ("./" b) || $2 == ("*" b)) { print tolower($1); exit }' "$sum_file" || true)
+  fi
+  if [ -n "$expected_sha" ]; then
+    echo "xnuctl: verifying SHA-256 of $src_base..."
+    local actual_sha
+    actual_sha=$(sha256sum "$src_file" | awk '{print tolower($1)}')
+    if [ "$actual_sha" != "${expected_sha,,}" ]; then
+      echo "xnuctl: SHA-256 mismatch: expected $expected_sha, got $actual_sha" >&2
+      exit 1
+    fi
+  fi
+
+  if [ "$XNU_MIN_INIT_FREE_GB" -gt 0 ] 2>/dev/null; then
+    avail_bytes=$(df -P -B1 "$XNU_HOME/data" | awk 'NR==2 {print $4}')
+    free_gb=$((avail_bytes / 1073741824))
+    min_bytes=$((XNU_MIN_INIT_FREE_GB * 1073741824))
+    if [ "$avail_bytes" -lt "$min_bytes" ]; then
+      echo "xnuctl: insufficient disk space in $XNU_HOME/data (${free_gb} GiB free < ${XNU_MIN_INIT_FREE_GB} GiB required)" >&2
+      exit 1
+    fi
+  fi
+
+  local conf_src=""
+  if [ -n "$mac_conf_arg" ]; then
+    [ -r "$mac_conf_arg" ] || { echo "xnuctl: mac.conf not found: $mac_conf_arg" >&2; exit 1; }
+    conf_src=$mac_conf_arg
+  elif [ -r "$src_dir/mac.conf" ]; then
+    conf_src="$src_dir/mac.conf"
+  elif [ -r "$XNU_HOME/etc/default-mac.conf" ]; then
+    conf_src="$XNU_HOME/etc/default-mac.conf"
+  fi
+  [ -n "$conf_src" ] || { echo "xnuctl: missing mac.conf (pass --mac-conf or place mac.conf beside $src_base)" >&2; exit 1; }
+
+  local tmp_img="$DISK.tmp.$$"
+  trap 'rm -f "$tmp_img" 2>/dev/null || sudo rm -f "$tmp_img" 2>/dev/null || true' EXIT
+  echo "xnuctl: decompressing $src_file -> $DISK (sparse)..."
+  case "$src_file" in
+    *.zst|*.zstd)
+      zstd -d -c "$src_file" | run_root dd of="$tmp_img" bs=4M conv=sparse status=none
+      ;;
+    *)
+      run_root dd if="$src_file" of="$tmp_img" bs=4M conv=sparse status=none
+      ;;
+  esac
+  run_root mv -f "$tmp_img" "$DISK"
+  trap - EXIT
+  if [ "$keep_existing_conf" != 1 ] || [ ! -s "$MAC_CONF" ]; then
+    run_root cp -f "$conf_src" "$MAC_CONF"
+  fi
+  echo "xnuctl: imported $DISK ($(du -sh "$DISK" | awk '{print $1}') allocated) and $MAC_CONF"
+}
+
+cmd_init() {
+  import_disk_image "$@"
+}
+
+cmd_reset() {
+  local reset_id=0 args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --reset-identity) reset_id=1; shift ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  import_disk_image --force "${args[@]}"
+  if [ "$reset_id" = 1 ]; then
+    run_root rm -f "$IDENTITY_FILE" "$KEYSTORE"
+    echo "xnuctl: cleared identity and keystore; new identity will be generated on next boot"
+  fi
+}
+
+cmd_up() {
+  local ignore_nvme=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --systemd) shift ;;
+      --ignore-nvme-irq) ignore_nvme=1; shift ;;
+      *) echo "xnuctl up: unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+  export_runtime_env
+  ensure_runtime_dirs
+  [ -f "$DISK" ] || { echo "xnuctl: disk image not found ($DISK); run 'sudo xnuctl init --file <mac.img.zst>' first" >&2; exit 1; }
+  [ -f "$MAC_CONF" ] || { echo "xnuctl: mac.conf not found ($MAC_CONF); run 'sudo xnuctl init --file <mac.img.zst>' first" >&2; exit 1; }
+
+  if [ "$ignore_nvme" = 1 ]; then
+    export NVME_IRQ_STRICT=0
+  else
+    export NVME_IRQ_STRICT=${NVME_IRQ_STRICT:-1}
+  fi
+
+  bash "$XNU_HOME/scripts/xnu-stack.sh" start
+  local proto="https" host_ip
+  [ "${ENABLE_HTTPS:-true}" = "true" ] || proto="http"
+  host_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+  echo "xnuctl: desktop ready at ${proto}://${host_ip:-127.0.0.1}:${PORT:-8080}/"
+}
+
+cmd_down() {
+  export_runtime_env
+  if [ -f "$XNU_HOME/scripts/xnu-stack.sh" ]; then
+    bash "$XNU_HOME/scripts/xnu-stack.sh" stop
+  fi
+  if [ -f "$VM_NET_UP_SH" ]; then
+    bash "$VM_NET_UP_SH" down || true
+  fi
+}
+
+cmd_status() {
+  export_runtime_env
+  echo "hardware: $XNU_HW"
+  echo "home:     $XNU_HOME"
+  echo "kernel:   $(uname -r)"
+  if vermagic_matches "$MODULE_DIR/xnu.ko"; then
+    echo "modules:  prebuilt ($MODULE_DIR)"
+  else
+    echo "modules:  fallback-src ($MODULE_SRC_DIR)"
+  fi
+  if [ -f "$DISK" ]; then
+    echo "disk:     $DISK ($(du -sh "$DISK" 2>/dev/null | awk '{print $1}'))"
+  else
+    echo "disk:     missing ($DISK)"
+  fi
+  if [ -f "$XNU_HOME/scripts/xnu-stack.sh" ]; then
+    bash "$XNU_HOME/scripts/xnu-stack.sh" status
+  fi
+  if [ -r "$GUEST_UPDATE_PAYLOAD_DIR/manifest.json" ]; then
+    local target_ver guest_ver guest_st
+    target_ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$GUEST_UPDATE_PAYLOAD_DIR/manifest.json" 2>/dev/null || true)
+    guest_ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$GUEST_UPDATE_STATUS_FILE" 2>/dev/null || true)
+    guest_st=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$GUEST_UPDATE_STATUS_FILE" 2>/dev/null || true)
+    echo "guest-update:"
+    echo "  payload: ${target_ver:-unknown}"
+    echo "  guest:   ${guest_ver:-pending} (${guest_st:-waiting})"
+  fi
+}
+
+cmd_doctor() {
+  export_runtime_env
+  local fail=0
+  echo "=== xnuctl doctor ==="
+  echo "[ok] hardware=$XNU_HW kernel=$(uname -r)"
+  local krel kbuild
+  krel=$(uname -r)
+  kbuild="/lib/modules/$krel/build"
+  if [ ! -f "$kbuild/Makefile" ]; then
+    kbuild=$(dirname "$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$krel*/Makefile" -print -quit 2>/dev/null || true)" 2>/dev/null || true)
+  fi
+  if vermagic_matches "$MODULE_DIR/xnu.ko" && { [ -d /sys/module/fki ] || vermagic_matches "$MODULE_DIR/fki.ko"; }; then
+    echo "[ok] prebuilt modules match $krel"
+  elif [ -n "$kbuild" ] && [ -f "$kbuild/Makefile" ]; then
+    echo "[warn] prebuilt modules absent/mismatch; kernel headers available for fallback build ($kbuild)"
+  else
+    echo "[fail] no matching prebuilt modules and no kernel headers for $krel"
+    fail=1
+  fi
+  if [ "$XNU_HW" = "orin" ] && [ "$(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || true)" = "1" ]; then
+    echo "[fail] Orin nvme.use_threaded_interrupts=1 active (run 'sudo xnuctl boot-tune apply' and reboot)"
+    fail=1
+  else
+    echo "[ok] NVMe IRQ mode"
+  fi
+  for cmd in zstd dnsmasq iptables ip python3; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+      echo "[ok] command $cmd"
+    else
+      echo "[fail] missing command $cmd"
+      fail=1
+    fi
+  done
+  if [ -e /dev/dri/renderD128 ]; then
+    echo "[ok] DRM render node /dev/dri/renderD128"
+  else
+    echo "[warn] /dev/dri/renderD128 absent (GPU will fallback)"
+  fi
+  if [ -x "$SELKIES_BIN" ]; then
+    echo "[ok] selkies venv ($SELKIES_VENV)"
+  else
+    echo "[warn] selkies venv missing ($SELKIES_VENV)"
+  fi
+  if [ -f "$DISK" ] && [ -f "$MAC_CONF" ]; then
+    echo "[ok] disk=$DISK mac.conf=$MAC_CONF"
+  else
+    echo "[warn] disk or mac.conf missing (run 'sudo xnuctl init --file <mac.img.zst>')"
+  fi
+  return "$fail"
+}
+
+cmd_viewer() {
+  export_runtime_env
+  [ -x "$VIEWER" ] || { echo "xnuctl: viewer not found: $VIEWER" >&2; exit 1; }
+  exec "$VIEWER" --fullscreen --fb /dev/xnu-fb --input "$INPUT_IN"
+}
+
+cmd_share() {
+  export_runtime_env
+  local sub=${1:-}
+  [ -n "$sub" ] || { echo "Usage: xnuctl share <dir> [--ro] | xnuctl share stop" >&2; exit 2; }
+  if [ "$sub" = "stop" ]; then
+    run_root systemctl stop xnu-share 2>/dev/null || true
+    echo "xnuctl: xnu-share stopped"
+    return 0
+  fi
+  [ -d "$sub" ] || { echo "xnuctl: directory not found: $sub" >&2; exit 1; }
+  shift
+  local ro_args=()
+  [ "${1:-}" = "--ro" ] && ro_args+=(--ro)
+  local host_cpus
+  host_cpus=$(systemctl show -p AllowedCPUs --value user.slice 2>/dev/null || true)
+  host_cpus=${host_cpus:-0,1}
+  run_root systemctl stop xnu-share 2>/dev/null || true
+  run_root systemctl reset-failed xnu-share 2>/dev/null || true
+  run_root systemd-run -q --unit xnu-share --collect -p CPUAffinity="$host_cpus" \
+    -p User="$CLIP_USER" -p Group="$CLIP_USER" -p Restart=on-failure \
+    /bin/bash "$XNU_SHARE_SH" --bind 192.168.77.1 --port "${SHARE_PORT:-8088}" --wait-net 15 "${ro_args[@]}" "$sub"
+  echo "xnuctl: sharing $sub at http://192.168.77.1:${SHARE_PORT:-8088}/"
+}
+
+cmd_upgrade_guest() {
+  export_runtime_env
+  local wait_secs=0 do_reboot=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait)
+        if [[ "${2:-}" =~ ^[0-9]+$ ]]; then wait_secs=$2; shift 2; else wait_secs=60; shift; fi ;;
+      --reboot) do_reboot=1; shift ;;
+      *) echo "xnuctl upgrade-guest: unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+  local target_ver=""
+  if [ -r "$GUEST_UPDATE_PAYLOAD_DIR/manifest.json" ]; then
+    target_ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$GUEST_UPDATE_PAYLOAD_DIR/manifest.json" 2>/dev/null || true)
+  fi
+  if [ "$wait_secs" -gt 0 ]; then
+    local deadline=$(($(date +%s) + wait_secs))
+    while [ "$(date +%s)" -le "$deadline" ]; do
+      if [ -r "$GUEST_UPDATE_STATUS_FILE" ]; then
+        local st gv
+        st=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$GUEST_UPDATE_STATUS_FILE" 2>/dev/null || true)
+        gv=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$GUEST_UPDATE_STATUS_FILE" 2>/dev/null || true)
+        if [ -n "$target_ver" ] && [ "$gv" = "$target_ver" ] && { [ "$st" = "up-to-date" ] || [ "$st" = "updated" ] || [ "$st" = "reboot-required" ]; }; then
+          break
+        fi
+      fi
+      sleep 2
+    done
+  fi
+  if [ -r "$GUEST_UPDATE_STATUS_FILE" ]; then
+    cat "$GUEST_UPDATE_STATUS_FILE"
+  else
+    echo "{\"status\": \"pending\", \"target_version\": \"${target_ver}\"}"
+  fi
+  if [ "$do_reboot" = 1 ]; then
+    cmd_down
+    cmd_up
+  fi
+}
+
+cmd_boot_tune() {
+  local action=${1:-status}
+  export_runtime_env
+  local bak_dir="$XNU_HOME/etc/extlinux.orig"
+  local remounted=()
+
+  remount_rw_if_ro() {
+    local f=$1 mnt opts item already=0
+    mnt=$(findmnt -no TARGET -T "$f" 2>/dev/null || true)
+    opts=$(findmnt -no OPTIONS -T "$f" 2>/dev/null || true)
+    [ -n "$mnt" ] || return 0
+    if [[ ",$opts," == *",ro,"* ]]; then
+      for item in "${remounted[@]+"${remounted[@]}"}"; do
+        [ "$item" = "$mnt" ] && already=1 && break
+      done
+      if [ "$already" = 0 ]; then
+        run_root mount -o remount,rw "$mnt"
+        remounted+=("$mnt")
+      fi
+    fi
+  }
+
+  cleanup_remounts() {
+    local i mnt
+    for ((i = ${#remounted[@]} - 1; i >= 0; i--)); do
+      mnt=${remounted[i]}
+      run_root mount -o remount,ro "$mnt" 2>/dev/null || true
+    done
+  }
+  trap cleanup_remounts RETURN
+
+  case "$action" in
+    status)
+      echo "hardware: $XNU_HW"
+      echo "active_nvme_threaded_irq: $(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || echo unknown)"
+      local p
+      for p in $EXTLINUX_PATHS; do
+        [ -e "$p" ] || continue
+        if grep -q 'nvme\.use_threaded_interrupts=1' "$p"; then
+          echo "file: $p -> needs-tune (has nvme.use_threaded_interrupts=1)"
+        else
+          echo "file: $p -> ok"
+        fi
+      done
+      ;;
+    apply)
+      if [ "$XNU_HW" != "orin" ]; then
+        echo "boot-tune: hardware is $XNU_HW (no extlinux change needed)"
+        return 0
+      fi
+      run_root mkdir -p "$bak_dir"
+      local p idx=0 changed=0
+      for p in $EXTLINUX_PATHS; do
+        [ -e "$p" ] || continue
+        if grep -q 'nvme\.use_threaded_interrupts=1' "$p"; then
+          local key
+          key=$(printf '%s' "$p" | tr '/' '_')
+          remount_rw_if_ro "$p"
+          if [ ! -e "$bak_dir/$key.orig" ]; then
+            run_root cp -a "$p" "$bak_dir/$key.orig"
+            printf '%s\n' "$p" | run_root tee "$bak_dir/$key.path" >/dev/null
+          fi
+          local tmp_f="${p}.xnu-tmp.$$"
+          sed 's/nvme\.use_threaded_interrupts=1/nvme.use_threaded_interrupts=0/g' "$p" | run_root tee "$tmp_f" >/dev/null
+          run_root mv -f "$tmp_f" "$p"
+          echo "boot-tune: updated $p (backup: $bak_dir/$key.orig)"
+          changed=1
+        fi
+        idx=$((idx + 1))
+      done
+      if [ "$changed" = 1 ] || [ "$(cat "$NVME_THREADED_IRQ_FILE" 2>/dev/null || true)" = "1" ]; then
+        echo "boot-tune: reboot required for nvme.use_threaded_interrupts=0 to take effect"
+      fi
+      ;;
+    restore)
+      [ -d "$bak_dir" ] || return 0
+      local pf orig_p orig_bak tmp_f
+      for pf in "$bak_dir"/*.path; do
+        [ -e "$pf" ] || continue
+        orig_p=$(cat "$pf")
+        orig_bak="${pf%.path}.orig"
+        if [ -e "$orig_bak" ] && [ -n "$orig_p" ]; then
+          remount_rw_if_ro "$orig_p"
+          tmp_f="${orig_p}.xnu-tmp.$$"
+          run_root cp -a "$orig_bak" "$tmp_f"
+          run_root mv -f "$tmp_f" "$orig_p"
+          run_root rm -f "$orig_bak" "$pf"
+          echo "boot-tune: restored $orig_p"
+        fi
+      done
+      run_root rmdir "$bak_dir" 2>/dev/null || true
+      ;;
+    *)
+      echo "Usage: xnuctl boot-tune <apply|restore|status>" >&2
+      exit 2
+      ;;
+  esac
+}
+
+cmd_uninstall() {
+  local purge=0
+  [ "${1:-}" = "--purge" ] && purge=1
+  cmd_down || true
+  if dpkg -s xnulinux-jetson >/dev/null 2>&1; then
+    if [ "$purge" = 1 ]; then
+      run_root apt-get purge -y xnulinux-jetson
+    else
+      run_root apt-get remove -y xnulinux-jetson
+    fi
+  else
+    run_root systemctl disable --now xnulinux.service 2>/dev/null || true
+    run_root rm -f /etc/systemd/system/xnulinux.service /usr/local/bin/xnuctl
+    run_root systemctl daemon-reload 2>/dev/null || true
+    if [ "$purge" = 1 ]; then
+      cmd_boot_tune restore || true
+      run_root rm -rf "$XNU_HOME"
+    fi
+  fi
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || { usage >&2; exit 2; }
+shift
+case "$cmd" in
+  init)          cmd_init "$@" ;;
+  up|start)      cmd_up "$@" ;;
+  down|stop)     cmd_down "$@" ;;
+  restart)       cmd_down; cmd_up "$@" ;;
+  status)        cmd_status "$@" ;;
+  doctor)        cmd_doctor "$@" ;;
+  viewer)        cmd_viewer "$@" ;;
+  share)         cmd_share "$@" ;;
+  upgrade-guest) cmd_upgrade_guest "$@" ;;
+  reset)         cmd_reset "$@" ;;
+  boot-tune)     cmd_boot_tune "$@" ;;
+  uninstall)     cmd_uninstall "$@" ;;
+  -h|--help)     usage ;;
+  *) echo "xnuctl: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

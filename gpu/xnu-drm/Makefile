@@ -19,7 +19,7 @@ override CFLAGS += -DXNUDRM_NVDEC $(shell pkg-config --cflags gstreamer-1.0 gstr
 LDLIBS += $(shell pkg-config --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
 endif
 xnudrmd: $(SRC) xnudrm_proto.h xnudrm_nvdec_proto.h xnudrmd.h .virgl
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(LDLIBS)
 # with or without the backend is part of what xnudrmd is made from: virglrenderer installed after a first build (as
 # tools/dgx-spark's README has it) builds xnudrmd again, where make saw nothing newer than it
 .virgl: FORCE

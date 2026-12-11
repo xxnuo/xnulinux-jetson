@@ -1,0 +1,12 @@
+Package: xnulinux-jetson
+Version: @VERSION@
+Section: misc
+Priority: optional
+Architecture: arm64
+Maintainer: LazyCat / xnulinux Maintainers <maintainers@xnulinux.local>
+Depends: zstd, curl, dnsmasq-base, iptables, iproute2, python3, python3-venv, libsdl2-2.0-0, libvulkan1, libdrm2, gstreamer1.0-tools, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, xclip, openssl, xinit, xserver-xorg-core, x11-xserver-utils, udev, pciutils, dmidecode, kmod, util-linux
+Recommends: build-essential, linux-headers-tegra | linux-headers-generic
+Description: Hosted macOS runtime bundle for Jetson AGX Orin (X3) and Thor (X5)
+ Self-contained /opt/xnulinux runtime stack including prebuilt kernel modules,
+ Venus DRM/NVDEC daemon, Selkies streaming helpers, xnuctl CLI, and silent
+ guest hot-update payload.

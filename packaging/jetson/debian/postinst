@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+
+XNU_HOME=/opt/xnulinux
+export XNU_HOME
+
+case "${1:-}" in
+  configure) ;;
+  abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;
+  *) exit 0 ;;
+esac
+
+mkdir -p "$XNU_HOME/data" "$XNU_HOME/etc" "$XNU_HOME/run" "$XNU_HOME/logs" "$XNU_HOME/venvs"
+chmod 0755 "$XNU_HOME/data" "$XNU_HOME/etc" "$XNU_HOME/run" "$XNU_HOME/logs"
+
+ln -sf "$XNU_HOME/bin/xnuctl" /usr/local/bin/xnuctl
+ln -sf "$XNU_HOME/systemd/xnulinux.service" /etc/systemd/system/xnulinux.service
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+hw="generic"
+if [ -r /proc/device-tree/compatible ]; then
+  compat=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null || true)
+  if printf '%s\n' "$compat" | grep -qx 'nvidia,tegra234'; then
+    hw="orin"
+  elif printf '%s\n' "$compat" | grep -qx 'nvidia,tegra264'; then
+    hw="thor"
+  fi
+fi
+
+if [ ! -f "$XNU_HOME/etc/config.env" ]; then
+  cat > "$XNU_HOME/etc/config.env" <<EOF
+# xnulinux-jetson user configuration (detected hardware: $hw)
+# Overrides defaults in $XNU_HOME/etc/profiles/${hw}.conf
+# Examples:
+# CPUS=9
+# RAM_MB=57344
+# PORT=8080
+# SHARE_DIR=/home/nvidia/Projects
+EOF
+fi
+
+# Install or refresh locked Selkies Python venv when requirements changed.
+REQ_FILE="$XNU_HOME/etc/selkies-requirements.txt"
+VENV_DIR="$XNU_HOME/venvs/selkies"
+STAMP_FILE="$VENV_DIR/.req.sha256"
+if [ -f "$REQ_FILE" ] && [ "${XNU_SKIP_VENV:-0}" != 1 ]; then
+  req_sha=$(sha256sum "$REQ_FILE" | awk '{print $1}')
+  cur_sha=$(cat "$STAMP_FILE" 2>/dev/null || true)
+  if [ "$req_sha" != "$cur_sha" ] || [ ! -x "$VENV_DIR/bin/selkies" ]; then
+    echo "xnulinux-jetson: provisioning Selkies Python environment in $VENV_DIR..."
+    python3 -m venv --system-site-packages "$VENV_DIR"
+    "$VENV_DIR/bin/pip" install --no-cache-dir --upgrade pip >/dev/null 2>&1 || true
+    "$VENV_DIR/bin/pip" install --no-cache-dir -r "$REQ_FILE"
+    printf '%s\n' "$req_sha" > "$STAMP_FILE"
+  fi
+fi
+
+# Fallback compile kernel modules if running kernel differs from packaged prebuilt vermagic.
+KREL=$(uname -r)
+MOD_DIR="$XNU_HOME/modules/$KREL"
+vermagic_ok=0
+if [ -r "$MOD_DIR/xnu.ko" ]; then
+  case "$(modinfo -F vermagic "$MOD_DIR/xnu.ko" 2>/dev/null || true)" in
+    "$KREL "*) vermagic_ok=1 ;;
+  esac
+fi
+if [ "$vermagic_ok" != 1 ]; then
+  KBUILD="/lib/modules/$KREL/build"
+  if [ ! -f "$KBUILD/Makefile" ]; then
+    K_CAND=$(find /usr/src -maxdepth 5 -path "/usr/src/linux-headers-$KREL*/Makefile" -print -quit 2>/dev/null || true)
+    [ -n "$K_CAND" ] && KBUILD=$(dirname "$K_CAND")
+  fi
+  if [ -f "$KBUILD/Makefile" ] && [ -d "$XNU_HOME/src/xnu-ko" ]; then
+    echo "xnulinux-jetson: building kernel modules for $KREL from $XNU_HOME/src..."
+    mkdir -p "$MOD_DIR"
+    if ! awk '$2 == "fki_version" && $3 == "vmlinux" { exit 0 } END { exit 1 }' "$KBUILD/Module.symvers" 2>/dev/null; then
+      make -s -C "$KBUILD" M="$XNU_HOME/src/fki-ko" modules
+      make -s -C "$KBUILD" M="$XNU_HOME/src/xnu-ko" KBUILD_EXTRA_SYMBOLS="$XNU_HOME/src/fki-ko/Module.symvers" modules
+      cp -f "$XNU_HOME/src/fki-ko/fki.ko" "$MOD_DIR/fki.ko"
+    else
+      make -s -C "$KBUILD" M="$XNU_HOME/src/xnu-ko" modules
+    fi
+    cp -f "$XNU_HOME/src/xnu-ko/xnu.ko" "$MOD_DIR/xnu.ko"
+  else
+    echo "xnulinux-jetson: warning: no prebuilt modules for $KREL and no kernel headers at $KBUILD" >&2
+  fi
+fi
+
+# On Orin, apply nvme.use_threaded_interrupts=0 cleanly and warn if reboot is needed.
+if [ "$hw" = "orin" ] && [ -x "$XNU_HOME/bin/xnuctl" ]; then
+  "$XNU_HOME/bin/xnuctl" boot-tune apply || true
+fi
+
+if [ -f "$XNU_HOME/data/mac.img" ]; then
+  echo "xnulinux-jetson: installed ($hw). Start or restart with 'sudo xnuctl restart'; guest components will auto-update silently."
+else
+  echo "xnulinux-jetson: installed ($hw). Next step: sudo xnuctl init --file /path/to/mac.img.zst"
+fi
+exit 0
