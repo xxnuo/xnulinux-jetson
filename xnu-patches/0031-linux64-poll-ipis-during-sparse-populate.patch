@@ -1,0 +1,153 @@
+From: xnulinux
+Subject: [PATCH] linux64: service IPIs while waiting for sparse backing memory
+
+Host compaction can take longer than XNU's IPI acknowledgement timeout.
+Return from the host in bounded slices and poll interrupts on the guest
+stack, preserving preemption and virtual interrupt state.
+---
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -243,6 +243,28 @@ unsigned long linux64_dbg[LINUX64_NCOUNTERS];
+ struct linux64_sparse_hdr *linux64_sparse_hdr;
+ unsigned int linux64_sparse_mem;
+ 
++int64_t
++linux64_mem_populate(uint64_t xpa_2m)
++{
++	xpa_2m &= ~LINUX64_SPARSE_CHUNK_MASK;
++	if (linux64_sparse_hdr &&
++	    (linux64_sparse_hdr->flags & LINUX64_SPARSE_FLAG_POPULATE_POLL)) {
++		struct linux64_mem_populate_req req = { .deadline = 0, .result = -38 };
++		do {
++			linux64_call2(LINUX64_CALL_MEM_POPULATE_POLL,
++			    xpa_2m, (unsigned long)&req);
++			if (req.result == -11) {
++				/* No AST or context switch: the fault may hold per-CPU state. */
++				linux64_spin_relax();
++			}
++		} while (req.result == -11);
++		return req.result;
++	}
++	int64_t err = -38;
++	linux64_call2(LINUX64_CALL_MEM_POPULATE, xpa_2m, (unsigned long)&err);
++	return err;
++}
++
+ uint64_t
+ linux64_sparse_populate_slow(uint64_t pa)
+ {
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -175,10 +175,77 @@
+ 	return size;
+ }
+ 
++/* Populate on the guest stack so a slow host allocation can acknowledge IPIs. */
++static long
++linux64_disk_populate_range(uint64_t pa, uint64_t length)
++{
++	if (!linux64_sparse_mem || !length) {
++		return 0;
++	}
++	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
++	if (pa < hdr->xpa_base || pa - hdr->xpa_base >= hdr->total_size ||
++	    length > hdr->total_size - (pa - hdr->xpa_base)) {
++		return -22;
++	}
++	const uint64_t *tab = (const uint64_t *)(uintptr_t)hdr->xpa_to_hpa_va;
++	uint64_t first = (pa - hdr->xpa_base) >> LINUX64_SPARSE_SHIFT;
++	uint64_t last = (pa - hdr->xpa_base + length - 1) >> LINUX64_SPARSE_SHIFT;
++	for (uint64_t idx = first; idx <= last; idx++) {
++		if (__atomic_load_n(&tab[idx], __ATOMIC_ACQUIRE) == 0) {
++			long err = linux64_mem_populate(hdr->xpa_base + (idx << LINUX64_SPARSE_SHIFT));
++			if (err) {
++				return err;
++			}
++		}
++	}
++	return 0;
++}
++
++static long
++linux64_disk_populate_buffer(void *buffer, unsigned long length)
++{
++	if (!linux64_sparse_mem || !length) {
++		return 0;
++	}
++	const struct linux64_sparse_hdr *hdr = linux64_sparse_hdr;
++	uint64_t va = (uint64_t)(uintptr_t)buffer;
++	if (va < hdr->physmap_main_va || va - hdr->physmap_main_va >= hdr->physmap_main_len) {
++		return 0;
++	}
++	if (length > hdr->physmap_main_len - (va - hdr->physmap_main_va)) {
++		return -22;
++	}
++	return linux64_disk_populate_range(hdr->physmap_main_pa + va - hdr->physmap_main_va, length);
++}
++
++static long
++linux64_disk_populate_sg(const struct linux64_sg_ent *ents, uint32_t nents, unsigned long length)
++{
++	if (!linux64_sparse_mem) {
++		return 0;
++	}
++	if (!ents || !nents || !length) {
++		return -L64_ENOSYS;
++	}
++	for (uint32_t i = 0; i < nents && length; i++) {
++		uint64_t take = ents[i].len < length ? ents[i].len : length;
++		long err = linux64_disk_populate_range(ents[i].pa, take);
++		if (err) {
++			return err;
++		}
++		length -= take;
++	}
++	return length ? -22 : 0;
++}
++
+ long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+ long
+ linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
+ {
++	long err = linux64_disk_populate_buffer(buffer, length);
++	if (err) {
++		return err;
++	}
+ 	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
+ }
+ 
+@@ -217,6 +284,10 @@
+ 	if (linux64_hook == 0) {
+ 		return -L64_ENXIO;
+ 	}
++	long err = linux64_disk_populate_sg(ents, nents, length);
++	if (err) {
++		return err;
++	}
+ 	linux64_call(LINUX64_CALL_DISK_RW_SG, &q);
+ 	return q.result;
+ }
+@@ -359,6 +430,10 @@
+ 
+ 	if (linux64_hook == 0) {
+ 		return -L64_ENXIO;
++	}
++	long err = linux64_disk_populate_buffer(buffer, length);
++	if (err) {
++		return err;
+ 	}
+ 	linux64_call(LINUX64_CALL_EDISK_RW, &q);
+ 	return (long)q.result;
+@@ -385,6 +460,10 @@
+ 	if (linux64_hook == 0) {
+ 		return -L64_ENXIO;
+ 	}
++	long err = linux64_disk_populate_sg(ents, nents, length);
++	if (err) {
++		return err;
++	}
+ 	linux64_call(LINUX64_CALL_EDISK_RW_SG, &q);
+ 	return (long)q.result;
+ }

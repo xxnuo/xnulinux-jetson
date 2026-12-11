@@ -82,6 +82,7 @@ enum linux64_call {
 	LINUX64_CALL_EDISK_DISCARD  = 0x4008,	/* a1 = struct linux64_edisk_rw_req (off, len): discard/TRIM on extra disk */
 	LINUX64_CALL_EDISK_SYNC     = 0x4009,	/* a1 = struct linux64_edisk_sync_req: flush extra disk to stable storage */
 	LINUX64_CALL_EDISK_EJECTED  = 0x400a,	/* a1 = struct linux64_edisk_sync_req: guest acknowledges extra disk eject */
+	LINUX64_CALL_MEM_POPULATE_POLL = 0x400b, /* a1 = aligned XPA, a2 = linux64_mem_populate_req */
 };
 
 #define LINUX64_CALL_MEM_POPULATE LINUX64_CALL_MEM_POPULATE
@@ -99,6 +100,12 @@ enum linux64_call {
 #define LINUX64_SPARSE_CHUNK_MASK (LINUX64_SPARSE_CHUNK_SIZE - 1ULL)
 #define LINUX64_SPARSE_NONE       0xffffffffU
 #define LINUX64_SPARSE_FLAG_ACTIVE (1U << 0)
+#define LINUX64_SPARSE_FLAG_POPULATE_POLL (1U << 1)
+
+struct linux64_mem_populate_req {
+	unsigned long long deadline; /* host counter, retained across retries; initially zero */
+	long long result;
+};
 
 struct linux64_sparse_hdr {
 	unsigned int magic;		/* LINUX64_SPARSE_MAGIC */

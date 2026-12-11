@@ -1487,7 +1487,8 @@ static int c_sparse_boot_and_hdr(void)
 		CK(ba->memSize == sp_total_size, "memSize mismatch");
 		CK(sparse_hdr != 0 && sparse_hdr->magic == LINUX64_SPARSE_MAGIC, "sparse_hdr magic mismatch");
 		CK(sparse_hdr->version == LINUX64_SPARSE_VERSION, "sparse_hdr version mismatch");
-		CK(sparse_hdr->flags == LINUX64_SPARSE_FLAG_ACTIVE, "sparse_hdr active flag not set");
+		CK(sparse_hdr->flags == (LINUX64_SPARSE_FLAG_ACTIVE | LINUX64_SPARSE_FLAG_POPULATE_POLL),
+		   "sparse_hdr capabilities not set");
 		CK(sparse_hdr->total_chunks == sp_total_chunks && sparse_hdr->head_chunks == sp_head_chunks, "chunk counts");
 		CK(sparse_hdr->xpa_to_hpa_va == (u64_t)(unsigned long)sparse_x2h, "xpa_to_hpa_va mismatch");
 		CK(sparse_hdr->hpa_to_xpa_va == (u64_t)(unsigned long)sparse_h2x, "hpa_to_xpa_va mismatch");
@@ -1687,6 +1688,41 @@ static int c_sparse_populate_release_and_cleanup(void)
 	host_chunk_fail_sleep = 0;
 	sp_urgent_waiters = 0;
 	sp_alloc_backoff_until = 0;
+	sparse_pool_chunks = 4;
+
+	/* A slow host allocation must return to XNU before its IPI timeout, retaining urgency and the total deadline. */
+	sparse_pool_chunks = 0;
+	xnu_memd_tick(0);
+	host_chunk_fail_atomic = 1;
+	memd_thread = &held;
+	struct linux64_mem_populate_req poll = {0};
+	u64_t poll_start = fki_counter();
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE_POLL, (unsigned long)xpa,
+		      (unsigned long)&poll);
+	CK(poll.result == -11 && fki_counter() - poll_start < host_hz / 100,
+	   "empty pool did not return a bounded retry");
+	CK(sp_urgent_waiters == 1 && sparse_x2h[idx] == 0, "poll lost urgency or populated absent memory");
+	u64_t poll_deadline = poll.deadline;
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE_POLL, (unsigned long)xpa,
+		      (unsigned long)&poll);
+	CK(poll.result == -11 && poll.deadline == poll_deadline && sp_urgent_waiters == 1,
+	   "retry reset the deadline or duplicated the urgent waiter");
+	xnu_memd_tick(0);
+	CK(sp_pool_count == 1, "polling waiter did not refill a disabled pool");
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE_POLL, (unsigned long)xpa,
+		      (unsigned long)&poll);
+	CK(poll.result == 0 && sparse_x2h[idx] != 0 && sp_urgent_waiters == 0,
+	   "poll did not consume replenished memory and clear urgency");
+	poll.deadline = 0;
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE_POLL, (unsigned long)xpa2,
+		      (unsigned long)&poll);
+	CK(poll.result == -11 && sp_urgent_waiters == 1, "second polling allocation did not wait");
+	poll.deadline = 1;
+	xnu_hook_body(LINUX64_CALL_MEM_POPULATE_POLL, (unsigned long)xpa2,
+		      (unsigned long)&poll);
+	CK(poll.result == -12 && sp_urgent_waiters == 0, "expired polling allocation did not fail cleanly");
+	host_chunk_fail_atomic = 0;
+	memd_thread = 0;
 	sparse_pool_chunks = 4;
 
 	/* 8. xnu_cleanup frees every head, demand-populated, and pool chunk (zero leaks!) */

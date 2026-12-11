@@ -167,15 +167,7 @@ __UINT64_TYPE__ linux64_physmap_preflight_populate(__UINT64_TYPE__ va);
 /* osfmk/arm64/arm_vm_init.c: software ptov_table reverse lookup for unpopulated sparse physmap */
 __UINT64_TYPE__ linux64_physmap_vtop(__UINT64_TYPE__ va);
 
-static inline __INT64_TYPE__
-linux64_mem_populate(__UINT64_TYPE__ xpa_2m)
-{
-	__INT64_TYPE__ err = -38;
-	linux64_call2((enum linux64_call)LINUX64_CALL_MEM_POPULATE,
-	    (unsigned long)(xpa_2m & ~LINUX64_SPARSE_CHUNK_MASK),
-	    (unsigned long)&err);
-	return err;
-}
+__INT64_TYPE__ linux64_mem_populate(__UINT64_TYPE__ xpa_2m);
 
 static inline __INT64_TYPE__
 linux64_mem_release(__UINT64_TYPE__ xpa_2m)
